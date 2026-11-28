@@ -28,6 +28,10 @@ $removeTree = static function (string $path) use (&$removeTree): void {
     }
 };
 $hexOrNull = static fn (?string $hex): ?string => $hex === null ? null : hex2bin($hex);
+$nameOfPk = [];
+foreach (array_keys($carryParties) as $partyName) {
+    $nameOfPk[$carryPk($partyName)] = $partyName;
+}
 try {
     foreach ($carryVectors['scenarios'] as $number => $scenario) {
         $parties = [];
@@ -64,13 +68,31 @@ try {
                     }
                     break;
                 case 'send':
-                    $envelope = $state->send($carryPk($step['to']), hex2bin($step['session']), hex2bin($step['content']), $profile, $step['deadline'], $hexOrNull($step['seal_rnd'] ?? null));
-                    if (bin2hex($envelope) !== $step['envelope']) {
-                        $wrong ??= "step $index: the message";
+                    try {
+                        $envelope = $state->send($carryPk($step['to']), hex2bin($step['session']), hex2bin($step['content']), $profile, $step['deadline'], $hexOrNull($step['seal_rnd'] ?? null));
+                        if (bin2hex($envelope) !== ($step['envelope'] ?? null)) {
+                            $wrong ??= "step $index: the message";
+                        }
+                    } catch (CarryRefused $refused) {
+                        // A session closed, by a close or by a receipt of kind 3 or 4, takes nothing new (A7.1).
+                        if (($step['result'] ?? null) !== 'refused' || $refused->carryCode !== ($step['code'] ?? null)) {
+                            $wrong ??= "step $index: the message refused with " . $refused->carryCode;
+                        }
                     }
                     break;
                 case 'sent':
                     $state->rememberSent($carryPk($step['to']), hex2bin($step['session']), $step['counter'], hex2bin($step['envelope']));
+                    break;
+                case 'outcome':
+                    $found = $state->outcome(CarryState::mark($carryPk($step['to']), hex2bin($step['session']), $step['counter']));
+                    if ($found !== $step['outcome']) {
+                        $wrong ??= "step $index: outcome $found, not " . $step['outcome'];
+                    }
+                    break;
+                case 'profile':
+                    // The user changed the profile: what follows is taken under the new one (A6.6 point 4).
+                    $p = $step['profile'];
+                    $party['profile'] = CarryState::profile($p['mode'], $p['challenge'], $p['accept_unchallenged'], $p['lifetime'], $p['challenge_window'], $p['clock_trusted']);
                     break;
                 default:
                     try {
@@ -82,6 +104,11 @@ try {
                     } catch (CarryRefused $refused) {
                         if ($step['result'] !== 'refused' || $refused->carryCode !== ($step['code'] ?? null)) {
                             $wrong ??= "step $index: refused with " . $refused->carryCode . ', not ' . $step['result'] . ' ' . ($step['code'] ?? '');
+                        }
+                        // The receipts of kind 3 or 4 that go back for the refusal, each to its own party, byte for byte (A7.1).
+                        $answers = array_map(static fn (array $answer): array => ['to' => $nameOfPk[$answer[0]] ?? '?', 'envelope' => bin2hex($answer[1])], $refused->answers);
+                        if ($answers !== ($step['replies'] ?? [])) {
+                            $wrong ??= "step $index: other receipts went back for the refusal";
                         }
                     }
             }

@@ -19,6 +19,21 @@ final class CarryRefused extends \RuntimeException
      */
     public ?array $reading = null;
 
+    /**
+     * A bound message in a session no candidate has a challenge for (A9 point 8): who the hint may be and what the frame
+     * said, though its signature could not be checked. null otherwise.
+     *
+     * @var array{mode: int, kind: int, session: string, counter: int, candidates: list<string>}|null
+     */
+    public ?array $unplaced = null;
+
+    /**
+     * The receipts of kind 3 or 4 that go back for the refusal, [partner pk, envelope], in the order they were made (A7.1).
+     *
+     * @var list<array{0: string, 1: string}>
+     */
+    public array $answers = [];
+
     public function __construct(public readonly string $carryCode, string $detail = '')
     {
         parent::__construct($carryCode . ($detail === '' ? '' : ': ' . $detail));

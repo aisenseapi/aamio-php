@@ -37,8 +37,13 @@ final class Carry
     public const CLOSE = 6;
     public const KINDS = [1, 2, 3, 4, 5, 6];
     public const BOUND = 0x01;
+    // The kinds of receipt (A5). 3 and 4 answer a refusal, decided 28 November 2026 (A7.1): not stored, for good, and a
+    // session not known here now. A reader from before knows only 1 and 2 and refuses the others as carry_bad_content.
     public const STORED = 1;
     public const PROCESSED = 2;
+    public const NOT_STORED = 3;
+    public const SESSION_UNKNOWN = 4;
+    public const RECEIPT_KINDS = [1, 2, 3, 4];
 
     public const READABLE_HEAD = 33;
     public const SEALED_OUTER = 43;
@@ -300,8 +305,8 @@ final class Carry
             throw new CarryRefused('carry_bad_content', 'only a message has a counter or a deadline');
         }
         if ($kind === self::RECEIPT) {
-            if (strlen($content) !== self::RECEIPT_BODY || !in_array(ord($content[0]), [self::STORED, self::PROCESSED], true) || substr($content, 1, 8) !== $session) {
-                throw new CarryRefused('carry_bad_content', 'a receipt is 45 bytes about a message in its own session');
+            if (strlen($content) !== self::RECEIPT_BODY || !in_array(ord($content[0]), self::RECEIPT_KINDS, true) || substr($content, 1, 8) !== $session) {
+                throw new CarryRefused('carry_bad_content', 'a receipt is 45 bytes of kind 1 to 4 about a message in its own session');
             }
         } elseif ($kind === self::CHALLENGE || $kind === self::OPEN) {
             if (strlen($content) !== self::NONCE_BYTES) {
@@ -404,7 +409,11 @@ final class Carry
             }
         }
         if ($pairs === []) {
-            throw new CarryRefused('carry_session_unknown');
+            // The signature is over N, and there is none here: the sender cannot be verified. Who it may be goes with the
+            // refusal, so the state can answer a message with a receipt of kind 4 (A7.1).
+            $refused = new CarryRefused('carry_session_unknown');
+            $refused->unplaced = ['mode' => $mode, 'kind' => $kind, 'session' => $session, 'counter' => $counter, 'candidates' => $candidates];
+            throw $refused;
         }
         $sender = null;
         foreach ($pairs as [$pk, $binding]) {

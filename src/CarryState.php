@@ -48,6 +48,10 @@ final class CarryState
     public const MESSAGES_PER_MINUTE = 60;
     public const BYTES_PER_MINUTE = 262144;
     public const ASKS_PER_MINUTE = 10;
+    /** A receipt of kind 4 goes at most once for each partner and session in UNKNOWN_EVERY seconds, and at most
+     * UNKNOWN_PER_MINUTE of them in all in 60 seconds: it may answer a frame whose sender could not be verified (A7.1, A10). */
+    public const UNKNOWN_EVERY = 10;
+    public const UNKNOWN_PER_MINUTE = 20;
     public const SPENT_KEPT_PER_PARTNER = 64;
     public const TRIES_DEFAULT = 30;
     public const U32 = 4294967295;
@@ -78,6 +82,10 @@ final class CarryState
     private array $messagesSeen = [];
     /** @var array<string, list<array{0: float, 1: int}>> */
     private array $asksSeen = [];
+    /** @var array<string, float> pair => when a receipt of kind 4 last went to that partner for that session */
+    private array $unknownSaid = [];
+    /** @var list<array{0: float, 1: int}> the receipts of kind 4 that went in the last minute */
+    private array $unknownMinute = [];
     /** @var callable(int): string */
     private $randomBytes;
 
@@ -362,6 +370,8 @@ final class CarryState
         $this->askedAt = [];
         $this->messagesSeen = [];
         $this->asksSeen = [];
+        $this->unknownSaid = [];
+        $this->unknownMinute = [];
     }
 
     private function tick(int $now): int
@@ -445,8 +455,11 @@ final class CarryState
         }
         $pair = self::pair($partnerPk, $session);
         $out = $this->durable['outgoing'][$pair] ?? null;
-        if ($out === null || $out['closed'] || !($out['answered'] || $out['deadline'])) {
+        if ($out === null || !($out['answered'] || $out['deadline'])) {
             throw new CarryRefused('carry_session_unknown', 'no open session of this party\'s with that partner');
+        }
+        if ($out['closed']) {
+            throw new CarryRefused('carry_session_closed', 'that session is closed, by a close or by a receipt of kind 3 or 4 (A7.1): ask for a new one');
         }
         if (strlen($content) > $profile['max_content']) {
             throw new CarryRefused('carry_too_large', sprintf('%d bytes, and the profile takes %d', strlen($content), $profile['max_content']));
@@ -469,6 +482,37 @@ final class CarryState
     public function counterOf(string $partnerPk, string $session): int
     {
         return $this->durable['outgoing'][self::pair($partnerPk, $session)]['counter'];
+    }
+
+    /**
+     * Whether send takes a message in this party's own session with the partner: answered, or one without a challenge,
+     * and not closed, by a close or by a receipt of kind 3 or 4 (A7.1).
+     */
+    public function sendable(string $partnerPk, string $session): bool
+    {
+        $out = $this->durable['outgoing'][self::pair($partnerPk, $session)] ?? null;
+
+        return $out !== null && ($out['answered'] || $out['deadline'] !== null) && !$out['closed'];
+    }
+
+    /**
+     * How many seconds ago, on this party's monotonic clock, the partner opened its newest session with this party that is
+     * still young, or null. Young is open, with its anchor, and opened less than lifetime - challenge_window ago, the time
+     * a sender uses a session before it asks for a new one in the ordinary way (A7.2).
+     */
+    public function young(string $partnerPk, float $mono, array $profile): ?float
+    {
+        $prefix = bin2hex($partnerPk) . ':';
+        $most = $profile['lifetime'] - $profile['challenge_window'];
+        $youngest = null;
+        foreach ($this->anchors as $pair => $t0) {
+            $record = $this->durable['incoming'][$pair] ?? null;
+            if (str_starts_with((string) $pair, $prefix) && $record !== null && $record['challenged'] && !$record['closed'] && $mono - $t0 < $most) {
+                $youngest = $youngest === null ? $mono - $t0 : min($youngest, $mono - $t0);
+            }
+        }
+
+        return $youngest;
     }
 
     /** A session without a challenge, for a one-way medium: one deadline for all of it (A6.4). */
@@ -755,7 +799,26 @@ final class CarryState
     private function take(string $envelope, array $known, array|\Closure $profile, float $mono, int $now, ?string $rnd, ?string $sealRnd): array
     {
         $t = $this->tick($now);
-        $got = Carry::read($envelope, $this->keys, $known, fn (string $pk, string $session): ?string => $this->bindingFor($pk, $session, $mono));
+        try {
+            $got = Carry::read($envelope, $this->keys, $known, fn (string $pk, string $session): ?string => $this->bindingFor($pk, $session, $mono));
+        } catch (CarryRefused $refused) {
+            $unplaced = $refused->unplaced;
+            if ($refused->carryCode === 'carry_session_unknown' && $unplaced !== null && $unplaced['kind'] === Carry::MESSAGE) {
+                // A bound message in a session no candidate for its hint has a challenge for, as after a restart that lost
+                // it: its signature is over N and cannot be checked, so each candidate is answered, in the mode its
+                // profile has, where the message has that mode (A7.1, A9 point 8).
+                $answers = [];
+                foreach ($unplaced['candidates'] as $pk) {
+                    $profilePk = $profile instanceof \Closure ? $profile($pk) : $profile;
+                    if ($unplaced['mode'] === ($profilePk['mode'] === 'sealed' ? Carry::SEALED : Carry::READABLE)) {
+                        array_push($answers, ...$this->unknown($pk, $profilePk, $unplaced['session'], $unplaced['counter'], $envelope, $mono, $sealRnd));
+                    }
+                }
+                $refused->answers = $answers;
+            }
+
+            throw $refused;
+        }
         try {
             return $this->taken($envelope, $got, $profile, $mono, $t, $rnd, $sealRnd);
         } catch (CarryRefused $refused) {
@@ -765,6 +828,45 @@ final class CarryState
 
             throw $refused;
         }
+    }
+
+    /**
+     * A receipt of the kind for the envelope, in the profile's mode. The same envelope gets the same receipt of a kind,
+     * byte for byte, so on a medium that loses frames the frames of several copies add up; the ephemeral key still comes
+     * from the seed and the receipt's own bytes, the kind among them (A4, A7).
+     */
+    private function answer(string $pk, array $profile, int $receiptKind, string $session, int $counter, string $envelope, ?string $sealRnd): string
+    {
+        $rnd = $sealRnd ?? hash('sha256', self::RECEIPT_RND . hash('sha256', $envelope, true), true);
+
+        return $this->write($pk, $profile, Carry::RECEIPT, 0, $session, 0, 0, Carry::receiptBody($receiptKind, $session, $counter, $envelope), null, $rnd);
+    }
+
+    /**
+     * [[pk, a receipt of kind 4]] for a message in a session not known here, or [] past the limits of A10: at most one for
+     * each partner and session in UNKNOWN_EVERY seconds, and at most UNKNOWN_PER_MINUTE in all in 60 seconds.
+     *
+     * @return list<array{0: string, 1: string}>
+     */
+    private function unknown(string $pk, array $profile, string $session, int $counter, string $envelope, float $mono, ?string $sealRnd): array
+    {
+        $pair = self::pair($pk, $session);
+        $last = $this->unknownSaid[$pair] ?? null;
+        if ($last !== null && $mono - $last < self::UNKNOWN_EVERY) {
+            return [];
+        }
+        self::minute($this->unknownMinute, $mono);
+        if (count($this->unknownMinute) >= self::UNKNOWN_PER_MINUTE) {
+            return [];
+        }
+        if (count($this->unknownSaid) >= self::$maxRecords) {
+            // Kept in memory only, and never more than this: what is older than UNKNOWN_EVERY says nothing any more.
+            $this->unknownSaid = array_filter($this->unknownSaid, static fn (float $at): bool => $mono - $at < self::UNKNOWN_EVERY);
+        }
+        $this->unknownSaid[$pair] = $mono;
+        $this->unknownMinute[] = [$mono, 0];
+
+        return [[$pk, $this->answer($pk, $profile, Carry::SESSION_UNKNOWN, $session, $counter, $envelope, $sealRnd)]];
     }
 
     /** What A6 and A7 make of an envelope that was read and its sender verified. */
@@ -882,9 +984,36 @@ final class CarryState
                 if ($entry === null || $entry['sha256'] !== bin2hex(substr($body, 13, 32))) {
                     throw new CarryRefused('carry_receipt_unknown');
                 }
-                if (!$entry['receipt']) {
-                    $this->durable['outbox'][$key]['receipt'] = true;
-                    $this->durable['outbox'][$key]['envelope'] = null;
+                $receiptKind = ord($body[0]);
+                if ($receiptKind === Carry::STORED || $receiptKind === Carry::PROCESSED) {
+                    if (!$entry['receipt']) {
+                        $this->durable['outbox'][$key]['receipt'] = true;
+                        $this->durable['outbox'][$key]['envelope'] = null;
+                        $this->save();
+                    }
+
+                    return ['accepted', null, $got];
+                }
+                // Kind 3, not stored, is about this message: the others that wait each get their own answer. Kind 4, a
+                // session the partner does not know now, is about every message that waits in it: none goes again, and
+                // their outcome is unknown, since one may have been stored before a restart. Either way this party's own
+                // session is closed, as a close would close it, so no new message goes in it (A7.1). The bytes go and the
+                // mark and hash stay, as when the tries run out, so a late receipt of kind 1 still confirms its message;
+                // it opens nothing again.
+                $changed = false;
+                foreach ($this->durable['outbox'] as $otherKey => $other) {
+                    $otherKey = (string) $otherKey;
+                    if (($otherKey === $key || ($receiptKind === Carry::SESSION_UNKNOWN && str_starts_with($otherKey, $pair . ':'))) && $other['envelope'] !== null) {
+                        $this->durable['outbox'][$otherKey]['envelope'] = null;
+                        $changed = true;
+                    }
+                }
+                if (isset($this->durable['outgoing'][$pair]) && !$this->durable['outgoing'][$pair]['closed']) {
+                    $this->durable['outgoing'][$pair]['closed'] = true;
+                    $this->durable['outgoing'][$pair]['closed_at'] = $t;
+                    $changed = true;
+                }
+                if ($changed) {
                     $this->save();
                 }
 
@@ -903,10 +1032,7 @@ final class CarryState
         $deadline = $got['deadline'];
         $digest = hash('sha256', $envelope);
         $trusted = $profile['clock_trusted'];
-        // The same message gets the same receipt, byte for byte, so on a medium that loses frames the frames of several
-        // copies add up. The ephemeral key still comes from the seed and the receipt's own bytes (A4).
-        $receiptRnd = $sealRnd ?? hash('sha256', self::RECEIPT_RND . hex2bin($digest), true);
-        $receipt = fn (): string => $this->write($pk, $profile, Carry::RECEIPT, 0, $session, 0, 0, Carry::receiptBody(Carry::STORED, $session, $counter, $envelope), null, $receiptRnd);
+        $receipt = fn (): string => $this->answer($pk, $profile, Carry::STORED, $session, $counter, $envelope, $sealRnd);
 
         // Every message from a known partner counts, a copy too: a copy is answered with a receipt, and A10 has no
         // limit apart from this one on what that costs.
@@ -946,7 +1072,12 @@ final class CarryState
             }
             if ($record === null) {
                 if (!$profile['accept_unchallenged']) {
-                    throw new CarryRefused('carry_session_unknown');
+                    // The sender is verified here, since the message is not bound to a challenge: answered with a receipt
+                    // of kind 4 within the limits (A7.1).
+                    $refused = new CarryRefused('carry_session_unknown');
+                    $refused->answers = $this->unknown($pk, $profile, $session, $counter, $envelope, $mono, $sealRnd);
+
+                    throw $refused;
                 }
                 $record = ['challenged' => false, 'nonce' => null, 'highest' => 0, 'closed' => false, 'deadline' => $deadline, 'opened' => null,
                     'closed_at' => null, 'lifetime' => null];
@@ -958,7 +1089,19 @@ final class CarryState
         }
         if ($record['challenged']) {
             $t0 = $this->anchors[$pair] ?? null;
-            if ($t0 === null || $mono - $t0 > min($record['lifetime'], $profile['lifetime'])) {
+            if ($t0 === null || $mono - $t0 > $record['lifetime']) {
+                // Both reasons are final: an anchor lost at a restart never comes back, and a session past the lifetime it
+                // was opened with is over. The message is not stored and never will be, and a receipt of kind 3 says so,
+                // to every copy (A6.6 point 4, A7.1).
+                $refused = new CarryRefused('carry_session_expired');
+                $refused->answers = [[$pk, $this->answer($pk, $profile, Carry::NOT_STORED, $session, $counter, $envelope, $sealRnd)]];
+
+                throw $refused;
+            }
+            if ($mono - $t0 > $profile['lifetime']) {
+                // Only the profile is shorter now: set back, it takes the same bytes, so nothing goes back. A receipt of
+                // kind 3 would have the sender send the content again in a new session while this copy may still be
+                // taken, under another mark.
                 throw new CarryRefused('carry_session_expired');
             }
         }

@@ -63,8 +63,9 @@ final class Carrier
     public const SLACK = 2.0;
     /**
      * A session a message went this many tries in without a receipt, with no later message in it confirmed, takes no new
-     * message: the partner may have started again and taken it as expired (A6.8), and what it refuses is never answered
-     * over the medium (A7), so every message after would be lost in it too. The next one asks for a new session.
+     * message: the partner may have started again and taken it as expired (A6.8), and a partner from before 28 November
+     * 2026 answers no refusal over the medium (A7.1), so every message after would be lost in it too. The next one asks
+     * for a new session. A partner that sends receipts of kind 3 and 4 closes the session sooner, with the first of them.
      */
     public const UNANSWERED_TRIES = 3;
     /** The newest refusal codes kept for a test or a log to read: in a long aamio serve the list grew for as long as it ran. */
@@ -101,6 +102,13 @@ final class Carrier
     private array $asks = [];
     /** @var array<string, array{0: string, 1: string, 2: float}> pair => [partner pk, session, when its challenge came], in that order */
     public array $answered = [];
+    /**
+     * @var array<string, true> pairs of this party's own sessions the partner answered before it asked for a new session of
+     * its own while the last it opened was young: taken as a restart there, so no new message goes in them (A7.2)
+     */
+    private array $stale = [];
+    /** @var array<string, true> partner, session, kind and counter of receipts of kind 3 and 4 said to the user */
+    private array $endedSaid = [];
     /** @var array<string, string> bin2hex of a partner's key => the transport address it was last heard from fresh, or the home kept from before */
     public array $addresses = [];
     /** @var list<string> the newest codes */
@@ -305,7 +313,8 @@ final class Carrier
     }
 
     /**
-     * A refusal, kept here and never answered over the medium (A7), and said where the user sees it, as A7 asks.
+     * A refusal, kept here, and said where the user sees it, as A7 asks. $answered says that a receipt of kind 3 or 4 went
+     * back for it (A7.1).
      *
      * Once the sender was verified, it is said once for each partner, session and code: a message in a session that has
      * expired, as each session with a challenge has after aamio starts again (A6.8), goes to attention, since it was not
@@ -315,14 +324,15 @@ final class Carrier
      *
      * @param array<string, mixed>|null $reading what was read of the envelope, when the sender was verified
      */
-    private function refusedHere(string $code, ?array $reading = null): void
+    private function refusedHere(string $code, ?array $reading = null, bool $answered = false): void
     {
         $this->refused[] = $code;
         if (count($this->refused) > self::REFUSALS_KEPT) {
             $this->refused = array_slice($this->refused, -self::REFUSALS_KEPT);
         }
         if ($reading === null) {
-            $this->unverified[$code] = ($this->unverified[$code] ?? 0) + 1;
+            $counted = $code . ($answered ? ', answered with a receipt of kind 4' : '');
+            $this->unverified[$counted] = ($this->unverified[$counted] ?? 0) + 1;
             $this->sayUnverified();
 
             return;
@@ -336,16 +346,91 @@ final class Carrier
         }
         $this->refusalsSaid[$said] = true;
         $who = ($this->nameOf)($reading['sender']);
-        if ($code === 'carry_session_expired') {
+        if ($code === 'carry_session_expired' && $answered) {
             ($this->attention)('session_expired', 'a message from ' . $who . ' came in a session this aamio can no longer take messages in, and was refused, so it '
                 . 'was not stored: the session was opened before this aamio started again, when its age can no longer be measured, or it has outlived '
-                . 'its lifetime (contract 3, A6.8). Refusals are not answered over the medium, so ' . $who . "'s aamio takes a new session after three "
-                . 'tries without a receipt (A7), and what it sent in the old session has to be sent again from there.');
+                . 'its lifetime (contract 3, A6.8). A receipt saying so went back (A7.1): ' . $who . "'s aamio takes a new session when it reads it, or, "
+                . 'if it is from before 28 November 2026, after three tries without a receipt, and what it sent in the old session has to be sent again '
+                . 'from there.');
+
+            return;
+        }
+        if ($code === 'carry_session_expired') {
+            ($this->attention)('session_expired', 'a message from ' . $who . ' came in a session this aamio takes no messages in now, and was refused, so it was '
+                . 'not stored: the profile for ' . $who . ' gives a session a shorter lifetime now than this one was opened with (contract 3, A6.6). Nothing '
+                . 'went back, since with the profile set back the same bytes are taken; ' . $who . "'s aamio takes a new session after three tries without a "
+                . 'receipt (A7).');
 
             return;
         }
         ($this->log)('transport ' . $this->process->name . ': ' . (self::KIND_NAMES[$reading['kind']] ?? 'an envelope') . ' from ' . $who
-            . ' was refused with ' . $code . ', and refusals are not answered over the medium (contract 3, A7)');
+            . ' was refused with ' . $code . ', and ' . ($answered ? 'a receipt saying so went back' : 'nothing went back over the medium') . ' (contract 3, A7.1)');
+    }
+
+    /**
+     * A receipt of kind 3 or 4 the state took (A7.1): this party's own session is closed, and what waited in it is over by
+     * the kind, so none of it goes again. The user hears it once, since it is signed and no guess.
+     */
+    private function ended(string $pair, string $key, int $kind, string $pk): void
+    {
+        unset($this->answered[$pair]);
+        $over = [];
+        foreach ($this->messages as $other => $entry) {
+            if (self::pair($entry['pk'], $entry['session']) === $pair && $this->state->outcome((string) $other) !== 'waiting') {
+                $over[] = (string) $other;
+            }
+        }
+        foreach ($over as $other) {
+            // A try of it still queued is dropped in flush, as for a message whose receipt came.
+            unset($this->messages[$other]);
+        }
+        $said = $pair . ':' . $kind . ':' . ($kind === Carry::NOT_STORED ? $key : '');
+        if (isset($this->endedSaid[$said])) {
+            return;
+        }
+        if (count($this->endedSaid) >= self::SAID_KEPT) {
+            $this->endedSaid = [];
+        }
+        $this->endedSaid[$said] = true;
+        $who = ($this->nameOf)($pk);
+        if ($kind === Carry::NOT_STORED) {
+            ($this->note)($who . ' did not store ' . $key . ': the session it went in had expired there, as after ' . $who . "'s aamio started again or past its "
+                . 'lifetime, so it never will (contract 3, A7.1). It is not sent again, and its outcome stays unknown in the outbox: send it again as a '
+                . 'new message. The next message to ' . $who . ' asks for a new session.');
+
+            return;
+        }
+        // The receipt's own message left $this->messages as the receipt was taken.
+        $more = count($over);
+        ($this->note)($who . ' did not know the session ' . $key . ' went in: it may have started again and forgotten it. '
+            . ($more ? 'It and ' . $more . ' more that waited in the session are' : 'It is') . ' not sent again, and the outcome is unknown, since a message may '
+            . 'have arrived before it lost the session (contract 3, A7.1). The next message to ' . $who . ' asks for a new session.');
+    }
+
+    /**
+     * An ask from a partner whose newest session with this party is young: taken as a restart there, so no message of this
+     * party's goes in a session of its own the partner answered before (A7.2). A guess, so it goes to the log.
+     */
+    private function youngAsk(string $pk, float $now): void
+    {
+        $age = $this->state->young($pk, $now, ($this->profileOf)($pk));
+        if ($age === null) {
+            return;
+        }
+        $before = [];
+        foreach ($this->answered as $pair => [$answeredPk]) {
+            if ($answeredPk === $pk && !isset($this->stale[$pair])) {
+                $before[] = (string) $pair;
+            }
+        }
+        if ($before === []) {
+            return;
+        }
+        foreach ($before as $pair) {
+            $this->stale[$pair] = true;
+        }
+        ($this->log)('transport ' . $this->process->name . ': ' . ($this->nameOf)($pk) . ' asked for a new session ' . (int) floor($age)
+            . ' s after opening one: taken as a restart, the next message to it goes in a new session');
     }
 
     /** What was turned away before a sender was known, counted by code, said at most once a minute (refusedHere). */
@@ -403,7 +488,8 @@ final class Carrier
     /**
      * The newest session of this party's with the partner whose challenge came less than $seconds ago, or null. Null too
      * when a message in it went UNANSWERED_TRIES tries without a receipt and nothing later in it was confirmed (A7): the
-     * next message asks for a new session.
+     * next message asks for a new session. Never one that is closed, by a close or by a receipt of kind 3 or 4 (A7.1), nor
+     * one the partner answered before it asked for a new session while its last was young (A7.2).
      */
     public function usableSession(string $partnerPk, float $seconds): ?string
     {
@@ -414,7 +500,11 @@ final class Carrier
                 $found = $session;
             }
         }
-        if ($found !== null && $this->state->unanswered($partnerPk, $found, self::UNANSWERED_TRIES)) {
+        // Only the newest is a candidate: where it is closed or taken as lost at a restart, the older ones are too.
+        if ($found === null || isset($this->stale[self::pair($partnerPk, $found)]) || !$this->state->sendable($partnerPk, $found)) {
+            return null;
+        }
+        if ($this->state->unanswered($partnerPk, $found, self::UNANSWERED_TRIES)) {
             return null;
         }
 
@@ -542,8 +632,13 @@ final class Carrier
         try {
             [$result, $reply, $got] = $this->state->deliver($envelope, $this->known, $this->profileOf, $now, ($this->wall)());
         } catch (CarryRefused $refused) {
-            // Refusals stay here (A7): said where the user sees it and counted, never answered over the medium.
-            $this->refusedHere($refused->carryCode, $refused->reading);
+            // A refusal stays here (A7): said where the user sees it and counted. Two are answered over the medium, a
+            // session not known with a receipt of kind 4 and one expired for good with a receipt of kind 3 (A7.1): they go
+            // back where the refused frames came from, as every receipt does, each sealed to its own partner.
+            foreach ($refused->answers as [, $answer]) {
+                $this->queue($answer, $source);
+            }
+            $this->refusedHere($refused->carryCode, $refused->reading, $refused->answers !== []);
 
             return;
         }
@@ -584,6 +679,7 @@ final class Carrier
 
                 return;
             case Carry::ASK:
+                $this->youngAsk($got['sender'], $now);
                 // The challenge too is sent again with the same bytes until its open comes, or the window is gone; a try is
                 // left out when the challenge and its open could no longer come through within it.
                 $window = ($this->profileOf)($got['sender'])['challenge_window'];
@@ -591,8 +687,13 @@ final class Carrier
 
                 return;
             case Carry::RECEIPT:
-                unset($this->messages[CarryState::mark($got['sender'], substr($got['content'], 1, 8), unpack('N', substr($got['content'], 9, 4))[1])]);
+                $key = CarryState::mark($got['sender'], substr($got['content'], 1, 8), unpack('N', substr($got['content'], 9, 4))[1]);
+                unset($this->messages[$key]);
                 $this->settled($pair, 'open');
+                $receiptKind = ord($got['content'][0]);
+                if ($receiptKind === Carry::NOT_STORED || $receiptKind === Carry::SESSION_UNKNOWN) {
+                    $this->ended($pair, $key, $receiptKind, $got['sender']);
+                }
 
                 return;
         }
