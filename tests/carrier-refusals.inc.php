@@ -362,7 +362,8 @@ $check(!$doubleAskCounts && !$refusedAskCounts && $alice->usableSession($carryPk
     && $aliceState->sendable($carryPk('B'), $session),
     'an ask from a partner whose last session is young moves the next message to a new session; a double ask and a refused one count for nothing');
 
-// An ask when the last session is old is the ordinary one.
+// An ask when the last session is old is the ordinary one. This guards behaviour that is not to change, so it passes on
+// 0.4.3 too: an ask after L - W is no restart.
 $clock->now = 1000.0;
 [$alice, , $aliceSaid] = $sideOf('A', ['B'], $clock);
 [$bob] = $openedAt($alice);
