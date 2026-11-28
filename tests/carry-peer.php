@@ -6,7 +6,9 @@ declare(strict_types=1);
  * One party of a carrier exchange over the simulated radio, for the tests across
  * runtimes. The same peer as tests/carry_peer.py in aamio-python, with the same
  * JSON file as its one argument, the same tasks (exchange, resave, deliver and
- * pending) and the same lines out, so any two runtimes can be paired.
+ * pending), the same story forget for a receiver that starts again with nothing
+ * kept (contract 3, A7.1), and the same lines out, so any two runtimes can be
+ * paired.
  */
 
 require __DIR__ . '/bootstrap.php';
@@ -60,7 +62,87 @@ $folder = dirname($config['state']);
 @mkdir($folder, 0700, true);
 $radio = new TransportProcess('sim-radio', '0.1.0', array_merge($config['python'], ['-u', '-m', 'aamio_sim_radio.transport']), $folder, $env);
 $radio->start('0.0.0-test', 'php', $folder);
-$carrier = new Carrier(new CarryState($keys, $config['state']), $radio, CarryState::profile($config['mode']), [$partner], null, null, 1.0, 3.0);
+$notes = new \ArrayObject();
+$noted = static function (string $text) use ($notes): void {
+    $notes[] = $text;
+};
+$state = new CarryState($keys, $config['state']);
+$carrier = new Carrier($state, $radio, CarryState::profile($config['mode']), [$partner], null, null, 1.0, 3.0, note: $noted);
+if (($config['story'] ?? 'exchange') === 'forget') {
+    // The story of a receiver that forgets its sessions: the first sends three texts, the second starts again with nothing
+    // kept once the first has come and its receipt has gone, the second text gets a receipt of kind 4, and the third goes
+    // in a new session.
+    $profile = CarryState::profile($config['mode']);
+    $young = $profile['lifetime'] - $profile['challenge_window'];
+    $until = microtime(true) + $config['seconds'];
+    $stage = 'start';
+    $marks = [];
+    $old = null;
+    $done = false;
+    $at = null;
+    $exit = 0;
+    try {
+        while (!file_exists($config['stop'])) {
+            if (microtime(true) > $until) {
+                $say(['done' => false, 'stage' => $stage, 'refused' => $carrier->refused]);
+                $exit = 1;
+                break;
+            }
+            $carrier->pump(0.01);
+            if ($config['role'] === 'first') {
+                $usable = $carrier->usableSession($partner, $young);
+                if ($stage === 'start') {
+                    $carrier->open($partner);
+                    $stage = 'opening';
+                } elseif ($stage === 'opening' && $usable !== null) {
+                    $old = $usable;
+                    $marks[] = $carrier->send($partner, $old, $config['texts'][0]);
+                    $stage = 'first';
+                } elseif ($stage === 'first' && $carrier->confirmed($marks[0])) {
+                    // The second forgets a second after its receipt went: the next text goes well after that.
+                    [$stage, $at] = ['pausing', microtime(true) + 3.0];
+                } elseif ($stage === 'pausing' && microtime(true) >= $at) {
+                    $marks[] = $carrier->send($partner, $old, $config['texts'][1]);
+                    $stage = 'second';
+                } elseif ($stage === 'second' && $carrier->outcome($marks[1]) !== 'waiting') {
+                    $carrier->open($partner);
+                    $stage = 'reopening';
+                } elseif ($stage === 'reopening' && $usable !== null && $usable !== $old) {
+                    $marks[] = $carrier->send($partner, $usable, $config['texts'][2]);
+                    $stage = 'third';
+                } elseif ($stage === 'third' && $carrier->confirmed($marks[2])) {
+                    $stage = 'settling';
+                }
+            } elseif ($stage === 'start' && $carrier->inbox() !== [] && !$carrier->busy()) {
+                // The receipt has gone; a copy still on the way gets one from the old state, as it would have.
+                [$stage, $at] = ['waiting', microtime(true) + 1.0];
+            } elseif ($stage === 'waiting' && microtime(true) >= $at) {
+                // Started again with nothing kept, as a device with its sessions in memory: a new state on the same radio.
+                $carrier = new Carrier(new CarryState($keys), $radio, $profile, [$partner], null, null, 1.0, 3.0, note: $noted);
+                $stage = 'forgot';
+            } elseif ($stage === 'forgot' && $carrier->inbox() !== []) {
+                $stage = 'settling';
+            }
+            if ($stage === 'settling' && !$done) {
+                $done = true;
+                $say(['done' => true]);
+            }
+        }
+        if ($exit === 0) {
+            $refused = (object) array_count_values($carrier->refused);
+            if ($config['role'] === 'first') {
+                $say(['stopped' => true, 'outcomes' => array_map(static fn (string $key): string => $carrier->outcome($key), $marks),
+                    'tries' => array_map(static fn (string $key): int => $state->durable['outbox'][$key]['tries'], $marks),
+                    'notes' => (array) $notes, 'refused' => $refused]);
+            } else {
+                $say(['stopped' => true, 'received' => array_column($carrier->inbox(), 3), 'refused' => $refused]);
+            }
+        }
+    } finally {
+        $radio->stop();
+    }
+    exit($exit);
+}
 $until = microtime(true) + $config['seconds'];
 $stage = 'start';
 $sent = null;

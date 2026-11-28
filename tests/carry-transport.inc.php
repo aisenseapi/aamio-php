@@ -759,8 +759,9 @@ $check($near($slowCarrier->handshakeSeconds(), 2 * 16.3 * 4) && $near($slowCarri
     && $near($slowCarrier->patience(12), 2 * 16.3 * (4 * 2 + 2)) && [$fastCarrier->handshakeSeconds(), $fastCarrier->windowForOpens(), $fastCarrier->patience(12)] === [0.0, 0.0, 0.0],
     'what a slow medium needs for a session and a send is measured in its frames: over sound 130.4, 456.4 and 326 seconds, and on a medium that gives no rate nothing');
 
-// Decided 17 November 2026. B started again takes A's session as expired (A6.8) and refuses what comes in it without a
-// word over the medium (A7). Once a message in it has gone three tries without a receipt, the next asks for a new session.
+// Decided 17 November 2026, and still the rule for a partner that answers nothing (A7, A7.1): B here never answers, as one
+// from before 28 November that started again and took A's session as expired (A6.8). Once a message in it has gone three
+// tries without a receipt, the next asks for a new session.
 $clock = clone $fakeClock;
 $stateB = new CarryState($carryB);
 $wire = $fastByHand($clock);
