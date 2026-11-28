@@ -789,13 +789,16 @@ final class TransportService
         $state = $this->carry();
         $this->wait(static fn (): bool => $state->outcome($key) !== 'waiting', $until);
         $outcome = $state->outcome($key);
+        $current = $this->running[$name]['carrier'] ?? null;
+        // Why it is over before its receipt, when a receipt of kind 3 or 4 ended it in this process (A7.1): without it, an
+        // unknown outcome read as tries used without a receipt (the review of 28 November 2026).
+        $ended = $outcome === 'unknown' && $current !== null ? $current->endedBy($key) : null;
         if ($outcome === 'waiting') {
-            $current = $this->running[$name]['carrier'] ?? null;
             $outcome = $current !== null && $current->handedOver($key) ? 'handed_over' : 'queued';
         }
 
         return ['via' => $name, 'profile' => $route['profile'], 'mark' => $key, 'status' => $outcome, 'sha256' => $written['sha256'],
-            'bytes' => strlen($envelope), 'sealed' => ord($envelope[strlen(Carry::MAGIC)]) === Carry::SEALED, 'waited' => (int) ($until - $began)];
+            'bytes' => strlen($envelope), 'sealed' => ord($envelope[strlen(Carry::MAGIC)]) === Carry::SEALED, 'waited' => (int) ($until - $began), 'ended' => $ended];
     }
 
     /**

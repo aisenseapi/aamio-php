@@ -741,6 +741,45 @@ try {
         && str_contains($snNote, 'unknown, not unread') && str_contains($snNote, 'the envelope a transport carried') && !str_contains($snNote, 'is what the service stored'),
         'and the one who read it has it in its trace, with its own send not yet named', json_encode($snTheirs));
     $from->close();
+
+    // The review of 28 November 2026: a send that a receipt of kind 3 or 4 ended on its first try said that no receipt
+    // came and its tries were used. b's reader is a new process each time, so b starts again between the two sends, with
+    // its carrier state kept (kind 3) or gone (kind 4). a's next message in the old session ends as unknown at once, the
+    // answer says why, and the message after goes in a new session (contract 3, A7.1).
+    foreach (['kept' => false, 'gone' => true] as $tCase => $tForget) {
+        [$portFrom, $portTo] = $tFreePorts(2);
+        [$from, $to] = $tHomes('restart-' . $tCase);
+        $toState = $to->transportService()->config->statePath();
+        $to->close();
+        $from->transportService()->environ = array_merge(getenv(), $lanVariables($portFrom, $portTo));
+        [$reader, $readerPipes, $readerErr] = $tStart(['--home', $to->home, '--host', $nowhere, 'read', '--wait', '25'], $tEnv($portTo, $portFrom));
+        $rsFirst = $tUp($readerErr) ? $tTry(static fn () => $from->send('b', 'før omstarten')) : null;
+        stream_get_contents($readerPipes[1]);
+        fclose($readerPipes[1]);
+        proc_close($reader);
+        @unlink($readerErr);
+        if ($tForget) {
+            @unlink($toState);
+        }
+        [$reader, $readerPipes, $readerErr] = $tStart(['--home', $to->home, '--host', $nowhere, 'read', '--wait', '25'], $tEnv($portTo, $portFrom));
+        $rsLost = $tUp($readerErr) ? $tTry(static fn () => $from->send('b', 'i den gamle økten')) : null;
+        $rsAfter = $tTry(static fn () => $from->send('b', 'etter omstarten'));
+        $rsOut = (string) stream_get_contents($readerPipes[1]);
+        fclose($readerPipes[1]);
+        proc_close($reader);
+        $rsErr = substr((string) @file_get_contents($readerErr), -400);
+        @unlink($readerErr);
+        $rsTries = $from->transportService()->carry()->durable['outbox'][$rsLost['mark'] ?? '']['tries'] ?? null;
+        $rsSession = static fn (?array $sent): ?string => isset($sent['mark']) ? explode(':', $sent['mark'])[1] : null;
+        $rsSaid = $tForget ? 'no longer knows the session' : 'did not store it';
+        $check(($rsFirst['status'] ?? null) === 'confirmed' && ($rsLost['status'] ?? null) === 'unknown' && $rsSession($rsLost) === $rsSession($rsFirst)
+            && str_contains((string) ($rsLost['note'] ?? ''), $rsSaid) && !str_contains((string) ($rsLost['note'] ?? ''), 'No receipt came') && $rsTries !== null && $rsTries <= 2
+            && ($rsAfter['status'] ?? null) === 'confirmed' && $rsSession($rsAfter) !== $rsSession($rsFirst),
+            'after the partner started again with its carrier state ' . $tCase . ', its receipt of kind ' . ($tForget ? '4' : '3')
+            . ' ends the message at once, the answer says why, and the next goes in a new session',
+            json_encode([$rsFirst, $rsLost, $rsAfter, $rsTries, $tThrown?->getMessage(), substr($rsOut, 0, 400), $rsErr]));
+        $from->close();
+    }
 } finally {
     foreach ($tOpen ?? [] as $runtime) {
         $runtime->close();

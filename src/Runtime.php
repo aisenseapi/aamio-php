@@ -5211,6 +5211,10 @@ final class Runtime
         'handed_over' => 'Every frame went out over %via, and no receipt came within %wait seconds. It is sent again with the same bytes while an aamio owns this home, and aamio transport list says how it ends.',
         'queued' => 'It waits in the outbox for room on %via, and goes while an aamio owns this home. aamio transport list says how it ends.',
         'unknown' => 'No receipt came over %via and its tries are used, so it may or may not have arrived. It is not sent again.',
+        // Ended by a receipt of kind 3 or 4 over the transport (contract 3, A7.1): the status is unknown, and the note says why.
+        'not_stored' => "The partner's aamio said over %via that it did not store it and never will: the session had expired there, after a restart or past its lifetime. It is not sent again; send it again as a new message.",
+        'session_unknown' => "The partner's aamio said over %via that it no longer knows the session this went in, so it may or may not have arrived before it lost the session. It is not sent again, and the next message goes in a new session.",
+        'session_unknown_other' => "A receipt for another message in the same session said over %via that the partner's aamio no longer knows the session, so this one may or may not have arrived before it lost it. It is not sent again, and the next message goes in a new session.",
     ];
 
     private ?TransportService $transports = null;
@@ -5295,7 +5299,8 @@ final class Runtime
         // The sha256 is of the envelope the transport carries: what their runtime reads it under and names as seen, as
         // the sha256 of a send over HTTPS is what the service stored.
         $sent = ['to' => $partner['name'], 'via' => $result['via'], 'profile' => $result['profile'], 'mark' => $result['mark'], 'sha256' => $result['sha256'], 'status' => $result['status']];
-        $sent['note'] = strtr(self::CARRIED_NOTES[$result['status']], ['%via' => $result['via'], '%wait' => (string) ($result['waited'] ?? $wait)]);
+        $why = $result['status'] === 'unknown' ? ($result['ended'] ?? null) : null;
+        $sent['note'] = strtr(self::CARRIED_NOTES[$why ?? $result['status']], ['%via' => $result['via'], '%wait' => (string) ($result['waited'] ?? $wait)]);
         try {
             $this->archive('sent', ['kind' => 'sent', 'at' => time(), 'to' => $partner['name'], 'via' => $result['via'], 'profile' => $result['profile'],
                 'mark' => $result['mark'], 'status' => $result['status'], 'body' => $archivedData === null ? $body : ['data' => $archivedData] + $body]);

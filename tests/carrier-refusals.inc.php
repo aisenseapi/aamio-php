@@ -83,7 +83,7 @@ $said = $first[0][1] ?? '';
 $answers = $answersOf($carrier);
 $check($openedFirst && $carrier->refused === ['carry_session_expired'] && array_column($first, 0) === ['session_expired']
     && str_contains($said, 'alice') && str_contains($said, 'not stored') && str_contains($said, 'sent again') && str_contains($said, 'A6.8')
-    && str_contains($said, 'went back') && $carrier->inbox() === [] && count($answers) === 1
+    && str_contains($said, 'queued to go back') && $carrier->inbox() === [] && count($answers) === 1
     && Carry::read($answers[0], $carryKeys('A'), [$carryPk('B')])['content'] === Carry::receiptBody(Carry::NOT_STORED, $session, 1, $envelope),
     'a message in a session that expired with a restart goes to attention, and a receipt of kind 3 goes back, and nothing else');
 $hear($carrier, ...$whole($envelope));
@@ -288,7 +288,7 @@ $noteSaid = (array) $aliceSaid['notes'];
 $stopped = $aliceState->outcome($firstMark) === 'unknown' && $aliceState->outcome($secondMark) === 'unknown' && $alice->messages === []
     && $alice->usableSession($carryPk('B'), $young) === null && !$aliceState->sendable($carryPk('B'), $session);
 $heardFrom($alice, $bob->deliver($sent[0], [$carryPk('A')], $refusalProfile, 1.0, $refusalNow)[1]);
-$check($stopped && count($noteSaid) === 1 && str_contains($noteSaid[0], 'bob did not know the session') && str_contains($noteSaid[0], '1 more')
+$check($stopped && count($noteSaid) === 1 && str_contains($noteSaid[0], 'bob did not know the session') && str_contains($noteSaid[0], '1 other message that waited in the session')
     && $aliceState->outcome($firstMark) === 'confirmed' && $alice->usableSession($carryPk('B'), $young) === null,
     'the sender stops at once: nothing that waited goes again, the user hears it once, and a late receipt of kind 1 confirms and opens nothing');
 
@@ -374,3 +374,161 @@ $clock->now += $young;
 $heardFrom($alice, $bob->ask($carryPk('A'), $refusalProfile, (float) $young)[1]);
 $check(array_filter((array) $aliceSaid['lines'], static fn (string $line): bool => str_contains($line, 'taken as a restart')) === [],
     'an ask when the last session is old is the ordinary one');
+
+// Release check of 28 November, point 2: the one new write is the sender's, when kind 3 or 4 closes its session. When it
+// fails, nothing more is answered until a restart reads the file, which still has the session open and both messages
+// waiting; the next receipt of kind 4 for them closes it then. The receiver writes only the time floor it kept before,
+// and when that fails, nothing goes back.
+$storeRoot = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'aamio-kind-4-store-' . bin2hex(random_bytes(4));
+try {
+    $pathA = $storeRoot . DIRECTORY_SEPARATOR . 'a' . DIRECTORY_SEPARATOR . 'carry.json';
+    $stateA = new CarryState($carryKeys('A'), $pathA);
+    [$storeSession, $storeAsk] = $stateA->ask($carryPk('B'), $refusalProfile, 0.0);
+    [, $storeChallenge] = (new CarryState($carryKeys('B')))->deliver($storeAsk, [$carryPk('A')], $refusalProfile, 0.0, $refusalNow);
+    $stateA->deliver($storeChallenge, [$carryPk('B')], $refusalProfile, 0.0, $refusalNow);
+    $storeSent = [$stateA->send($carryPk('B'), $storeSession, 'en', $refusalProfile), $stateA->send($carryPk('B'), $storeSession, 'to', $refusalProfile)];
+    $storeAnswer = null;
+    try {
+        (new CarryState($carryKeys('B')))->deliver($storeSent[1], [$carryPk('A')], $refusalProfile, 0.0, $refusalNow);
+    } catch (\Aamio\CarryRefused $refused) {
+        $storeAnswer = $refused->answers[0][1] ?? null;
+    }
+    mkdir($pathA . '.tmp');
+    $storeCode = null;
+    try {
+        $stateA->deliver($storeAnswer, [$carryPk('B')], $refusalProfile, 1.0, $refusalNow + 1);
+    } catch (\Aamio\CarryRefused $refused) {
+        $storeCode = $refused->carryCode;
+    }
+    rmdir($pathA . '.tmp');
+    $againA = new CarryState($carryKeys('A'), $pathA);
+    $storeMarks = [CarryState::mark($carryPk('B'), $storeSession, 1), CarryState::mark($carryPk('B'), $storeSession, 2)];
+    $keptOpen = array_map(static fn (string $key): string => $againA->outcome($key), $storeMarks) === ['waiting', 'waiting'] && $againA->sendable($carryPk('B'), $storeSession);
+    $takenAgain = $againA->deliver($storeAnswer, [$carryPk('B')], $refusalProfile, 0.0, $refusalNow + 2)[0] === 'accepted';
+    $check($storeCode === 'carry_storage_failed' && $keptOpen && $takenAgain
+        && array_map(static fn (string $key): string => $againA->outcome($key), $storeMarks) === ['unknown', 'unknown'] && !$againA->sendable($carryPk('B'), $storeSession),
+        'a receipt of kind 4 whose write fails changes nothing that is kept, and counts again after a restart');
+
+    $pathB = $storeRoot . DIRECTORY_SEPARATOR . 'b' . DIRECTORY_SEPARATOR . 'carry.json';
+    @mkdir(dirname($pathB), 0700, true);
+    mkdir($pathB . '.tmp');
+    $floorCode = null;
+    $floorAnswers = null;
+    try {
+        (new CarryState($carryKeys('B'), $pathB))->deliver($storeSent[1], [$carryPk('A')], $refusalProfile, 0.0, $refusalNow);
+    } catch (\Aamio\CarryRefused $refused) {
+        [$floorCode, $floorAnswers] = [$refused->carryCode, $refused->answers];
+    }
+    rmdir($pathB . '.tmp');
+    $laterAnswers = null;
+    try {
+        (new CarryState($carryKeys('B'), $pathB))->deliver($storeSent[1], [$carryPk('A')], $refusalProfile, 0.0, $refusalNow);
+    } catch (\Aamio\CarryRefused $refused) {
+        $laterAnswers = $refused->carryCode === 'carry_session_unknown' ? $refused->answers : null;
+    }
+    $check($floorCode === 'carry_storage_failed' && $floorAnswers === [] && is_array($laterAnswers) && count($laterAnswers) === 1 && $laterAnswers[0][0] === $carryPk('A'),
+        'a receiver whose time floor cannot be kept sends no receipt of kind 4, and the same message gets one after a restart');
+} finally {
+    $removeTree($storeRoot);
+}
+
+// The review of 28 November 2026: the session a receipt of kind 3 or 4 closed was taken out of those answered, and the
+// next message went in the one answered before it, as young. Now the newest decides; a late negative receipt for the
+// older one leaves the newer in use.
+$twoYoung = static function (Carrier $alice, object $clock) use ($carryKeys, $carryPk, $refusalProfile, $refusalNow, $answersOf, $heardFrom): array {
+    $bob = new CarryState($carryKeys('B'));
+    $openOne = static function () use ($alice, $clock, $bob, $carryPk, $refusalProfile, $refusalNow, $answersOf, $heardFrom): string {
+        $session = $alice->open($carryPk('B'));
+        $asks = $answersOf($alice);
+        [, $challenge] = $bob->deliver(end($asks), [$carryPk('A')], $refusalProfile, $clock->now, $refusalNow);
+        $heardFrom($alice, $challenge);
+        $opens = $answersOf($alice);
+        if ($bob->deliver(end($opens), [$carryPk('A')], $refusalProfile, $clock->now, $refusalNow)[0] !== 'accepted') {
+            throw new \RuntimeException('the open was not taken');
+        }
+
+        return $session;
+    };
+    $older = $openOne();
+    $clock->now += 1;
+
+    return [$bob, $older, $openOne()];
+};
+$twoYoungOk = [];
+foreach ([Carry::NOT_STORED, Carry::SESSION_UNKNOWN] as $twoKind) {
+    foreach ([true, false] as $twoNewest) {
+        $clock = new class () {
+            public float $now = 1000.0;
+
+            public function __invoke(): float
+            {
+                return $this->now;
+            }
+        };
+        [$alice, $aliceState] = $sideOf('A', ['B'], $clock);
+        [$bob, $older, $newer] = $twoYoung($alice, $clock);
+        $twoKey = $alice->send($carryPk('B'), $twoNewest ? $newer : $older, 'test');
+        $twoWire = $answersOf($alice);
+        $twoWire = end($twoWire);
+        if ($twoKind === Carry::NOT_STORED) {
+            $bob->restart();
+        } else {
+            $bob = new CarryState($carryKeys('B'));
+        }
+        $twoAnswer = null;
+        try {
+            $bob->deliver($twoWire, [$carryPk('A')], $refusalProfile, $clock->now, $refusalNow);
+        } catch (\Aamio\CarryRefused $refused) {
+            $twoAnswer = $refused->answers[0][1] ?? null;
+        }
+        if ($twoAnswer !== null) {
+            $heardFrom($alice, $twoAnswer);
+        }
+        $twoYoungOk[] = $twoAnswer !== null && ord(Carry::read($twoAnswer, $carryKeys('A'), [$carryPk('B')])['content'][0]) === $twoKind
+            && $aliceState->outcome($twoKey) === 'unknown' && $alice->usableSession($carryPk('B'), $young) === ($twoNewest ? null : $newer)
+            && $alice->endedBy($twoKey) === ($twoKind === Carry::NOT_STORED ? 'not_stored' : 'session_unknown');
+    }
+}
+$check($twoYoungOk === [true, true, true, true], 'a receipt of kind 3 or 4 for the newest of two young sessions leaves neither for the next message, and one for the older leaves the newer',
+    json_encode($twoYoungOk));
+
+// A late receipt of kind 4 for a message confirmed before keeps it confirmed in what the user hears.
+$clock = new class () {
+    public float $now = 1000.0;
+
+    public function __invoke(): float
+    {
+        return $this->now;
+    }
+};
+[$alice, $aliceState, $aliceSaid] = $sideOf('A', ['B'], $clock);
+[$bob, $session] = $openedAt($alice);
+$opens = array_values(array_filter($answersOf($alice), static fn (string $envelope): bool => $kindOf($envelope) === Carry::OPEN));
+$bob->deliver($opens[0], [$carryPk('A')], $refusalProfile, 0.0, $refusalNow);
+$lateFirst = $alice->send($carryPk('B'), $session, 'en');
+$lateSecond = $alice->send($carryPk('B'), $session, 'to');
+$lateSent = array_slice($answersOf($alice), -2);
+$heardFrom($alice, $bob->deliver($lateSent[0], [$carryPk('A')], $refusalProfile, 1.0, $refusalNow)[1]);
+$lateConfirmed = $aliceState->outcome($lateFirst) === 'confirmed';
+try {
+    (new CarryState($carryKeys('B')))->deliver($lateSent[0], [$carryPk('A')], $refusalProfile, 0.0, $refusalNow);
+} catch (\Aamio\CarryRefused $refused) {
+    $heardFrom($alice, $refused->answers[0][1]);
+}
+$lateNotes = (array) $aliceSaid['notes'];
+$check($lateConfirmed && $aliceState->outcome($lateFirst) === 'confirmed' && $aliceState->outcome($lateSecond) === 'unknown' && count($lateNotes) === 1
+    && str_contains($lateNotes[0], $lateFirst . ' was confirmed before and stays confirmed') && str_contains($lateNotes[0], '1 other message that waited in the session')
+    && $alice->endedBy($lateFirst) === null && $alice->endedBy($lateSecond) === 'session_unknown_other',
+    'a late receipt of kind 4 for a message confirmed before keeps it confirmed in what the user hears', json_encode($lateNotes));
+
+// Two known keys share a hint and have profiles of different modes, which the vectors cannot hold: a readable bound
+// message is answered to the one whose profile is readable, and to no other (A7.1).
+$modeProfiles = [$carryPk('D') => $refusalProfile, $carryPk('E') => CarryState::profile('readable')];
+$modeMessage = Carry::write($carryKeys('E'), $carryPk('B'), Carry::READABLE, Carry::MESSAGE, Carry::BOUND, str_repeat("\0", 8), 1, 0, 'hei', str_repeat("\0", 16));
+$modeAnswers = null;
+try {
+    (new CarryState($carryKeys('B')))->deliver($modeMessage, [$carryPk('D'), $carryPk('E')], static fn (string $pk): array => $modeProfiles[$pk], 0.0, $refusalNow);
+} catch (\Aamio\CarryRefused $refused) {
+    $modeAnswers = $refused->carryCode === 'carry_session_unknown' ? array_column($refused->answers, 0) : null;
+}
+$check($modeAnswers === [$carryPk('E')], 'kind 4 goes only to the candidates whose profile has the mode of the message');

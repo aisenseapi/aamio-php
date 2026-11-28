@@ -109,6 +109,8 @@ final class Carrier
     private array $stale = [];
     /** @var array<string, true> partner, session, kind and counter of receipts of kind 3 and 4 said to the user */
     private array $endedSaid = [];
+    /** @var array<string, string> mark => why a receipt of kind 3 or 4 ended it in this process, for the answer of a send */
+    private array $ended = [];
     /** @var array<string, string> bin2hex of a partner's key => the transport address it was last heard from fresh, or the home kept from before */
     public array $addresses = [];
     /** @var list<string> the newest codes */
@@ -349,7 +351,7 @@ final class Carrier
         if ($code === 'carry_session_expired' && $answered) {
             ($this->attention)('session_expired', 'a message from ' . $who . ' came in a session this aamio can no longer take messages in, and was refused, so it '
                 . 'was not stored: the session was opened before this aamio started again, when its age can no longer be measured, or it has outlived '
-                . 'its lifetime (contract 3, A6.8). A receipt saying so went back (A7.1): ' . $who . "'s aamio takes a new session when it reads it, or, "
+                . 'its lifetime (contract 3, A6.8). A receipt saying so is queued to go back (A7.1): ' . $who . "'s aamio takes a new session when it reads it, or, "
                 . 'if it is from before 28 November 2026, after three tries without a receipt, and what it sent in the old session has to be sent again '
                 . 'from there.');
 
@@ -364,7 +366,7 @@ final class Carrier
             return;
         }
         ($this->log)('transport ' . $this->process->name . ': ' . (self::KIND_NAMES[$reading['kind']] ?? 'an envelope') . ' from ' . $who
-            . ' was refused with ' . $code . ', and ' . ($answered ? 'a receipt saying so went back' : 'nothing went back over the medium') . ' (contract 3, A7.1)');
+            . ' was refused with ' . $code . ', and ' . ($answered ? 'a receipt saying so is queued to go back' : 'nothing went back over the medium') . ' (contract 3, A7.1)');
     }
 
     /**
@@ -373,7 +375,8 @@ final class Carrier
      */
     private function ended(string $pair, string $key, int $kind, string $pk): void
     {
-        unset($this->answered[$pair]);
+        // The session stays among those answered, closed: the newest decides what the next message uses, and taken out, a
+        // session answered before it, as young, was chosen instead (the review of 28 November 2026).
         $over = [];
         foreach ($this->messages as $other => $entry) {
             if (self::pair($entry['pk'], $entry['session']) === $pair && $this->state->outcome((string) $other) !== 'waiting') {
@@ -383,6 +386,12 @@ final class Carrier
         foreach ($over as $other) {
             // A try of it still queued is dropped in flush, as for a message whose receipt came.
             unset($this->messages[$other]);
+            $this->end($other, 'session_unknown_other');
+        }
+        // A message confirmed before keeps its receipt: a late kind 3 or 4 for it ends the session, not the message.
+        $confirmed = $this->state->outcome($key) === 'confirmed';
+        if (!$confirmed) {
+            $this->end($key, $kind === Carry::NOT_STORED ? 'not_stored' : 'session_unknown');
         }
         $said = $pair . ':' . $kind . ':' . ($kind === Carry::NOT_STORED ? $key : '');
         if (isset($this->endedSaid[$said])) {
@@ -393,7 +402,7 @@ final class Carrier
         }
         $this->endedSaid[$said] = true;
         $who = ($this->nameOf)($pk);
-        if ($kind === Carry::NOT_STORED) {
+        if ($kind === Carry::NOT_STORED && !$confirmed) {
             ($this->note)($who . ' did not store ' . $key . ': the session it went in had expired there, as after ' . $who . "'s aamio started again or past its "
                 . 'lifetime, so it never will (contract 3, A7.1). It is not sent again, and its outcome stays unknown in the outbox: send it again as a '
                 . 'new message. The next message to ' . $who . ' asks for a new session.');
@@ -401,10 +410,39 @@ final class Carrier
             return;
         }
         // The receipt's own message left $this->messages as the receipt was taken.
-        $more = count($over);
-        ($this->note)($who . ' did not know the session ' . $key . ' went in: it may have started again and forgotten it. '
-            . ($more ? 'It and ' . $more . ' more that waited in the session are' : 'It is') . ' not sent again, and the outcome is unknown, since a message may '
-            . 'have arrived before it lost the session (contract 3, A7.1). The next message to ' . $who . ' asks for a new session.');
+        $others = count($over);
+        $ending = $confirmed ? 'The message ' . $key . ' was confirmed before and stays confirmed.'
+            : 'The message ' . $key . ' is not sent again, and its outcome is unknown, since it may have arrived before ' . $who . ' lost the session.';
+        if ($others > 0) {
+            $ending .= ' ' . $others . ' other message' . ($others === 1 ? '' : 's') . ' that waited in the session ' . ($others === 1 ? 'is' : 'are')
+                . ' not sent again either, and ' . ($others === 1 ? 'its' : 'their') . ' outcome is unknown.';
+        }
+        if ($kind === Carry::NOT_STORED) {
+            ($this->note)($who . ' closed the session ' . $key . ' went in: it has expired there (contract 3, A7.1). ' . $ending . ' The next message to ' . $who
+                . ' asks for a new session.');
+
+            return;
+        }
+        ($this->note)($who . ' did not know the session ' . $key . ' went in: it may have started again and forgotten it (contract 3, A7.1). ' . $ending
+            . ' The next message to ' . $who . ' asks for a new session.');
+    }
+
+    /** Why a message is over before its receipt, for the answer a send gives while this process lives (endedBy). */
+    private function end(string $key, string $why): void
+    {
+        if (count($this->ended) >= self::SAID_KEPT) {
+            unset($this->ended[array_key_first($this->ended)]);
+        }
+        $this->ended[$key] = $why;
+    }
+
+    /**
+     * not_stored, session_unknown or session_unknown_other when a receipt of kind 3 or 4 ended the message in this process,
+     * else null: kind 3 for it, kind 4 for it, or kind 4 for another message in its session (A7.1).
+     */
+    public function endedBy(string $key): ?string
+    {
+        return $this->ended[$key] ?? null;
     }
 
     /**
