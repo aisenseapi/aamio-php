@@ -64,7 +64,7 @@ return new ' . $class . '();
     $runtime = new Runtime($root . DIRECTORY_SEPARATOR . 'addons-home', 'https://fake.test', null, false, $quiet);
     $server = new McpServer($runtime);
     $listed = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']);
-    $check(count($listed['result']['tools']) === 24, 'and the core is whole: twenty-four tools');
+    $check(count($listed['result']['tools']) === 25, 'and the core is whole: twenty-five tools');
     [$code, , $err] = $cli(['addon', 'domain', 'list'], $root . DIRECTORY_SEPARATOR . 'addons-cli');
     $check($code === 2 && str_contains($err, 'no add-on is called domain'), 'an add-on that is not installed is not a command');
     [$code, $out] = $cli(['addon', 'list'], $root . DIRECTORY_SEPARATOR . 'addons-cli');
@@ -76,7 +76,7 @@ return new ' . $class . '();
     $check(count($said['addons']) === 1 && $said['addons'][0]['name'] === 'demo' && $said['addons'][0]['commands'] === ['ping', 'dry'] && $said['addons'][0]['mcp_tools'] === ['aamio_addon_demo_ping'] && !isset($said['note']), 'an add-on is listed once, with its commands and tools, though named twice');
     $server = new McpServer($runtime);
     $listed = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']);
-    $check(count($listed['result']['tools']) === 25 && $listed['result']['tools'][24]['name'] === 'aamio_addon_demo_ping', 'its tool is listed beside the core\'s');
+    $check(count($listed['result']['tools']) === 26 && $listed['result']['tools'][25]['name'] === 'aamio_addon_demo_ping', 'its tool is listed beside the core\'s');
     $called = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo_ping', 'arguments' => []]]);
     $check(($called['result']['structuredContent']['pong'] ?? null) === true && $called['result']['isError'] === false, 'and called through the server');
     $unknown = $server->handle(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_nothing', 'arguments' => []]]);
@@ -331,7 +331,7 @@ if (!class_exists(InstalledVersions::class, false)) {
     $call = ['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo_ping', 'arguments' => []]];
     $ok = true;
     for ($i = 0; $i < 2; $i++) {
-        $ok = $ok && count($serverB->handle($listing)['result']['tools']) === 24 && ($serverA->handle($listing)['result']['tools'][24]['name'] ?? null) === 'aamio_addon_demo_ping';
+        $ok = $ok && count($serverB->handle($listing)['result']['tools']) === 25 && ($serverA->handle($listing)['result']['tools'][25]['name'] ?? null) === 'aamio_addon_demo_ping';
     }
     $check($ok, 'a server on home b, where nothing is enabled, offers the core alone, whatever home the command line had; the one on a offers the add-on, in alternation');
     $check(($serverB->handle($call)['error']['code'] ?? null) === -32602 && ($serverA->handle($call)['result']['structuredContent']['pong'] ?? null) === true, 'and a call through b is refused as a tool nobody has, while a answers');
@@ -682,7 +682,7 @@ if (!class_exists(InstalledVersions::class, false)) {
     $check(($reply['result']['isError'] ?? null) === true && ($reply['result']['structuredContent']['reason'] ?? null) === 'addon_timeout', 'over MCP a tool that hangs is stopped at the deadline');
     $listed = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list']);
     $pong = $server->handle(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo2_ping', 'arguments' => []]]);
-    $check(count($listed['result']['tools']) === 32 && ($pong['result']['isError'] ?? null) === false && ($pong['result']['structuredContent']['pong'] ?? null) === true, 'and the same server answers the next request');
+    $check(count($listed['result']['tools']) === 33 && ($pong['result']['isError'] ?? null) === false && ($pong['result']['structuredContent']['pong'] ?? null) === true, 'and the same server answers the next request');
     $runtime->close();
 
     // The limits hold while the process runs: a stream past either stops it, and the next call goes through.

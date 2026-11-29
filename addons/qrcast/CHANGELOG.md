@@ -4,6 +4,16 @@ aisenseapi/aamio-qrcast, the add-on. Dates are the day the version was committed
 it is tagged on release, and the two are the same day. Every entry says what
 changed for somebody using it.
 
+## Unreleased
+
+- **Signed cards:** `show-signed CARD PROOF` (`aamio_addon_qrcast_show_signed` over MCP) shows a card from
+  `aamio scope card` and its proof as two codes side by side, drawn on this machine. Over MCP only the runtime's own
+  signed card is shown. A card seen says whether it came signed: `signature` is `verified` when a proof seen with it
+  fits it, `invalid_proof` when one does not, and `unverified` without one, and `signed_by` names the key when it is
+  verified. Verified says that whoever holds the key made the card, not whose key it is. A card without its proof
+  reads as before, and `scan` looks three seconds more for the proof of a card with a key. Needs the sodium
+  extension to check a proof: without it a signed card is read as unverified, with the reason, and none is shown.
+
 ## 0.3.0 - 2026-11-28
 
 - Nothing changed in this runtime. The number is the same in all three: the add-on for aamio-python now needs Python

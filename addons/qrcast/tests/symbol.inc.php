@@ -157,3 +157,59 @@ echo "qrcast: the code and the card\n";
     }
     $check($refusedKey !== null && $refusedKey->reason === 'a_key_not_an_address' && str_contains($refusedKey->fix, 'never shown'), 'a key is never shown');
 })();
+
+echo "qrcast: a signed card drawn as a pair\n";
+
+// A signed card and its proof, the valid case of the proof vectors in card_vectors.json, drawn as the pair aamio-python
+// and the Node add-on draw too (tests/test_qrcast_symbol.py there): both codes, side by side in their quiet zones, and
+// each drawing's sha256. The PNG holds those rows, deflated. Each runtime's zlib deflates the same rows to other bytes,
+// so the rows are what is held, and the picture's size, not the file's hash.
+(static function () use ($check): void {
+    $card = 'aamio:scope/k7rq2m4xw5tbz3yd6ena?n=field&t=2000000000&v=lan&k=11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo';
+    $proof = 'aamio:card-proof/1/V5TYDJHxCu60vpYzh4lWu0i_SzbBSe3o7pE2CHS5Rfnd7JJhKquFixJy4D9vYhVL2mErcNZiHYS4iuOvfrygBQ';
+    $pinned = [
+        'card' => [6, 2, '71e0dfc42303f6aefcbf8684ce8016da1612690b93878105bff26d67e6ddc47b'],
+        'proof' => [6, 6, '931ed3cb37a197ea1b1e9dacea29ca2778c19d9b80516fa01c2e9d14ad9e5f8f'],
+        'rows' => [49, 98],
+        'scale' => 20,
+        'scanlines' => '38c3b5b3309cbad65ef189a742a013905858c8216fded591bca87115ca7a79da',
+        'svg' => '8ac1c8fed82a97b4e6ee16f428904c9aaf121d14b00c07144f3a6455210b61b4',
+        'text' => '49fe63f1a4ce5676d939e3ab4116e949140683a25ccc6c6fa82b2ad9a7933cad',
+    ];
+    $left = Symbol::encode($card);
+    $right = Symbol::encode($proof);
+    $check([$left->version, $left->mask, hash('sha256', Symbol::fingerprint($left))] === $pinned['card']
+        && [$right->version, $right->mask, hash('sha256', Symbol::fingerprint($right))] === $pinned['proof'], 'the card and its proof are the codes aamio-python makes of them');
+    $pair = new \Aamio\Qrcast\Pair($left, $right);
+    $rows = $pair->rows();
+    $scale = max(4, intdiv(Process::PICTURE_PIXELS, $pair->size + 2 * Symbol::QUIET));
+    $check([count($rows), count($rows[0])] === $pinned['rows'] && array_filter($rows, static fn (array $row): bool => count($row) !== $pinned['rows'][1]) === [] && $scale === $pinned['scale'],
+        'the pair is 49 rows of 98 modules, drawn 20 pixels a module');
+    $check(hash('sha256', Symbol::scanlines($pair, $scale)) === $pinned['scanlines'] && hash('sha256', Symbol::svg($pair)) === $pinned['svg'] && hash('sha256', Symbol::text($pair)) === $pinned['text'],
+        'its PNG rows, its SVG and its text are aamio-python\'s, byte for byte');
+    $png = Symbol::png($pair, $scale);
+    $idat = '';
+    for ($at = 8; $at + 8 <= strlen($png); $at += 12 + $length) {
+        $length = unpack('N', substr($png, $at, 4))[1];
+        if (substr($png, $at + 4, 4) === 'IDAT') {
+            $idat .= substr($png, $at + 8, $length);
+        }
+    }
+    $check(unpack('Nwidth/Nheight', substr($png, 16, 8)) === ['width' => 98 * $scale, 'height' => 49 * $scale] && hash('sha256', (string) gzuncompress($idat)) === $pinned['scanlines'],
+        'and its PNG is twice as wide as it is high and holds exactly those rows');
+
+    $small = Symbol::encode('aamio:scope/k7rq2m4xw5tbz3yd6ena');
+    $large = $right;
+    $rows = (new \Aamio\Qrcast\Pair($small, $large))->rows();
+    $width = $small->size + 2 * Symbol::QUIET;
+    $above = intdiv($large->size - $small->size, 2);
+    $leftPart = array_map(static fn (array $row): array => array_slice($row, 0, $width), $rows);
+    $outside = array_merge(array_slice($leftPart, 0, $above), array_slice($leftPart, $above + $width));
+    $check(count($rows) === $large->size + 2 * Symbol::QUIET && count($rows[0]) === $width + $large->size + 2 * Symbol::QUIET
+        && array_slice($leftPart, $above, $width) === $small->rows() && array_filter($outside, static fn (array $row): bool => in_array(true, $row, true)) === []
+        && array_map(static fn (array $row): array => array_slice($row, $width), $rows) === $large->rows(),
+        'of two codes of different size the smaller is centred on the larger, light above and below it');
+    $code = Symbol::encode('aamio:scope/k7rq2m4xw5tbz3yd6ena?n=stue-tv&t=1794150000');
+    $header = unpack('Nwidth/Nheight', substr(Symbol::png($code, 10), 16, 8));
+    $check($header === ['width' => ($code->size + 8) * 10, 'height' => ($code->size + 8) * 10], 'and a code alone is drawn square, as before');
+})();

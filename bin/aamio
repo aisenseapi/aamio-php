@@ -34,6 +34,8 @@ declare(strict_types=1);
  *   scope new NAME | scope add NAME (--key KEY | --address ADDRESS) | scope list | scope key NAME
  *   scope share NAME PARTNER --access read|write | scope remove NAME
  *   (a key given to scope add stays in the shell history, so scope share from runtime to runtime is better)
+ *   scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA]   (the signed card of a scope made here, and its proof)
+ *   (scope card: --name is a name the readers may keep the scope under, --valid-for how many seconds the signed card is good, 60 to 86400, 3600 if left out, and --via the media you prefer answers over, alone and in order, separated by commas, as lan,internet: where you are reached on each comes from this machine's transports)
  *   outbox pending | outbox retry [--id ID] | outbox forget ID | serve
  *   addon list                   (the add-ons installed beside aamio, and which of them run here)
  *   addon enable NAME            (let an installed add-on run here; disable takes it out again)
@@ -262,6 +264,7 @@ if ($command !== 'addon') {
         'scope key' => [['name'], 0, [], []],
         'scope share' => [['name', 'partner'], 0, ['access'], []],
         'scope remove' => [['name'], 0, [], []],
+        'scope card' => [['name'], 0, ['name', 'valid-for', 'via'], []],
         'channel open' => [['label'], 0, ['ttl', 'allow', 'gate'], []],
         'channel list' => [[], 0, [], []],
         'channel close' => [['label'], 0, [], []],
@@ -503,6 +506,13 @@ if ($command !== 'addon') {
         case 'scope key':
         case 'scope remove':
             $asUsage(static fn () => Runtime::checkScopeName($given[0]));
+            break;
+        case 'scope card':
+            $asUsage(static fn () => Runtime::checkScopeName($given[0]));
+            // A whole number, as aamio-python's command line takes it: the runtime says which ones a signed card takes.
+            if (isset($opts['valid-for']) && preg_match('/^-?[0-9]{1,15}$/D', (string) $opts['valid-for']) !== 1) {
+                fail('--valid-for is a whole number of seconds: how long the signed card is good, 60 to 86400, 3600 if left out.', 2);
+            }
             break;
         case 'scope share':
             $asUsage(static fn () => Runtime::checkScopeName($given[0]));
@@ -769,8 +779,10 @@ try {
                 out($runtime->scopeShare((string) ($args[2] ?? fail('scope share NAME PARTNER --access read|write')), (string) ($args[3] ?? fail('scope share NAME PARTNER --access read|write')), $opts['access'] ?? fail('scope share NAME PARTNER --access read|write')));
             } elseif ($action === 'remove') {
                 out($runtime->scopeRemove((string) ($args[2] ?? fail('scope remove NAME'))));
+            } elseif ($action === 'card') {
+                out($runtime->scopeCard((string) ($args[2] ?? fail('scope card NAME')), $opts['name'] ?? null, isset($opts['valid-for']) ? (int) $opts['valid-for'] : null, $opts['via'] ?? null));
             } else {
-                fail('scope new|add|list|key|share|remove');
+                fail('scope new|add|list|key|share|remove|card');
             }
             break;
         case 'outbox':

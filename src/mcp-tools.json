@@ -713,6 +713,51 @@
       }
     },
     {
+      "name": "aamio_scope_card",
+      "description": "The signed card of a scope made in this runtime's home, and its proof. Give both, as card and proof, to aamio_addon_qrcast_show_signed to show them or to aamio_addon_earshot_broadcast_signed to play them. Everything on the card is this runtime's own: the scope's write address, its public key, an end, and for each medium you name, where this machine's transport for it is reached. You give the media alone. Only a scope made here with aamio_scope_new is signed. One added from elsewhere is refused. A reader that checks sees that whoever holds this key made the card, but not whose key it is. Anyone can show a copy until the card ends.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "description": "the name of a scope made here, as aamio_scopes shows it"
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$",
+            "description": "a name the readers may keep the scope under"
+          },
+          "valid_for": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 86400,
+            "description": "how many seconds the card is good: 60 to 86400, 3600 if left out"
+          },
+          "via": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+            },
+            "minItems": 1,
+            "maxItems": 3,
+            "uniqueItems": true,
+            "description": "the media you prefer answers over, in order: internet, or a transport's medium, as lan or bt, alone"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "scope"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "aamio_board_tags",
       "description": "Every tag in use on the board with live counts of needs and offers, dotted children under their branch. Use it to pick where to look before finding or watching.",
       "inputSchema": {

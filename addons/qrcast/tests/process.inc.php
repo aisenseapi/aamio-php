@@ -21,7 +21,9 @@ use Aamio\AddonProcess;
 use Aamio\Addons;
 use Aamio\McpServer;
 use Aamio\Qrcast\Camera;
+use Aamio\Qrcast\Card;
 use Aamio\Qrcast\NothingSeen;
+use Aamio\Qrcast\Pair;
 use Aamio\Qrcast\Process;
 use Aamio\Qrcast\Programs;
 use Aamio\Qrcast\Reader;
@@ -484,8 +486,8 @@ echo "qrcast: the process\n";
     $row = json_decode($out, true)['addons'][0] ?? [];
     $commands = $row['commands'] ?? [];
     sort($commands);
-    $check($code === 0 && ($row['name'] ?? null) === 'qrcast' && ($row['version'] ?? null) === Process::VERSION && ($row['named_in'] ?? null) === 'AAMIO_ADDONS' && $commands === ['card', 'read', 'scan', 'show']
-        && ($row['mcp_tools'] ?? null) === ['aamio_addon_qrcast_show', 'aamio_addon_qrcast_read', 'aamio_addon_qrcast_scan'] && ($row['environment'] ?? null) === ['DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY'], 'the core lists qrcast from its manifest without running it');
+    $check($code === 0 && ($row['name'] ?? null) === 'qrcast' && ($row['version'] ?? null) === Process::VERSION && ($row['named_in'] ?? null) === 'AAMIO_ADDONS' && $commands === ['card', 'read', 'scan', 'show', 'show-signed']
+        && ($row['mcp_tools'] ?? null) === ['aamio_addon_qrcast_show', 'aamio_addon_qrcast_show_signed', 'aamio_addon_qrcast_read', 'aamio_addon_qrcast_scan'] && ($row['environment'] ?? null) === ['DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY'], 'the core lists qrcast from its manifest without running it');
     $tools = [];
     foreach (Addons::tools(McpServer::coreTools()) as $tool) {
         $tools[$tool['name']] = $tool;
@@ -677,4 +679,213 @@ require_once dirname(__DIR__, 2) . '/earshot/autoload.php';
     foreach ($shown as $path) {
         Programs::clean(dirname($path));
     }
+})();
+
+// Signed cards, format 1, as aamio-python's test_qrcast_process.py says it: a signed card and its proof drawn here as
+// two codes side by side, shown over MCP only when the card is this runtime's own, what the proofs seen beside a card
+// say of it, and a scan that looks a moment longer for the proof of a card with a key.
+echo "qrcast: signed cards\n";
+
+(static function () use ($root, $check, $childPhp, $cliRun): void {
+    $proofs = json_decode((string) file_get_contents(dirname(__DIR__, 3) . '/tests/card_vectors.json'), true, 512, JSON_THROW_ON_ERROR)['proof'];
+    $cases = array_column($proofs['cases'], null, 'id');
+    $signed = $cases['valid'];
+    $wrong = $cases['wrong_signer']['proof'];
+    $signer = $proofs['public_key'];
+    $address = 'k7rq2m4xw5tbz3yd6ena';
+    $other = 'm2n3p4q5r6s7t2u3v4w5';
+    $key = 'ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ';
+    $now = 1794150000;
+    $plain = 'aamio:scope/' . $address . '?n=stue-tv&t=' . ($now + 3600);
+    $folder = $root . DIRECTORY_SEPARATOR . 'qrcast-signed';
+    @mkdir($folder, 0700, true);
+    $request = static fn (string $kind, string $call, array $arguments = [], ?string $ownKey = null): array => ['aamio_addon' => 2, 'kind' => $kind, 'name' => $call, 'arguments' => $arguments, 'subject' => null, 'own_key' => $ownKey, 'state_dir' => null, 'deadline_seconds' => 90, 'aamio' => ['version' => '0.4.5', 'runtime' => 'php']];
+    // Over MCP the core passes the runtime's own key, here the key of the vectors' signer unless another is given.
+    $signedRequest = static fn (string $kind, array $arguments, ?string $ownKey = null): array => $request($kind, $kind === 'command' ? 'show-signed' : 'aamio_addon_qrcast_show_signed', $arguments, $kind === 'tool' ? ($ownKey ?? $signer) : null);
+    $shown = [];
+    $seams = static function (array $texts = [], ?int $at = null) use (&$shown, $now): array {
+        return [
+            'display' => static function (string $path) use (&$shown): string {
+                $shown[] = $path;
+
+                return 'fake-viewer';
+            },
+            'read_local' => static fn (string $data): array => $texts,
+            'clock' => static fn (): int => $at ?? $now,
+        ];
+    };
+    $both = ['card' => $signed['card'], 'proof' => $signed['proof']];
+    $pair = new Pair(Symbol::encode($signed['card']), Symbol::encode($signed['proof']));
+
+    $out = $folder . DIRECTORY_SEPARATOR . 'signed.png';
+    $said = Process::handle($signedRequest('command', $both + ['out' => $out]), $seams());
+    $result = $said['result'];
+    $check($said['exit_code'] === 0 && ($result['status'] ?? null) === 'written' && ($result['engine'] ?? null) === 'local' && ($result['card'] ?? null) === $signed['card'] && ($result['proof'] ?? null) === $signed['proof']
+        && ($result['signed_by'] ?? null) === $signer && ($result['code'] ?? null) === ['version' => 6, 'modules' => 41, 'proof_version' => 6, 'proof_modules' => 41, 'error_correction' => 'M', 'quiet_zone' => 4]
+        && str_contains($result['note'] ?? '', 'the one on the right its signature') && str_ends_with($result['note'] ?? '', ' ' . Process::SIGNED) && file_get_contents($out) === Symbol::png($pair, 20) && $shown === [],
+        'show-signed draws the card and its proof here as two codes side by side, and writes them to the new file', json_encode($result));
+    $formats = [];
+    foreach (['svg' => 'svg', 'txt' => 'text'] as $ending => $format) {
+        $file = $folder . DIRECTORY_SEPARATOR . 'signed.' . $ending;
+        $written = Process::handle($signedRequest('command', $both + ['out' => $file]), $seams());
+        $formats[] = $written['exit_code'] === 0 && ($written['result']['format'] ?? null) === $format && file_get_contents($file) === ($format === 'svg' ? Symbol::svg($pair) : Symbol::text($pair));
+    }
+    $check($formats === [true, true], 'and as SVG or as text, by the ending');
+    $seen = Process::handle($request('command', 'read', ['file' => $out]));
+    $check(Programs::which('zbarimg') !== null
+        ? ($seen['result']['signature'] ?? null) === 'verified' && ($seen['result']['signed_by'] ?? null) === $signer && str_contains($seen['result']['bind'] ?? '', 'signed by the key it carries')
+        : $seen['exit_code'] === 5 && ($seen['result']['reason'] ?? null) === 'no_reader',
+        Programs::which('zbarimg') !== null ? 'and the picture reads back with zbarimg as two codes: the card, signed' : 'and the picture is read with zbarimg, which this machine does not have, as it says', json_encode($seen['result']));
+
+    // Over MCP only this runtime's own signed card is shown.
+    $said = Process::handle($signedRequest('tool', $both), $seams());
+    $check($said['exit_code'] === 0 && ($said['result']['status'] ?? null) === 'shown' && count($shown) === 1 && str_ends_with($said['result']['note'] ?? '', ' ' . Process::SIGNED)
+        && str_contains($said['result']['note'] ?? '', 'aamio_board_find with scope and wait'), 'over MCP the runtime\'s own signed card is shown on this machine\'s screen', json_encode($said['result']));
+    $said = Process::handle($signedRequest('tool', $both, $key), $seams());
+    $check($said['exit_code'] === 2 && ($said['result']['reason'] ?? null) === 'not_this_runtimes_card' && count($shown) === 1, 'and a card signed by another key is refused there', json_encode($said['result']));
+    foreach ($shown as $path) {
+        Programs::clean(dirname($path));
+    }
+
+    // Shown only whole and fitting, and not past its end.
+    $wrongs = [];
+    foreach ([
+        [['proof' => $signed['proof']], 'no_card'],
+        [['card' => $signed['card']], 'no_proof'],
+        [['card' => $signed['card'], 'proof' => $wrong], 'invalid_proof'],
+        [['card' => $signed['card'], 'proof' => $signed['proof'] . "\n"], 'invalid_proof'],
+        [['card' => $signed['card'] . "\n", 'proof' => $signed['proof']], 'invalid_card'],
+        [['card' => 'aamio:scope/' . $address, 'proof' => $signed['proof']], 'invalid_proof'],
+    ] as [$arguments, $reason]) {
+        $shown = [];
+        $said = Process::handle($signedRequest('command', $arguments), $seams());
+        if ($said['exit_code'] !== 2 || ($said['result']['reason'] ?? null) !== $reason || $shown !== []) {
+            $wrongs[] = $reason . ': ' . json_encode($said['result']);
+        }
+    }
+    $check($wrongs === [], 'a signed card is shown only whole and fitting: no card, no proof, another key\'s, a line ending, a changed card or a card without a key are refused', implode('; ', $wrongs));
+    $said = Process::handle($signedRequest('command', $both), $seams([], 2000000000));
+    $check($said['exit_code'] === 2 && ($said['result']['reason'] ?? null) === 'card_expired' && str_contains($said['result']['fix'] ?? '', 'aamio scope card'), 'and a signed card past its end is not shown', json_encode($said['result']));
+
+    // What a proof seen says of the card.
+    $picture = $folder . DIRECTORY_SEPARATOR . 'seen.png';
+    file_put_contents($picture, "\x89PNG\r\n\x1a\n" . str_repeat("\0", 32));
+    $read = static fn (array $texts): array => Process::handle($request('command', 'read', ['file' => $picture]), $seams($texts));
+    $one = $read([$signed['card'], $signed['proof']])['result'];
+    $turned = $read([$signed['proof'], $signed['card']])['result'];
+    $check(($one['signature'] ?? null) === 'verified' && ($one['signed_by'] ?? null) === $signer && ($turned['signature'] ?? null) === 'verified'
+        && str_contains($one['bind'] ?? '', 'signed by the key it carries') && str_contains($one['bind'] ?? '', 'does not say whose key it is'), 'a card seen with its proof is verified, in either order', json_encode($one));
+    $lone = $read([$signed['card']])['result'];
+    $check(($lone['signature'] ?? null) === 'unverified' && !isset($lone['signed_by']) && str_contains($lone['bind'] ?? '', 'came without a signature'), 'one seen without it is unverified', json_encode($lone));
+    $bad = $read([$signed['card'], $wrong])['result'];
+    $check(($bad['signature'] ?? null) === 'invalid_proof' && str_contains($bad['bind'] ?? '', 'does not fit it') && str_contains($bad['note'] ?? '', 'does not fit it'), 'and one seen with a proof that does not fit it is invalid_proof', json_encode($bad));
+    $keyless = $read([$plain])['result'];
+    $check(($keyless['signature'] ?? null) === 'unverified' && !array_key_exists('bind', $keyless), 'a card without a key reads as before', json_encode($keyless));
+    $two = $read([$signed['card'], 'aamio:scope/' . $other . '?n=kjokken', $wrong])['result'];
+    $check(($two['signature'] ?? null) === 'unverified', 'with two cards seen, a proof that fits neither is not pinned on the first', json_encode($two));
+    $turned = $cases['signed_nonstandard_field_order'];
+    $same = $read([$signed['card'], $turned['card'], $turned['proof']])['result'];
+    $check(($same['signature'] ?? null) === 'verified' && !array_key_exists('also_seen', $same), 'one card written two ways: the proof fits the bytes it was made for', json_encode($same));
+    $alone = $read([$signed['proof']]);
+    $check($alone['exit_code'] === 3 && ($alone['result']['reason'] ?? null) === 'signature_without_card' && ($alone['result']['seen'] ?? null) === [['text' => $signed['proof'], 'reason' => 'signature_without_card']]
+        && str_contains($alone['result']['note'] ?? '', 'not the card it signs'), 'and a proof seen alone is no card, and is said as the signature of one', json_encode($alone['result']));
+
+    // A PHP without the sodium extension never calls a proof invalid: the card is read as unverified, the answer says why
+    // and how to get it, and a signed card is not shown, since nothing here can check its proof.
+    Card::$sodiumHere = false;
+    try {
+        $blind = $read([$signed['card'], $signed['proof']])['result'];
+        $before = count($shown);
+        $refusal = Process::handle($signedRequest('command', $both), $seams());
+    } finally {
+        Card::$sodiumHere = null;
+    }
+    $check(($blind['signature'] ?? null) === 'unverified' && !isset($blind['signed_by']) && str_contains($blind['note'] ?? '', 'this PHP cannot check one')
+        && str_contains($blind['note'] ?? '', 'extension=sodium') && str_contains($blind['bind'] ?? '', 'this PHP cannot check it') && !str_contains($blind['bind'] ?? '', 'does not fit'),
+        'a PHP without sodium reads a signed card as unverified and says why, and never calls its proof invalid', json_encode($blind));
+    $check($refusal['exit_code'] === 5 && ($refusal['result']['reason'] ?? null) === 'no_sodium' && str_contains($refusal['result']['fix'] ?? '', 'extension=sodium') && count($shown) === $before,
+        'and shows no signed card, as it cannot check the proof', json_encode($refusal['result']));
+
+    // A scan looks a moment longer for the proof of a card with a key, by a clock that moves on a quarter second at each look.
+    $scanWith = static function (array $frames, array $seen) use ($request, $now): array {
+        $closed = false;
+        $at = (float) $now;
+        $said = Process::handle($request('command', 'scan', ['seconds' => '20']), [
+            'read_local' => static fn (string $data): array => [],
+            'display' => static fn (string $path): string => 'fake-viewer',
+            'frames' => static function (int $seconds, ?string $which) use ($frames, &$closed): \Generator {
+                try {
+                    foreach ($frames as $frame) {
+                        yield $frame;
+                    }
+                } finally {
+                    $closed = true;
+                }
+            },
+            'read_frame' => static fn (int $width, int $height, string $gray): array => $seen[$gray] ?? [],
+            'clock' => static function () use (&$at): float {
+                $at += 0.25;
+
+                return $at;
+            },
+        ]);
+
+        return [$said, $closed];
+    };
+    [$said, $closed] = $scanWith([[640, 480, 'card'], [640, 480, 'card'], [640, 480, 'both'], [640, 480, 'never']], ['card' => [$signed['card']], 'both' => [$signed['card'], $signed['proof']]]);
+    $check(($said['result']['signature'] ?? null) === 'verified' && ($said['result']['frames'] ?? null) === 3 && $closed, 'scan holds a card with a key while it looks for the proof, and reads it as signed when the proof comes', json_encode($said['result']));
+    [$said] = $scanWith(array_fill(0, 40, [640, 480, 'card']), ['card' => [$signed['card']]]);
+    $check($said['exit_code'] === 0 && ($said['result']['signature'] ?? null) === 'unverified' && ($said['result']['frames'] ?? 99) < 10, 'and says it unverified when no proof comes in three seconds more: ' . ($said['result']['frames'] ?? '?') . ' frames', json_encode($said['result']));
+    [$said] = $scanWith([[640, 480, 'proof'], [640, 480, 'card']], ['proof' => [$signed['proof']], 'card' => [$signed['card']]]);
+    $check(($said['result']['signature'] ?? null) === 'verified' && ($said['result']['frames'] ?? null) === 2, 'a proof seen before its card counts', json_encode($said['result']));
+    [$said] = $scanWith([[640, 480, 'plain'], [640, 480, 'never']], ['plain' => [$plain]]);
+    $check(($said['result']['frames'] ?? null) === 1 && ($said['result']['signature'] ?? null) === 'unverified', 'and a card without a key is said at once, as before', json_encode($said['result']));
+
+    // A card the core signed, shown and read back through the core. The add-on's process is the PHP the core runs on, with
+    // the ini that PHP has: where sodium is loaded on the command line alone, as in this test, both are given an ini that
+    // loads it, and nothing is loaded twice.
+    [, $able] = $cliRun([PHP_BINARY, '-r', 'echo extension_loaded("sodium") && extension_loaded("curl") ? "yes" : "no";']);
+    $savedIni = getenv('PHPRC');
+    $php = $childPhp;
+    if (trim($able) !== 'yes') {
+        $ini = $folder . DIRECTORY_SEPARATOR . 'ini';
+        @mkdir($ini, 0700, true);
+        file_put_contents($ini . DIRECTORY_SEPARATOR . 'php.ini', 'extension_dir="' . ini_get('extension_dir') . "\"\nextension=sodium\nextension=curl\n");
+        putenv('PHPRC=' . $ini);
+        $php = [PHP_BINARY];
+    }
+    putenv('AAMIO_ADDONS=' . dirname(__DIR__));
+    Addons::reset();
+    AddonProcess::resetLimits();
+    $cli = static fn (array $words, string $home): array => $cliRun(array_merge($php, [dirname(__DIR__, 3) . '/bin/aamio', '--home', $home, '--host', 'http://127.0.0.1:9', '--no-archive'], $words));
+    $home = $root . DIRECTORY_SEPARATOR . 'qr-signed-home';
+    [$code] = $cli(['scope', 'new', 'stue'], $home);
+    [$code2, $out] = $cli(['scope', 'card', 'stue', '--name', 'stue-tv'], $home);
+    $made = json_decode($out, true) ?? [];
+    $written = $folder . DIRECTORY_SEPARATOR . 'cli-signed.png';
+    [$code3, $out] = $cli(['addon', 'qrcast', 'show-signed', (string) ($made['card'] ?? ''), (string) ($made['proof'] ?? ''), '--out', $written], $home);
+    $shownThere = json_decode($out, true) ?? [];
+    $check($code === 0 && $code2 === 0 && $code3 === 0 && ($shownThere['status'] ?? null) === 'written' && ($shownThere['signed_by'] ?? null) === ($made['key'] ?? false) && is_file($written),
+        'a card the core signed is drawn by show-signed in a process of its own', json_encode([$made, $shownThere]));
+    [$code, $out] = $cli(['addon', 'qrcast', 'read', $written], $home);
+    $back = json_decode($out, true) ?? [];
+    $check(Programs::which('zbarimg') !== null
+        ? $code === 0 && ($back['signature'] ?? null) === 'verified' && ($back['signed_by'] ?? null) === ($made['key'] ?? false) && ($back['card']['name'] ?? null) === 'stue-tv'
+        : $code === 5 && ($back['reason'] ?? null) === 'no_reader',
+        Programs::which('zbarimg') !== null ? 'and read through the core reads it back as signed by the home\'s key' : 'and read through the core says there is no zbarimg here, with what to do', json_encode($back));
+    // Over MCP the core gives the add-on the runtime's own key: its own signed card is drawn, and another key's is refused.
+    $runtime = new Runtime($home, 'https://fake.test', null, false, static function (string $line): void {
+    });
+    $server = new McpServer($runtime);
+    $mcpOut = $folder . DIRECTORY_SEPARATOR . 'mcp-signed.svg';
+    $own = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_qrcast_show_signed', 'arguments' => ['card' => (string) ($made['card'] ?? ''), 'proof' => (string) ($made['proof'] ?? ''), 'out' => $mcpOut]]]);
+    $theirs = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_qrcast_show_signed', 'arguments' => $both + ['out' => $folder . DIRECTORY_SEPARATOR . 'mcp-theirs.svg']]]);
+    $runtime->close();
+    $check(($own['result']['isError'] ?? null) === false && ($own['result']['structuredContent']['status'] ?? null) === 'written' && is_file($mcpOut)
+        && ($theirs['result']['isError'] ?? null) === true && ($theirs['result']['structuredContent']['reason'] ?? null) === 'not_this_runtimes_card',
+        'over MCP through the core the runtime\'s own signed card is drawn, and one signed by another key is refused', json_encode([$own['result'] ?? $own, $theirs['result'] ?? $theirs]));
+    $savedIni === false ? putenv('PHPRC') : putenv('PHPRC=' . $savedIni);
+    putenv('AAMIO_ADDONS');
+    Addons::reset();
+    AddonProcess::resetLimits();
 })();

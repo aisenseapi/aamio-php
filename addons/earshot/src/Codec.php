@@ -341,6 +341,37 @@ final class Codec
     /** The WAV for 1 to 128 bytes in one of the three modes: mono 16-bit PCM at 48 kHz, as aisense makes it. */
     public static function encode(string $payload, string $mode = 'audible'): string
     {
+        return self::wav(self::pcm($payload, $mode));
+    }
+
+    /** The band above $mode, which a listener that takes the first band with a packet in it reaches after $mode's own, or null. */
+    public static function bandAfter(mixed $mode): ?string
+    {
+        $at = array_search($mode, self::MODES, true);
+
+        return $at !== false && $at < count(self::MODES) - 1 ? self::MODES[$at + 1] : null;
+    }
+
+    /**
+     * One WAV with two packets, $first in $mode and then, after $gapSeconds of silence, $second in the band above it.
+     *
+     * A signed card plays so: the card, and its proof in the band above. A listener that takes the first band with a packet
+     * in it, as aisense does and as this decoder does in auto mode, hears the card in its own band as it did before any
+     * card was signed, and the proof is in a band it comes to only when the card's band has nothing.
+     */
+    public static function encodeAfter(string $first, string $second, string $mode = 'audible', float $gapSeconds = 1.0): string
+    {
+        $after = self::bandAfter($mode);
+        if ($after === null) {
+            throw new \InvalidArgumentException('A second packet goes in the band above the first, and ultrasound has none above it.');
+        }
+
+        return self::wav(self::pcm($first, $mode) . str_repeat("\0", 2 * (int) ($gapSeconds * self::SAMPLE_RATE)) . self::pcm($second, $after));
+    }
+
+    /** The samples of one packet, with the lead of silence before and after it. */
+    private static function pcm(string $payload, string $mode): string
+    {
         if (!isset(self::SETS[$mode])) {
             throw new \InvalidArgumentException('Mode must be audible, high or ultrasound.');
         }
@@ -370,7 +401,7 @@ final class Codec
             $pcm .= $tones[$sets[$position % 3][$value]];
         }
 
-        return self::wav($pcm . $quiet);
+        return $pcm . $quiet;
     }
 
     // ------------------------------------------------------------------ reading a recording

@@ -146,7 +146,7 @@ echo "earshot: the process\n";
     $result = $said['result'];
     $check($said['exit_code'] === 0 && ($result['card']['via'] ?? null) === ['lan', 'internet'] && ($result['card']['key'] ?? null) === $key
         && str_contains($result['bind'] ?? '', 'aamio partner add rom-42 ' . $key) && str_contains($result['bind'] ?? '', 'aamio transport bind rom-42 TRANSPORT') && str_contains($result['bind'] ?? '', 'the medium lan')
-        && str_contains($result['bind'] ?? '', 'not signed') && str_contains($result['next'], 'aamio scope add rom-42'), 'a card heard with media and a key says how to bind, and binds nothing');
+        && str_contains($result['bind'] ?? '', 'came without a signature') && ($result['signature'] ?? null) === 'unverified' && str_contains($result['next'], 'aamio scope add rom-42'), 'a card heard with media and a key says how to bind, and binds nothing');
     $said = Process::handle($request('tool', 'aamio_addon_earshot_listen'), $world('aamio:scope/' . $address . '?n=rom-42&v=lan')->seams());
     $check(str_contains($said['result']['bind'] ?? '', 'carries no key'), 'a card that names a medium and carries no key binds nothing');
     $said = Process::handle($request('tool', 'aamio_addon_earshot_listen'), $world('aamio:scope/' . $address . '?n=rom-42')->seams());
@@ -534,7 +534,8 @@ echo "earshot: the process\n";
     $commands = $row['commands'] ?? [];
     sort($commands);
     $check($code === 0 && ($row['name'] ?? null) === 'earshot' && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === Process::VERSION && ($row['named_in'] ?? null) === 'AAMIO_ADDONS' && ($row['environment'] ?? null) === ['XDG_RUNTIME_DIR', 'PULSE_SERVER'], 'the core reads the manifest and lists earshot without running it');
-    $check($commands === ['broadcast', 'card', 'decode', 'listen'] && ($row['mcp_tools'] ?? null) === ['aamio_addon_earshot_broadcast', 'aamio_addon_earshot_listen', 'aamio_addon_earshot_decode'], 'with its commands and its tools');
+    $check($commands === ['broadcast', 'broadcast-signed', 'card', 'decode', 'listen']
+        && ($row['mcp_tools'] ?? null) === ['aamio_addon_earshot_broadcast', 'aamio_addon_earshot_broadcast_signed', 'aamio_addon_earshot_listen', 'aamio_addon_earshot_decode'], 'with its commands and its tools');
     $tools = [];
     foreach (Addons::tools(McpServer::coreTools()) as $tool) {
         $tools[$tool['name']] = $tool;
@@ -759,4 +760,215 @@ echo "earshot: the process\n";
         && !str_contains($note, 'No enabled transport on this machine says'), 'over MCP a medium whose transport has no address goes on the card alone, and nothing is wrong', json_encode($said['result']));
     $said = Process::handle($tool($hereSaid), $seams);
     $check(str_contains($said['result']['note'] ?? '', 'No enabled transport on this machine says where it is reached over ble'), 'and a medium no transport said anything of is said as before', json_encode($said['result']));
+})();
+
+// Signed cards, format 1, as aamio-python's test_earshot_process.py says it: the card in its band and the proof after it
+// in the band above, made here as one sound, played over MCP only when the card is this runtime's own, and what a
+// listener hears of a signed card and of one without its proof.
+echo "earshot: signed cards\n";
+
+(static function () use ($root, $check, $childPhp, $cliRun): void {
+    $proofs = json_decode((string) file_get_contents(dirname(__DIR__, 3) . '/tests/card_vectors.json'), true, 512, JSON_THROW_ON_ERROR)['proof'];
+    $cases = array_column($proofs['cases'], null, 'id');
+    $signed = $cases['valid'];
+    $wrong = $cases['wrong_signer']['proof'];
+    $signer = $proofs['public_key'];
+    $address = 'k7rq2m4xw5tbz3yd6ena';
+    $key = 'ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ';
+    $now = 1794150000;
+    $timed = 'aamio:scope/' . $address . '?n=rom-42&t=' . ($now + 3600);
+    $folder = $root . DIRECTORY_SEPARATOR . 'earshot-signed';
+    @mkdir($folder, 0700, true);
+    // The sound of the valid signed card, the card in its band and the proof after it in the band above, as aamio-python
+    // and the Node add-on make it too: sha256 of the WAV for a card played in audible, and in high.
+    $pinned = ['audible' => 'cc3a2155f2deddb64b3801330b98b8ad5a16a412aa8861d321feb2d45697a27f', 'high' => '5688ef732b71e4921b7d210da87a0ccaf7e8c17b987d96946c151c86ae4ded23'];
+    $request = static fn (string $kind, string $call, array $arguments = [], ?string $ownKey = null): array => ['aamio_addon' => 2, 'kind' => $kind, 'name' => $call, 'arguments' => $arguments, 'subject' => null, 'own_key' => $ownKey, 'state_dir' => null, 'deadline_seconds' => 90, 'aamio' => ['version' => '0.4.5', 'runtime' => 'php']];
+    // Over MCP the core passes the runtime's own key, here the key of the vectors' signer unless another is given.
+    $signedRequest = static fn (string $kind, array $arguments, ?string $ownKey = null): array => $request($kind, $kind === 'command' ? 'broadcast-signed' : 'aamio_addon_earshot_broadcast_signed', $arguments, $kind === 'tool' ? ($ownKey ?? $signer) : null);
+    $signedSound = static fn (string $mode = 'audible'): string => Codec::encodeAfter($signed['card'], $signed['proof'], $mode, Process::PAUSE);
+    /** aisense and a speaker as the process sees them, and what each was asked. */
+    $world = static function (?string $text = null, ?int $at = null) use ($now): object {
+        return new class ($text, $at ?? $now) {
+            public array $encoded = [];
+            public array $decoded = [];
+            public array $sounds = [];
+            public array $pauses = [];
+
+            public function __construct(public ?string $text, public int $at)
+            {
+            }
+
+            public function seams(): array
+            {
+                return [
+                    'encode' => function (string $card, string $mode): string {
+                        $this->encoded[] = [$card, $mode];
+
+                        return Codec::encode($card, $mode);
+                    },
+                    // As it hears every sound: the text it was given, in audible.
+                    'decode' => function (string $sound, string $mode): array {
+                        $this->decoded[] = [strlen($sound), $mode];
+
+                        return ['data_base64' => base64_encode((string) $this->text), 'byte_length' => strlen((string) $this->text), 'text' => $this->text, 'protocol' => 'aisense-audio-v2', 'corrected_bits' => 0, 'mode' => 'audible'];
+                    },
+                    'play' => function (string $path): string {
+                        $this->sounds[] = (string) @file_get_contents($path);
+
+                        return 'fake-player';
+                    },
+                    'pause' => function (float $seconds): void {
+                        $this->pauses[] = $seconds;
+                    },
+                    'clock' => fn (): int => $this->at,
+                ];
+            }
+        };
+    };
+
+    // The card plays, and then its proof in the band above.
+    $made = [];
+    foreach (['audible' => 'high', 'high' => 'ultrasound'] as $mode => $above) {
+        $sound = $signedSound($mode);
+        $made[] = hash('sha256', $sound) === $pinned[$mode] && (Codec::decode($sound)['data'] ?? null) === $signed['card'] && (Codec::decode($sound, $mode)['data'] ?? null) === $signed['card']
+            && (Codec::decode($sound, $above)['data'] ?? null) === $signed['proof'] && Codec::bandAfter($mode) === $above;
+    }
+    $refused = null;
+    try {
+        Codec::encodeAfter('a', 'b', 'ultrasound');
+    } catch (\InvalidArgumentException $error) {
+        $refused = $error;
+    }
+    $check($made === [true, true] && Codec::bandAfter('ultrasound') === null && $refused !== null,
+        'a signed card plays the card and then its proof in the band above, the sound aamio-python makes byte for byte: a listener that knows no proof hears the card, as before');
+
+    // broadcast-signed makes the sound here and sends nothing to aisense.
+    $w = $world();
+    $said = Process::handle($signedRequest('tool', ['card' => $signed['card'], 'proof' => $signed['proof'], 'repeat' => 2]), $w->seams());
+    $result = $said['result'];
+    $check($said['exit_code'] === 0 && ($result['status'] ?? null) === 'played' && ($result['engine'] ?? null) === 'local' && $w->encoded === [] && $w->decoded === []
+        && ($result['mode'] ?? null) === 'audible' && ($result['proof_mode'] ?? null) === 'high' && ($result['signed_by'] ?? null) === $signer && ($result['proof'] ?? null) === $signed['proof']
+        && $w->sounds === [$signedSound(), $signedSound()] && $w->pauses === [Process::PAUSE] && ($result['duration_seconds'] ?? null) === 30.3
+        && str_contains($result['note'] ?? '', 'its signature after it in high, which many speakers and microphones lose') && str_contains($result['note'] ?? '', 'Both together take 30.3 seconds'),
+        'broadcast-signed plays both, made here, and nothing goes to aisense', json_encode($result));
+
+    // Written to a file, and heard back as signed.
+    $out = $folder . DIRECTORY_SEPARATOR . 'signed.wav';
+    $said = Process::handle($signedRequest('command', ['card' => $signed['card'], 'proof' => $signed['proof'], 'mode' => 'high', 'out' => $out]), $world()->seams());
+    $check($said['exit_code'] === 0 && ($said['result']['status'] ?? null) === 'written' && file_get_contents($out) === $signedSound('high') && ($said['result']['proof_mode'] ?? null) === 'ultrasound',
+        'broadcast-signed --out writes the card in high and its proof in ultrasound', json_encode($said['result']));
+    $heard = Process::handle($request('command', 'decode', ['file' => $out, 'engine' => 'local']), $world()->seams())['result'];
+    $check(($heard['status'] ?? null) === 'heard' && ($heard['mode'] ?? null) === 'high' && ($heard['signature'] ?? null) === 'verified' && ($heard['signed_by'] ?? null) === $signer
+        && str_contains($heard['bind'] ?? '', 'signed by the key it carries'), 'and the file is heard back as signed', json_encode($heard));
+    $audible = $folder . DIRECTORY_SEPARATOR . 'signed-audible.wav';
+    file_put_contents($audible, $signedSound('audible'));
+    $w = $world($signed['card']);
+    $heard = Process::handle($request('command', 'decode', ['file' => $audible]), $w->seams())['result'];
+    $check(($heard['engine'] ?? null) === 'aisense' && ($heard['signature'] ?? null) === 'verified' && count($w->decoded) === 1,
+        'the proof is read here from the same recording whichever engine heard the card, and nothing more goes to aisense', json_encode($heard));
+
+    // Played only whole and fitting.
+    $wrongs = [];
+    foreach ([
+        [['proof' => $signed['proof']], 'no_card'],
+        [['card' => $signed['card']], 'no_proof'],
+        [['card' => $signed['card'], 'proof' => $wrong], 'invalid_proof'],
+        [['card' => $signed['card'] . "\n", 'proof' => $signed['proof']], 'invalid_card'],
+        [['card' => $signed['card'], 'proof' => $signed['proof'], 'mode' => 'ultrasound'], 'no_band_above_ultrasound'],
+        [['card' => $signed['card'], 'proof' => $signed['proof'], 'mode' => 'loud'], 'invalid_mode'],
+        [['card' => $signed['card'], 'proof' => $signed['proof'], 'repeat' => '4'], 'invalid_repeat'],
+    ] as [$arguments, $reason]) {
+        $w = $world();
+        $said = Process::handle($signedRequest('command', $arguments), $w->seams());
+        if ($said['exit_code'] !== 2 || ($said['result']['reason'] ?? null) !== $reason || $w->sounds !== []) {
+            $wrongs[] = $reason . ': ' . json_encode($said['result']);
+        }
+    }
+    $check($wrongs === [], 'a signed card is played only whole and fitting: no card, no proof, another key\'s, a changed card, ultrasound, no such mode or four times are refused', implode('; ', $wrongs));
+    $said = Process::handle($signedRequest('tool', ['card' => $signed['card'], 'proof' => $signed['proof']], $key), $world()->seams());
+    $check($said['exit_code'] === 2 && ($said['result']['reason'] ?? null) === 'not_this_runtimes_card', 'over MCP only this runtime\'s own signed card is played', json_encode($said['result']));
+    $said = Process::handle($signedRequest('command', ['card' => $signed['card'], 'proof' => $signed['proof']]), $world(null, 2000000000)->seams());
+    $check(($said['result']['reason'] ?? null) === 'card_expired', 'and none past its end', json_encode($said['result']));
+
+    // What a listener hears of a signed card, and of one without its proof.
+    $count = 0;
+    $hear = static function (string $sound) use ($folder, $request, $world, &$count): array {
+        $path = $folder . DIRECTORY_SEPARATOR . 'heard-' . ++$count . '.wav';
+        file_put_contents($path, $sound);
+
+        return Process::handle($request('command', 'decode', ['file' => $path, 'engine' => 'local']), $world()->seams());
+    };
+    $alone = $hear(Codec::encode($signed['card'], 'audible'))['result'];
+    $check(($alone['signature'] ?? null) === 'unverified' && !isset($alone['signed_by']) && str_contains($alone['bind'] ?? '', 'came without a signature'), 'a signed card heard without its proof is unverified', json_encode($alone));
+    $bad = $hear(Codec::encodeAfter($signed['card'], $wrong, 'audible', Process::PAUSE))['result'];
+    $check(($bad['signature'] ?? null) === 'invalid_proof' && str_contains($bad['note'] ?? '', 'does not fit it') && str_contains($bad['bind'] ?? '', 'does not fit it'), 'one heard with a proof that does not fit it is invalid_proof', json_encode($bad));
+    $proofOnly = $hear(Codec::encode($signed['proof'], 'audible'));
+    $check($proofOnly['exit_code'] === 3 && ($proofOnly['result']['reason'] ?? null) === 'signature_without_card' && ($proofOnly['result']['heard']['text'] ?? null) === $signed['proof']
+        && str_contains($proofOnly['result']['note'] ?? '', 'not the card it signs'), 'a proof heard alone is no card, and is said as the signature of one', json_encode($proofOnly['result']));
+
+    // A PHP without the sodium extension never calls a proof invalid: the card is heard as unverified, the answer says why
+    // and how to get it, and a signed card is not played, since nothing here can check its proof.
+    Card::$sodiumHere = false;
+    try {
+        $blind = $hear(Codec::encodeAfter($signed['card'], $signed['proof'], 'audible', Process::PAUSE))['result'];
+        $w = $world();
+        $refusal = Process::handle($signedRequest('command', ['card' => $signed['card'], 'proof' => $signed['proof']]), $w->seams());
+    } finally {
+        Card::$sodiumHere = null;
+    }
+    $check(($blind['signature'] ?? null) === 'unverified' && !isset($blind['signed_by']) && str_contains($blind['note'] ?? '', 'this PHP cannot check one')
+        && str_contains($blind['note'] ?? '', 'extension=sodium') && str_contains($blind['bind'] ?? '', 'this PHP cannot check it') && !str_contains($blind['bind'] ?? '', 'does not fit'),
+        'a PHP without sodium hears a signed card as unverified and says why, and never calls its proof invalid', json_encode($blind));
+    $check($refusal['exit_code'] === 5 && ($refusal['result']['reason'] ?? null) === 'no_sodium' && str_contains($refusal['result']['fix'] ?? '', 'extension=sodium') && $w->sounds === [],
+        'and plays no signed card, as it cannot check the proof', json_encode($refusal['result']));
+    // The card in high and its proof in audible, as no earshot plays it: the bands above the proof's are looked through for the card.
+    $turned = $hear(Codec::encodeAfter($signed['proof'], $signed['card'], 'audible', Process::PAUSE))['result'];
+    $check(($turned['status'] ?? null) === 'heard' && ($turned['mode'] ?? null) === 'high' && ($turned['signature'] ?? null) === 'verified', 'and a proof heard first has the bands above looked through for its card', json_encode($turned));
+    $plain = $hear(Codec::encode($timed, 'audible'))['result'];
+    $check(($plain['signature'] ?? null) === 'unverified' && !array_key_exists('bind', $plain), 'a card without a key is heard as before', json_encode($plain));
+
+    // A card the core signed, played and heard back through the core. The add-on's process is the PHP the core runs on, with
+    // the ini that PHP has: where sodium is loaded on the command line alone, as in this test, both are given an ini that
+    // loads it, and nothing is loaded twice.
+    [, $able] = $cliRun([PHP_BINARY, '-r', 'echo extension_loaded("sodium") && extension_loaded("curl") ? "yes" : "no";']);
+    $savedIni = getenv('PHPRC');
+    $php = $childPhp;
+    if (trim($able) !== 'yes') {
+        $ini = $folder . DIRECTORY_SEPARATOR . 'ini';
+        @mkdir($ini, 0700, true);
+        file_put_contents($ini . DIRECTORY_SEPARATOR . 'php.ini', 'extension_dir="' . ini_get('extension_dir') . "\"\nextension=sodium\nextension=curl\n");
+        putenv('PHPRC=' . $ini);
+        $php = [PHP_BINARY];
+    }
+    putenv('AAMIO_ADDONS=' . dirname(__DIR__));
+    Addons::reset();
+    AddonProcess::resetLimits();
+    $cli = static fn (array $words, string $home): array => $cliRun(array_merge($php, [dirname(__DIR__, 3) . '/bin/aamio', '--home', $home, '--host', 'http://127.0.0.1:9', '--no-archive'], $words));
+    $home = $root . DIRECTORY_SEPARATOR . 'sound-signed-home';
+    [$code] = $cli(['scope', 'new', 'rom'], $home);
+    [$code2, $out] = $cli(['scope', 'card', 'rom', '--name', 'rom-42'], $home);
+    $made = json_decode($out, true) ?? [];
+    $written = $folder . DIRECTORY_SEPARATOR . 'cli-signed.wav';
+    [$code3, $out] = $cli(['addon', 'earshot', 'broadcast-signed', (string) ($made['card'] ?? ''), (string) ($made['proof'] ?? ''), '--out', $written], $home);
+    $played = json_decode($out, true) ?? [];
+    [$code4, $out] = $cli(['addon', 'earshot', 'decode', $written, '--engine', 'local'], $home);
+    $back = json_decode($out, true) ?? [];
+    $check($code === 0 && $code2 === 0 && $code3 === 0 && ($played['status'] ?? null) === 'written' && $code4 === 0 && ($back['signature'] ?? null) === 'verified'
+        && ($back['signed_by'] ?? null) === ($made['key'] ?? false) && ($back['card']['name'] ?? null) === 'rom-42',
+        'a card the core signed plays through the core and is heard back as signed by the home\'s key', json_encode([$made, $played, $back]));
+    // Over MCP the core gives the add-on the runtime's own key: its own signed card is made into sound, and another key's is refused.
+    $runtime = new Runtime($home, 'https://fake.test', null, false, static function (string $line): void {
+    });
+    $server = new McpServer($runtime);
+    $mcpOut = $folder . DIRECTORY_SEPARATOR . 'mcp-signed.wav';
+    $own = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_earshot_broadcast_signed', 'arguments' => ['card' => (string) ($made['card'] ?? ''), 'proof' => (string) ($made['proof'] ?? ''), 'out' => $mcpOut]]]);
+    $theirs = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_earshot_broadcast_signed', 'arguments' => ['card' => $signed['card'], 'proof' => $signed['proof'], 'out' => $folder . DIRECTORY_SEPARATOR . 'mcp-theirs.wav']]]);
+    $runtime->close();
+    $check(($own['result']['isError'] ?? null) === false && ($own['result']['structuredContent']['status'] ?? null) === 'written' && is_file($mcpOut)
+        && ($theirs['result']['isError'] ?? null) === true && ($theirs['result']['structuredContent']['reason'] ?? null) === 'not_this_runtimes_card',
+        'over MCP through the core the runtime\'s own signed card is played, and one signed by another key is refused', json_encode([$own['result'] ?? $own, $theirs['result'] ?? $theirs]));
+    $savedIni === false ? putenv('PHPRC') : putenv('PHPRC=' . $savedIni);
+    putenv('AAMIO_ADDONS');
+    Addons::reset();
+    AddonProcess::resetLimits();
 })();

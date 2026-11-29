@@ -15,8 +15,9 @@ namespace Aamio\Qrcast;
  * the first of them on a tie, the rules counted as ZXing counts them. Drawn as
  * PNG, one bit a pixel; SVG, the dark modules as one path; and text, two rows of
  * modules to a line, the light ones drawn for a terminal with a dark
- * background. The same as aamio-python's aamio_qrcast.symbol, module for module:
- * the fingerprints in the tests of both are the same.
+ * background. A signed card is drawn as a pair: its code and its proof's, side
+ * by side (Pair). The same as aamio-python's aamio_qrcast.symbol, module for
+ * module: the fingerprints in the tests of both are the same.
  */
 final class Symbol
 {
@@ -531,7 +532,7 @@ final class Symbol
     }
 
     /** The PNG rows before compression: a filter byte of 0, then one bit a pixel, 0 for dark. */
-    public static function scanlines(self $symbol, int $scale, int $border = self::QUIET): string
+    public static function scanlines(Symbol|Pair $symbol, int $scale, int $border = self::QUIET): string
     {
         $raw = '';
         foreach ($symbol->rows($border) as $row) {
@@ -558,26 +559,27 @@ final class Symbol
         return $raw;
     }
 
-    public static function png(self $symbol, int $scale = 10, int $border = self::QUIET): string
+    /** The picture as a PNG, as wide and high as the rows are: a code is square, and a pair twice as wide as it is high. */
+    public static function png(Symbol|Pair $symbol, int $scale = 10, int $border = self::QUIET): string
     {
-        $side = ($symbol->size + 2 * $border) * $scale;
-        $header = pack('NNCCCCC', $side, $side, 1, 0, 0, 0, 0);
+        $rows = $symbol->rows($border);
+        $header = pack('NNCCCCC', count($rows[0]) * $scale, count($rows) * $scale, 1, 0, 0, 0, 0);
         $compressed = gzcompress(self::scanlines($symbol, $scale, $border), 9);
 
         return "\x89PNG\r\n\x1a\n" . self::chunk('IHDR', $header) . self::chunk('IDAT', (string) $compressed) . self::chunk('IEND', '');
     }
 
-    public static function svg(self $symbol, int $border = self::QUIET): string
+    public static function svg(Symbol|Pair $symbol, int $border = self::QUIET): string
     {
         $rows = $symbol->rows($border);
-        $side = count($rows);
+        [$width, $height] = [count($rows[0]), count($rows)];
         $path = '';
         foreach ($rows as $y => $row) {
             $x = 0;
-            while ($x < $side) {
+            while ($x < $width) {
                 if ($row[$x]) {
                     $start = $x;
-                    while ($x < $side && $row[$x]) {
+                    while ($x < $width && $row[$x]) {
                         $x++;
                     }
                     $path .= sprintf('M%d %dh%dv1h-%dz', $start, $y, $x - $start, $x - $start);
@@ -588,19 +590,19 @@ final class Symbol
         }
 
         return sprintf('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" width="100%%" height="100%%" shape-rendering="crispEdges">'
-            . '<rect width="%d" height="%d" fill="#fff"/><path fill="#000" d="%s"/></svg>' . "\n", $side, $side, $side, $side, $path);
+            . '<rect width="%d" height="%d" fill="#fff"/><path fill="#000" d="%s"/></svg>' . "\n", $width, $height, $width, $height, $path);
     }
 
-    public static function text(self $symbol, int $border = self::QUIET): string
+    public static function text(Symbol|Pair $symbol, int $border = self::QUIET): string
     {
         $rows = $symbol->rows($border);
-        $side = count($rows);
+        [$width, $height] = [count($rows[0]), count($rows)];
         $lines = [];
-        for ($y = 0; $y < $side; $y += 2) {
+        for ($y = 0; $y < $height; $y += 2) {
             $top = $rows[$y];
             $bottom = $rows[$y + 1] ?? null;
             $line = '';
-            for ($x = 0; $x < $side; $x++) {
+            for ($x = 0; $x < $width; $x++) {
                 $upper = !$top[$x];
                 $lower = $bottom !== null && !$bottom[$x];
                 $line .= $upper && $lower ? self::TEXT_FULL : ($upper ? self::TEXT_UPPER : ($lower ? self::TEXT_LOWER : self::TEXT_EMPTY));

@@ -17,11 +17,12 @@ namespace Aamio\Earshot;
  * and a card is made from exactly 20 characters of a-z and 2-7 and nothing
  * else. n is a name to keep the scope under, a hint the listener may take or
  * leave, and t the Unix time the card stops being good, so a recording played
- * again later is turned down. t is not signed: whoever recorded the sound can
- * change it and make a new sound, so it stops a recording played as it is, and
- * a new scope for each occasion is still what stops the rest. A card this
- * version does not read is not understood rather than read in part. The
- * longest card is 80 bytes. The same as aamio-python's aamio_earshot.card.
+ * again later is turned down. On a card alone t is not signed: whoever recorded
+ * the sound can change it and make a new sound, so it stops a recording played
+ * as it is, and a new scope for each occasion is still what stops the rest. A
+ * signed card, at the end, signs it. A card this version does not read is not
+ * understood rather than read in part. The longest card is 80 bytes. The same
+ * as aamio-python's aamio_earshot.card.
  *
  * From 0.5.0 a card may say more, when the one who plays it asks:
  *
@@ -43,6 +44,20 @@ namespace Aamio\Earshot;
  * Such a card is up to 128 bytes, and only earshot 0.5.0 and newer reads it. k
  * refuses the shape of a scope's key or a read key. The same card goes in a QR
  * code, and aisenseapi/aamio-qrcast reads it.
+ *
+ * A signed card, format 1, is such a card unchanged, with a proof beside it in a
+ * sound of its own: aamio:card-proof/1/ and 86 characters of base64url, 105 bytes.
+ * The proof is an Ed25519 signature by the key in the card's k over
+ * aamio:card-proof/1, a zero byte and the card's bytes, so the address, n, t and
+ * v are all signed, and a card changed in any byte no longer fits it. aamio scope
+ * card makes one, for a scope made in that home, with its own key and routes.
+ * check says what a card and a proof are: invalid_card, unverified when no proof
+ * came with it, invalid_proof, expired, or verified. Verified says that whoever
+ * holds the key on the card made this card. It does not say whose key that is:
+ * the partner list or Domain Keys says that. Anyone can play a copy until t, and
+ * a card played without its proof reads as unverified, as every card did before.
+ * The proof plays after the card in the band above the card's, so a listener
+ * that knows no proof hears the card in the card's band as before.
  */
 final class Card
 {
@@ -64,6 +79,13 @@ final class Card
     public const VIA_MOST = 3;
     /** A public key as aamio prints it: 32 bytes of Ed25519 in base64url without padding. */
     public const PUBLIC_KEY = '/^[A-Za-z0-9_-]{43}$/D';
+    /** A signed card, format 1: the start every proof has, the one of format 1, its length, and what the key signs. */
+    public const PROOF_KIND = 'aamio:card-proof/';
+    public const PROOF_PREFIX = self::PROOF_KIND . '1/';
+    public const PROOF_BYTES = 105;
+    public const SIGNING_INPUT = "aamio:card-proof/1\x00";
+    public const SIGNATURE = '/^[A-Za-z0-9_-]{86}$/D';
+    public const PRINTABLE = '/^[ -~]+$/D';
     public const VIA_FIX = 'via is the media you prefer answers over, in order, at most three and each once: internet, the scope over aamio.at, '
         . 'or the medium of a transport, as lan or bt, alone or with where you are reached on it as aamio transport here shows it, '
         . 'as bt:00:00:5E:00:53:01. As text they are separated by commas, as bt:00:00:5E:00:53:01,internet.';
@@ -263,5 +285,85 @@ final class Card
         }
 
         return $heard;
+    }
+
+    /** Whether what was heard is the proof of a card, as its start says, rather than a card or anything else. */
+    public static function isProof(mixed $text): bool
+    {
+        return is_string($text) && str_starts_with($text, self::PROOF_KIND);
+    }
+
+    /**
+     * Whether this PHP can check a proof. libsodium verifies it, through the sodium extension a php.ini loads, and the core
+     * starts this add-on with the PHP it runs on and none of its -d options: a PHP that loads sodium only on the command
+     * line has none here. Without it a proof is never called invalid, since nothing here has looked at it.
+     */
+    public static function canCheck(): bool
+    {
+        return self::$sodiumHere ?? function_exists('sodium_crypto_sign_verify_detached');
+    }
+
+    /** For the tests alone: false plays a PHP without the sodium extension, and null asks the PHP that runs. */
+    public static ?bool $sodiumHere = null;
+
+    /**
+     * verified when $proof is the signature over the card text by the key it carries, and invalid_proof otherwise.
+     *
+     * $text is a card read takes. The rules are libsodium's, as sodium_crypto_sign_verify_detached verifies: the key
+     * canonical and not of small order, S below L, and R not of small order. Encodings that other libraries let through
+     * are in the vectors.
+     */
+    public static function signature(mixed $text, mixed $proof): string
+    {
+        if (!self::canCheck()) {
+            throw new \LogicException('This PHP has no sodium extension, so no proof can be checked: ask canCheck() before signature().');
+        }
+        $key = self::read($text)['key'] ?? null;
+        if ($key === null || !is_string($proof) || strlen($proof) !== self::PROOF_BYTES || !str_starts_with($proof, self::PROOF_PREFIX)) {
+            return 'invalid_proof';
+        }
+        $encoded = substr($proof, strlen(self::PROOF_PREFIX));
+        if (preg_match(self::SIGNATURE, $encoded) !== 1) {
+            return 'invalid_proof';
+        }
+        $raw = base64_decode(strtr($encoded, '-_', '+/') . '==', true);
+        if (!is_string($raw) || rtrim(strtr(base64_encode($raw), '+/', '-_'), '=') !== $encoded) {
+            return 'invalid_proof';
+        }
+        try {
+            $public = base64_decode(strtr($key, '-_', '+/') . '=', true);
+            $fits = is_string($public) && sodium_crypto_sign_verify_detached($raw, self::SIGNING_INPUT . $text, $public);
+        } catch (\Throwable) {
+            return 'invalid_proof';
+        }
+
+        return $fits ? 'verified' : 'invalid_proof';
+    }
+
+    /**
+     * What a card and the proof beside it are in format 1, the first that applies: invalid_card, unverified when $proof is
+     * null, invalid_proof, expired when $now is at or past t, or verified. The shared vectors hold every edition to it.
+     */
+    public static function check(mixed $text, mixed $proof, int|float $now): string
+    {
+        if (!is_string($text) || strlen($text) > self::MAX_BYTES || preg_match(self::PRINTABLE, $text) !== 1) {
+            return 'invalid_card';
+        }
+        try {
+            $found = self::read($text);
+        } catch (NotUnderstood) {
+            return 'invalid_card';
+        }
+        if ($proof === null) {
+            return 'unverified';
+        }
+        if (self::signature($text, $proof) !== 'verified') {
+            return 'invalid_proof';
+        }
+        if ($found['expires_at'] !== null && $now >= $found['expires_at']) {
+            return 'expired';
+        }
+
+        return 'verified';
     }
 }

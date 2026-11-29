@@ -828,6 +828,9 @@ final class McpServer
                     return self::resultOf($r->scopeShare(self::text($a, 'name', true), self::text($a, 'to', true), self::text($a, 'access', true)));
                 case 'aamio_scope_remove':
                     return self::resultOf($r->scopeRemove(self::text($a, 'name', true)));
+                case 'aamio_scope_card':
+                    // The name, the time and the media as they came: the runtime judges each, as aamio-python's does.
+                    return self::resultOf($r->scopeCard(self::text($a, 'scope', true), $a['name'] ?? null, $a['valid_for'] ?? null, $a['via'] ?? null));
             }
 
             // And the tools an installed add-on brings; null when no one has the tool.

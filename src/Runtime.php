@@ -1159,7 +1159,8 @@ final class Runtime
     // and the name is all a caller passes or sees. The key is the read
     // capability: it stays in scopes.json, and scopeShare hands it to a partner
     // sealed, so no model has to hold it. The address is the write capability
-    // and is no secret. Unlisted is not private.
+    // and is no secret. Unlisted is not private. A scope made here also has
+    // "made_here": true in scopes.json, and only its card is signed.
 
     /**
      * The entries of scopes.json this runtime can use, and the rest. The rest
@@ -1277,7 +1278,12 @@ final class Runtime
         return $name;
     }
 
-    /** A new scope, its key from the CSPRNG. The key stays here. */
+    /**
+     * A new scope, its key from the CSPRNG. The key stays here.
+     *
+     * made_here says the scope was made in this home, as only such a scope has its card signed (scopeCard). Earlier
+     * versions keep the field as it is, and a scope added from elsewhere never has it.
+     */
     public function scopeNew(mixed $name): array
     {
         $name = self::scopeNameOk($name);
@@ -1285,10 +1291,62 @@ final class Runtime
             throw new CodedInvalidArgument('scope_exists', 'there is a scope called ' . $name . ' already');
         }
         $key = Address::newScopeKey();
-        $scope = ['name' => $name, 'key' => $key, 'address' => Address::scope($key)];
+        $scope = ['name' => $name, 'key' => $key, 'address' => Address::scope($key), 'made_here' => true];
         $this->saveScopes([...$this->scopes, $scope]);
 
         return self::scopeView($scope);
+    }
+
+    /**
+     * The signed card of a scope made in this home, and its proof, for aamio-qrcast to show and aamio-earshot to play.
+     *
+     * Everything on the card is this home's own: the scope's write address, this home's public key, an end, and for
+     * each medium asked for where this machine's transport for it says it is reached (Cards). Nothing else is ever
+     * signed, so a caller over MCP cannot have the key vouch for an address or a route of somebody else's.
+     */
+    public function scopeCard(string $name, mixed $cardName = null, mixed $validFor = null, mixed $via = null): array
+    {
+        $entry = $this->scopeNamed($name);
+        if (empty($entry['key']) || ($entry['made_here'] ?? null) !== true) {
+            throw new CodedInvalidArgument('scope_not_made_here', 'only a scope made in this home has its card signed, and ' . $entry['name'] . ' was added here, or made before scope new kept '
+                . 'that it was. Make one with aamio scope new NAME (aamio_scope_new) and sign that one\'s card');
+        }
+        if ($cardName !== null && $cardName !== '' && (!is_string($cardName) || preg_match(Cards::NAME, $cardName) !== 1)) {
+            throw new CodedInvalidArgument('invalid_name', 'the card\'s name is a hint the readers may keep the scope under: 1 to 32 letters, digits, dots, underscores and '
+                . 'dashes, starting with a letter or a digit. It can be left out');
+        }
+        $validFor ??= Cards::VALID_FOR_DEFAULT;
+        if (!is_int($validFor) || $validFor < Cards::VALID_FOR_MIN || $validFor > Cards::VALID_FOR_MAX) {
+            throw new CodedInvalidArgument('invalid_valid_for', 'valid_for is how many seconds the signed card is good: ' . Cards::VALID_FOR_MIN . ' to ' . Cards::VALID_FOR_MAX . ', ' . Cards::VALID_FOR_DEFAULT . ' if left out. A signed card always has an '
+                . 'end, as anyone can show a copy of it until then');
+        }
+        try {
+            $asked = Cards::media($via);
+        } catch (\InvalidArgumentException $error) {
+            throw new CodedInvalidArgument('invalid_via', $error->getMessage());
+        }
+        $entries = null;
+        if ($asked !== null) {
+            $service = $this->transportService();
+            try {
+                $entries = Cards::routes($asked, $service !== null ? $service->mediaForAddons() : [], $service !== null ? $service->hereForAddons() : []);
+            } catch (\OutOfBoundsException $missing) {
+                throw new CodedInvalidArgument('medium_not_here', 'no transport enabled here carries ' . $missing->getMessage() . ', so the card cannot say where you are reached on it. aamio transport '
+                    . 'list shows the transports this machine has');
+            }
+        }
+        $expires = time() + $validFor;
+        $text = Cards::text($entry['address'], $this->keys->public, $expires, $cardName !== '' ? $cardName : null, $entries);
+        if (strlen($text) > Cards::MAX_BYTES) {
+            throw new CodedInvalidArgument('card_too_long', 'the card would be ' . strlen($text) . ' bytes, and a card is at most ' . Cards::MAX_BYTES . ', as one sound carries: shorten the name or leave it out, '
+                . 'or name fewer media');
+        }
+
+        return ['scope' => $entry['name'], 'card' => $text, 'proof' => Cards::proof($this->keys, $text), 'key' => $this->keys->public, 'bytes' => strlen($text), 'expires_at' => $expires,
+            'note' => 'Signed with this home\'s key. Show both with aamio addon qrcast show-signed CARD PROOF, or play them with aamio addon earshot '
+                . 'broadcast-signed CARD PROOF (aamio_addon_qrcast_show_signed and aamio_addon_earshot_broadcast_signed over MCP). '
+                . 'A reader that checks sees that whoever holds this key made this card, and not whose key it is: the partner list or Domain Keys says that. Anyone can show a copy until it ends, and the scope\'s address does '
+                . 'not end, so use a new scope for the next room or occasion.'];
     }
 
     /** A scope made elsewhere: the key, to read and post, or the address, to post only. */
