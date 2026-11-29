@@ -772,11 +772,14 @@ try {
         $rsTries = $from->transportService()->carry()->durable['outbox'][$rsLost['mark'] ?? '']['tries'] ?? null;
         $rsSession = static fn (?array $sent): ?string => isset($sent['mark']) ? explode(':', $sent['mark'])[1] : null;
         $rsSaid = $tForget ? 'no longer knows the session' : 'did not store it';
+        // The reason in a field a program reads as well, from the request of 29 November 2026; a confirmed send has none.
+        $rsEnded = $tForget ? 'session_unknown' : 'not_stored';
         $check(($rsFirst['status'] ?? null) === 'confirmed' && ($rsLost['status'] ?? null) === 'unknown' && $rsSession($rsLost) === $rsSession($rsFirst)
             && str_contains((string) ($rsLost['note'] ?? ''), $rsSaid) && !str_contains((string) ($rsLost['note'] ?? ''), 'No receipt came') && $rsTries !== null && $rsTries <= 2
+            && ($rsLost['ended'] ?? null) === $rsEnded && !array_key_exists('ended', $rsFirst ?? [])
             && ($rsAfter['status'] ?? null) === 'confirmed' && $rsSession($rsAfter) !== $rsSession($rsFirst),
             'after the partner started again with its carrier state ' . $tCase . ', its receipt of kind ' . ($tForget ? '4' : '3')
-            . ' ends the message at once, the answer says why, and the next goes in a new session',
+            . ' ends the message at once, the answer says why in its note and as ended, and the next goes in a new session',
             json_encode([$rsFirst, $rsLost, $rsAfter, $rsTries, $tThrown?->getMessage(), substr($rsOut, 0, 400), $rsErr]));
         $from->close();
     }

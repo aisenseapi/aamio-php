@@ -5300,6 +5300,12 @@ final class Runtime
         // the sha256 of a send over HTTPS is what the service stored.
         $sent = ['to' => $partner['name'], 'via' => $result['via'], 'profile' => $result['profile'], 'mark' => $result['mark'], 'sha256' => $result['sha256'], 'status' => $result['status']];
         $why = $result['status'] === 'unknown' ? ($result['ended'] ?? null) : null;
+        // Why it ended, in a field a program reads beside the note a person reads, when a receipt of kind 3 or 4 ended
+        // it (A7.1). Only the note said it until the request of 29 November 2026, so a program that would send again
+        // after kind 3 and hold after kind 4 had to compare texts.
+        if ($why !== null) {
+            $sent['ended'] = $why;
+        }
         $sent['note'] = strtr(self::CARRIED_NOTES[$why ?? $result['status']], ['%via' => $result['via'], '%wait' => (string) ($result['waited'] ?? $wait)]);
         try {
             $this->archive('sent', ['kind' => 'sent', 'at' => time(), 'to' => $partner['name'], 'via' => $result['via'], 'profile' => $result['profile'],
