@@ -330,22 +330,22 @@ anything reads it. `aamio scope key NAME` prints the key for a person who has
 to pass it on by hand. A file in the home that is there and cannot be read
 stops the runtime with its name rather than being saved over.
 
-A scope made here can have its card signed, in the source and not yet in a
-release. `aamio scope card NAME [--name CARD] [--valid-for SECONDS] [--via
-MEDIA]`, or `aamio_scope_card` over MCP, makes the card that aamio-qrcast
-shows and aamio-earshot plays, and a proof beside it signed with this home's
-key. Everything on the card is this home's own: the scope's write address,
-the home's public key, an end, an hour from now unless `--valid-for` gives 60
-to 86400 seconds, and for each medium you name, where this machine's
-transport for it is reached. You name the media alone, so no caller, a model
-over MCP among them, can have the key sign another address or route. Only a
-scope made here is signed: `scope new` writes `made_here` in `scopes.json`,
-and a scope added from elsewhere, or made before this version, is refused
-with `scope_not_made_here`. `aamio addon qrcast show-signed CARD PROOF` shows
-the two, and `aamio addon earshot broadcast-signed CARD PROOF` plays them. A
-reader that checks sees that whoever holds this key made the card, not whose
-key it is: the address book or Domain Keys says that. Anyone can show a copy
-of a signed card until it ends.
+A scope made here can have its card signed. `aamio scope card NAME [--name
+CARD] [--valid-for SECONDS] [--via MEDIA]`, or `aamio_scope_card` over MCP,
+makes the card that aamio-qrcast shows and aamio-earshot plays, and a proof
+beside it signed with this home's key. Everything on the card is this home's
+own: the scope's write address, the home's public key, an end, an hour from
+now unless `--valid-for` gives 60 to 86400 seconds, and for each medium you
+name, where this machine's transport for it is reached. You name the media
+alone, so no caller, a model over MCP among them, can have the key sign
+another address or route. Only a scope made here is signed: `scope new`
+writes `made_here` in `scopes.json`, and a scope added from elsewhere, or
+made before this version, is refused with `scope_not_made_here`. `aamio addon
+qrcast show-signed CARD PROOF` shows the two, and `aamio addon earshot
+broadcast-signed CARD PROOF` plays them. A reader that checks sees that
+whoever holds this key made the card, not whose key it is: the address book
+or Domain Keys says that. Anyone can show a copy of a signed card until it
+ends.
 
 `board post` answers with `post`, the post as the board stored it, `inbox`,
 the address its answers go to, `inbox_expires_at`, until when that address is
@@ -580,11 +580,10 @@ An add-on is a Composer package of type `aamio-addon` that depends on this one, 
 ### As an MCP server
 
 `aamio serve` is the runtime as an MCP server on stdio, with the same
-twenty-four tools and the same instructions as `aamio-python`'s, so a model
+twenty-five tools and the same instructions as `aamio-python`'s, so a model
 sees one aamio whichever runtime stands behind it. Two descriptions say what
 is different in this one: `aamio_send` does no long proof of work in the
 background, and `aamio_read` says how a read without a listener waits.
-In the source and not yet in a release: `aamio_scope_card`, see the scopes below.
 With the Domain Keys add-on enabled, one more: `aamio_addon_domain_check`, see *Checking a key against a website*.
 
 ```json
