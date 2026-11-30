@@ -1234,6 +1234,48 @@ final class Runtime
             : null;
     }
 
+    /**
+     * saveScopes for a caller that asked for the change: what went wrong, that nothing changed and what to do, by what
+     * failed, in the words aamio-python and the Node runtime use. It was "could not write" and the path alone (a review
+     * of 30 November 2026).
+     */
+    private function keepScopes(array $scopes, ?array $aside, string $unchanged): void
+    {
+        try {
+            $this->saveScopes($scopes, $aside);
+        } catch (CodedRuntime $error) {
+            if ($error->errorCode() !== 'not_saved') {
+                throw $error;
+            }
+            [$reason, $advice] = $this->writeFailure((string) (error_get_last()['message'] ?? ''));
+            throw new CodedRuntime('not_saved', 'scopes.json could not be written (' . $reason . '), so ' . $unchanged . '. ' . $advice, 0, $error);
+        }
+    }
+
+    /**
+     * The errno's name and what to do, for a write that failed, from what PHP said of it: free the disk when it is
+     * full, give this user write access when access was refused, and otherwise check the home.
+     *
+     * @return array{0: string, 1: string}
+     */
+    private function writeFailure(string $said): array
+    {
+        $said = strtolower($said);
+        if (str_contains($said, 'no space left')) {
+            return ['ENOSPC', 'Free the disk, then do it again.'];
+        }
+        if (str_contains($said, 'disk quota')) {
+            return ['EDQUOT', 'Free the disk, then do it again.'];
+        }
+        foreach (['permission denied' => 'EACCES', 'operation not permitted' => 'EPERM', 'read-only file system' => 'EROFS'] as $text => $name) {
+            if (str_contains($said, $text)) {
+                return [$name, 'Give this user write access to ' . $this->home . ', then do it again.'];
+            }
+        }
+
+        return ['could not write', 'Check that ' . $this->home . ' can be written, then do it again.'];
+    }
+
     /** Writes the scopes, and only then holds them: a save that fails changes nothing. */
     private function saveScopes(array $scopes, ?array $aside = null): void
     {
@@ -1292,7 +1334,7 @@ final class Runtime
         }
         $key = Address::newScopeKey();
         $scope = ['name' => $name, 'key' => $key, 'address' => Address::scope($key), 'made_here' => true];
-        $this->saveScopes([...$this->scopes, $scope]);
+        $this->keepScopes([...$this->scopes, $scope], null, 'scope ' . $name . ' was not made');
 
         return self::scopeView($scope);
     }
@@ -1354,7 +1396,7 @@ final class Runtime
     {
         [$held, $keep] = $this->scopeAddPlan($name, $key, $address);
         if ($keep !== null) {
-            $this->saveScopes($keep);
+            $this->keepScopes($keep, null, 'scope ' . $held['name'] . ' was not kept');
         }
 
         return self::scopeView($held);
@@ -1436,7 +1478,7 @@ final class Runtime
         foreach (array_slice($kept, 0, max(0, count($kept) - self::SCOPE_REMOVED_KEEP)) as $index) {
             unset($aside[$index]);
         }
-        $this->saveScopes(array_values($scopes), array_values($aside));
+        $this->keepScopes(array_values($scopes), array_values($aside), 'scope ' . $scope['name'] . ' is still held');
 
         return ['removed' => $scope['name']];
     }

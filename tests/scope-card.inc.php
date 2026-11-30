@@ -237,3 +237,50 @@ while (($line = fgets(STDIN)) !== false) {
     $savedAddons === false ? putenv('AAMIO_ADDONS') : putenv('AAMIO_ADDONS=' . $savedAddons);
     Addons::reset();
 })();
+
+echo "scopes: a write that fails says what did not change and what to do\n";
+
+// A review of 30 November 2026: aamio-python said to free the disk whatever failed, and this runtime said "could not
+// write" and the path alone. The three say the same now: what did not change, and what to do, by what failed.
+(static function () use ($root, $check): void {
+    $wRoot = $root . DIRECTORY_SEPARATOR . 'scope-write';
+    mkdir($wRoot, 0700, true);
+    $r = new Runtime($wRoot . DIRECTORY_SEPARATOR . 'home', 'https://fake.test', null, false, static function (string $line): void {
+    });
+    $r->scopeNew('team');
+    $file = $r->home . DIRECTORY_SEPARATOR . 'scopes.json';
+    $before = (string) file_get_contents($file);
+    $blocker = $file . '.tmp';
+    mkdir($blocker);
+    $said = [];
+    foreach ([[static fn () => $r->scopeNew('second'), 'scope second was not made'],
+              [static fn () => $r->scopeAdd('other', null, '2o3wek6doqhqatib63vj'), 'scope other was not kept'],
+              [static fn () => $r->scopeRemove('team'), 'scope team is still held']] as [$act, $unchanged]) {
+        try {
+            $act();
+            $said[] = null;
+        } catch (\Throwable $error) {
+            $said[] = [Runtime::errorCode($error), $error->getMessage(), $unchanged];
+        }
+    }
+    rmdir($blocker);
+    $fits = true;
+    foreach ($said as $one) {
+        $access = 'Give this user write access to ' . $r->home . ', then do it again.';
+        $check_home = 'Check that ' . $r->home . ' can be written, then do it again.';
+        $fits = $fits && is_array($one) && $one[0] === 'not_saved' && str_starts_with($one[1], 'scopes.json could not be written (')
+            && str_contains($one[1], '), so ' . $one[2] . '. ')
+            && (str_ends_with($one[1], $access) && preg_match('/\((EACCES|EPERM|EROFS)\)/', $one[1]) === 1
+                || str_ends_with($one[1], $check_home) && str_contains($one[1], '(could not write)'));
+    }
+    $check($fits && (string) file_get_contents($file) === $before && array_column($r->scopeList(), 'name') === ['team'],
+        'a scope that cannot be written down is not made, kept or removed, says so, and says what to do by what failed', json_encode($said));
+
+    $advice = static fn (string $phpSaid): array => (fn (string $text): array => $this->writeFailure($text))->call($r, $phpSaid);
+    $check($advice('file_put_contents(x): Failed to open stream: No space left on device') === ['ENOSPC', 'Free the disk, then do it again.']
+        && $advice('file_put_contents(x): Failed to open stream: Permission denied') === ['EACCES', 'Give this user write access to ' . $r->home . ', then do it again.']
+        && $advice('rename(x,y): Read-only file system') === ['EROFS', 'Give this user write access to ' . $r->home . ', then do it again.']
+        && $advice('file_put_contents(x): Failed to open stream: Is a directory') === ['could not write', 'Check that ' . $r->home . ' can be written, then do it again.'],
+        'the advice follows what failed: a full disk, access refused, or the home itself');
+    $r->close();
+})();

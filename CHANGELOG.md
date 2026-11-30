@@ -4,6 +4,13 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## Unreleased
+
+- `scope new`, `scope add` and `scope remove` that cannot write `scopes.json` say what did not change and what to do,
+  by what failed: free the disk when it is full, give this user write access to the home when access was refused, and
+  otherwise check that the home can be written. Until now the answer was `could not write` and the path alone. The code
+  is `not_saved` as before, and aamio-python and the Node runtime say the same.
+
 ## 0.4.5 - 2026-11-30
 
 - **Signed cards:** `aamio scope card NAME` (`aamio_scope_card` over MCP) makes the card of a scope made in this home,
