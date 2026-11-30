@@ -146,7 +146,7 @@ echo "earshot: the process\n";
     $result = $said['result'];
     $check($said['exit_code'] === 0 && ($result['card']['via'] ?? null) === ['lan', 'internet'] && ($result['card']['key'] ?? null) === $key
         && str_contains($result['bind'] ?? '', 'aamio partner add rom-42 ' . $key) && str_contains($result['bind'] ?? '', 'aamio transport bind rom-42 TRANSPORT') && str_contains($result['bind'] ?? '', 'the medium lan')
-        && str_contains($result['bind'] ?? '', 'came without a signature') && ($result['signature'] ?? null) === 'unverified' && str_contains($result['next'], 'aamio scope add rom-42'), 'a card heard with media and a key says how to bind, and binds nothing');
+        && str_contains($result['bind'] ?? '', 'no signature was heard after it') && ($result['signature'] ?? null) === 'unverified' && str_contains($result['next'], 'aamio scope add rom-42'), 'a card heard with media and a key says how to bind, and binds nothing');
     $said = Process::handle($request('tool', 'aamio_addon_earshot_listen'), $world('aamio:scope/' . $address . '?n=rom-42&v=lan')->seams());
     $check(str_contains($said['result']['bind'] ?? '', 'carries no key'), 'a card that names a medium and carries no key binds nothing');
     $said = Process::handle($request('tool', 'aamio_addon_earshot_listen'), $world('aamio:scope/' . $address . '?n=rom-42')->seams());
@@ -214,7 +214,7 @@ echo "earshot: the process\n";
     $w = $world('aamio:scope/' . $address . '?n=rom-42');
     $said = Process::handle($request('tool', 'aamio_addon_earshot_listen'), $w->seams());
     $result = $said['result'];
-    $check($said['exit_code'] === 0 && $result['status'] === 'heard' && $result['card'] === ['kind' => 'scope', 'address' => $address, 'name' => 'rom-42', 'expires_at' => null] && $result['recorded_seconds'] === 30 && $result['recorder'] === 'fake-recorder', 'listen records 30 seconds by default and reads the card');
+    $check($said['exit_code'] === 0 && $result['status'] === 'heard' && $result['card'] === ['kind' => 'scope', 'address' => $address, 'name' => 'rom-42', 'expires_at' => null] && $result['recorded_seconds'] === 40 && $result['recorder'] === 'fake-recorder', 'listen records 40 seconds by default and reads the card');
     $check($w->decoded === [[strlen($w->recording), 'auto', false]], 'in auto mode, and the recording was gone from the disk before it was sent');
     $check(str_contains($result['next'], 'aamio_scope_add with name rom-42 and address ' . $address) && str_contains($result['next'], 'aamio_board_post with scope rom-42') && str_contains($result['note'], 'anyone within earshot') && str_contains($result['note'], 'may be a recording of any age'), 'and says what to do next, that a card heard can be anyone\'s, and that one with no end can be of any age');
     $timed = 'aamio:scope/' . $address . '?n=rom-42&t=' . $now;
@@ -899,7 +899,7 @@ echo "earshot: signed cards\n";
         return Process::handle($request('command', 'decode', ['file' => $path, 'engine' => 'local']), $world()->seams());
     };
     $alone = $hear(Codec::encode($signed['card'], 'audible'))['result'];
-    $check(($alone['signature'] ?? null) === 'unverified' && !isset($alone['signed_by']) && str_contains($alone['bind'] ?? '', 'came without a signature'), 'a signed card heard without its proof is unverified', json_encode($alone));
+    $check(($alone['signature'] ?? null) === 'unverified' && !isset($alone['signed_by']) && str_contains($alone['bind'] ?? '', 'no signature was heard after it'), 'a signed card heard without its proof is unverified', json_encode($alone));
     $bad = $hear(Codec::encodeAfter($signed['card'], $wrong, 'audible', Process::PAUSE))['result'];
     $check(($bad['signature'] ?? null) === 'invalid_proof' && str_contains($bad['note'] ?? '', 'does not fit it') && str_contains($bad['bind'] ?? '', 'does not fit it'), 'one heard with a proof that does not fit it is invalid_proof', json_encode($bad));
     $proofOnly = $hear(Codec::encode($signed['proof'], 'audible'));

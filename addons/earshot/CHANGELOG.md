@@ -14,6 +14,9 @@ says what changed for somebody using it.
   unverified. A card in ultrasound has no band above it and is not played signed. Over MCP only the runtime's own
   signed card is played. Needs the sodium extension to check a proof: without it a signed card is heard as
   unverified, with the reason, and none is played.
+- **`listen` records 40 seconds by default, up from 30:** a signed card and its proof take about 30 seconds, so a
+  listener that started more than a few seconds before them heard the card alone. `--seconds` (`seconds` over MCP)
+  still takes 5 to 40.
 
 ## 0.5.1 - 2026-11-27
 

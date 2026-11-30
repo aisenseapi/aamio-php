@@ -42,7 +42,7 @@ final class Process
     public const TOOL = 'aamio_addon_earshot_';
     public const EXIT_CODES = ['card' => 0, 'played' => 0, 'written' => 0, 'heard' => 0, 'nothing_heard' => 3, 'not_understood' => 3, 'expired' => 3, 'invalid' => 2, 'unreachable' => 5];
     public const REPEAT_MAX = 3;
-    public const SECONDS_DEFAULT = 30;
+    public const SECONDS_DEFAULT = 40;
     public const SECONDS_MIN = 5;
     public const SECONDS_MAX = 40;
     public const PAUSE = 1.0;
@@ -62,8 +62,10 @@ final class Process
             . 'whose key it is, and anyone can play a copy until the card ends. If you trust that key, ',
         'invalid_proof' => 'A signature was heard with the card, and it does not fit it: the card may have been changed after it was signed. Take it as '
             . 'unsigned: anyone within earshot could have played it. If you trust whoever played it all the same, ',
-        'unverified' => 'The card carries a public key and came without a signature, which a signed card plays after it in the band above its own: '
-            . 'anyone within earshot could have played it. If you trust whoever played it, ',
+        'unverified' => 'The card carries a public key, and no signature was heard after it, so anyone within earshot could have played it. A signed '
+            . 'card plays its signature after it in the band above its own, about 30 seconds for both: a recording that ends sooner, or a '
+            . 'speaker or microphone that loses that band, hears the card alone. Listen for 40 seconds from just before it starts to hear '
+            . 'both. If you trust whoever played it, ',
         'unchecked' => 'A signature was heard with the card, and this PHP cannot check it. Take it as unsigned: anyone within earshot could have '
             . 'played it. If you trust whoever played it, ',
     ];
@@ -710,7 +712,7 @@ final class Process
     }
 
     /**
-     * What the proofs heard say of the card: verified when one fits it, invalid_proof when none does, and unverified without one.
+     * What the proofs heard say of the card: verified when one fits it, invalid_proof when none does, and unverified when none was heard.
      *
      * @param list<string> $proofs
      */

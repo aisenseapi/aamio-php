@@ -776,7 +776,7 @@ echo "qrcast: signed cards\n";
     $check(($one['signature'] ?? null) === 'verified' && ($one['signed_by'] ?? null) === $signer && ($turned['signature'] ?? null) === 'verified'
         && str_contains($one['bind'] ?? '', 'signed by the key it carries') && str_contains($one['bind'] ?? '', 'does not say whose key it is'), 'a card seen with its proof is verified, in either order', json_encode($one));
     $lone = $read([$signed['card']])['result'];
-    $check(($lone['signature'] ?? null) === 'unverified' && !isset($lone['signed_by']) && str_contains($lone['bind'] ?? '', 'came without a signature'), 'one seen without it is unverified', json_encode($lone));
+    $check(($lone['signature'] ?? null) === 'unverified' && !isset($lone['signed_by']) && str_contains($lone['bind'] ?? '', 'no signature was seen with it'), 'one seen without it is unverified', json_encode($lone));
     $bad = $read([$signed['card'], $wrong])['result'];
     $check(($bad['signature'] ?? null) === 'invalid_proof' && str_contains($bad['bind'] ?? '', 'does not fit it') && str_contains($bad['note'] ?? '', 'does not fit it'), 'and one seen with a proof that does not fit it is invalid_proof', json_encode($bad));
     $keyless = $read([$plain])['result'];
