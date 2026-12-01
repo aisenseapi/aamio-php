@@ -4,7 +4,7 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
-## Unreleased
+## 0.4.6 - 2026-12-01
 
 - `scope new`, `scope add` and `scope remove` that cannot write `scopes.json` say what did not change and what to do,
   by what failed: free the disk when it is full, give this user write access to the home when access was refused, and
