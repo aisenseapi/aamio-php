@@ -1267,7 +1267,9 @@ final class Runtime
         if (str_contains($said, 'disk quota')) {
             return ['EDQUOT', 'Free the disk, then do it again.'];
         }
-        foreach (['permission denied' => 'EACCES', 'operation not permitted' => 'EPERM', 'read-only file system' => 'EROFS'] as $text => $name) {
+        // Windows says "Access is denied" where Linux says "Permission denied", as when the file is read-only and the
+        // rename over it is refused (the release check of 1 December 2026).
+        foreach (['permission denied' => 'EACCES', 'access is denied' => 'EACCES', 'operation not permitted' => 'EPERM', 'read-only file system' => 'EROFS'] as $text => $name) {
             if (str_contains($said, $text)) {
                 return [$name, 'Give this user write access to ' . $this->home . ', then do it again.'];
             }

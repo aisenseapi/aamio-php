@@ -280,6 +280,7 @@ echo "scopes: a write that fails says what did not change and what to do\n";
     $check($advice('file_put_contents(x): Failed to open stream: No space left on device') === ['ENOSPC', 'Free the disk, then do it again.']
         && $advice('file_put_contents(x): Failed to open stream: Permission denied') === ['EACCES', 'Give this user write access to ' . $r->home . ', then do it again.']
         && $advice('rename(x,y): Read-only file system') === ['EROFS', 'Give this user write access to ' . $r->home . ', then do it again.']
+        && $advice('rename(x,y): Access is denied (code: 5)') === ['EACCES', 'Give this user write access to ' . $r->home . ', then do it again.']
         && $advice('file_put_contents(x): Failed to open stream: Is a directory') === ['could not write', 'Check that ' . $r->home . ' can be written, then do it again.'],
         'the advice follows what failed: a full disk, access refused, or the home itself');
     $r->close();
