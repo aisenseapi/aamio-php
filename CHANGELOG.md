@@ -10,7 +10,8 @@ not what moved in the source.
   as Dropbox opens a file the moment it changes, and a rename over it is refused while it does: aamio-python measured
   it inside a Dropbox folder, where between a fifth and a half of the writes of `state.json` were refused. The files of
   the home are now tried again for up to two seconds, as aamio-python 0.7.9 and the Node runtime 0.8.7 do. A refusal
-  that lasts longer, a refusal on another system and any other failure give `not_saved` at once, as before.
+  that lasts longer gives `not_saved` when the two seconds are up, and a refusal on another system or any other
+  failure at once, as before.
 
 ## 0.4.6 - 2026-12-01
 
