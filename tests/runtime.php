@@ -974,6 +974,7 @@ require __DIR__ . '/transports.inc.php';
 require __DIR__ . '/transport-here.inc.php';
 require __DIR__ . '/readable.inc.php';
 require __DIR__ . '/scope-card.inc.php';
+require __DIR__ . '/replace-held.inc.php';
 $a->close();
 $b->close();
 Http::$override = null;

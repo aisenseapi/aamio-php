@@ -92,6 +92,51 @@ final class Storage
         return PHP_OS_FAMILY === 'Windows';
     }
 
+    // Windows refuses a rename over a file another program holds, and a sync client such as Dropbox opens a file the
+    // moment it changes. aamio-python measured it inside a Dropbox folder on 7 December 2026: between a fifth and a half
+    // of the writes of state.json were refused, each for under a second, and outside the folder none. Two seconds in
+    // all, as aamio-python 0.7.9 and the Node runtime 0.8.7 wait.
+    public const REPLACE_TRIES = 40;
+    public const REPLACE_PAUSE_US = 50000;
+
+    /** @var array{rename: ?callable, pause: ?callable, windows: ?bool} */
+    private static array $replaceWith = ['rename' => null, 'pause' => null, 'windows' => null];
+
+    /**
+     * For tests: the rename, the pause and whether this is Windows, in place of the real ones; no arguments put the
+     * real ones back. A rename given here answers as PHP's does: true, or false with its message as the last error.
+     */
+    public static function useReplace(?callable $rename = null, ?callable $pause = null, ?bool $windows = null): void
+    {
+        self::$replaceWith = ['rename' => $rename, 'pause' => $pause, 'windows' => $windows];
+    }
+
+    /**
+     * rename, tried again on Windows while another program holds the target, for up to two seconds. True when the
+     * file is in place. A refusal that lasts longer, a refusal on another system and any other failure give false at
+     * once, with PHP's message as the last error, as rename alone did.
+     */
+    public static function replace(string $source, string $target): bool
+    {
+        $rename = self::$replaceWith['rename'] ?? static fn (string $from, string $to): bool => @rename($from, $to);
+        $pause = self::$replaceWith['pause'] ?? static function (int $microseconds): void {
+            usleep($microseconds);
+        };
+        $windows = self::$replaceWith['windows'] ?? self::isWindows();
+        for ($attempt = 1; ; $attempt++) {
+            error_clear_last();
+            if ($rename($source, $target)) {
+                return true;
+            }
+            // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32): a file another program has open.
+            $held = preg_match('/\(code: (?:5|32)\)\z/', (string) (error_get_last()['message'] ?? '')) === 1;
+            if (!$windows || !$held || $attempt >= self::REPLACE_TRIES) {
+                return false;
+            }
+            $pause(self::REPLACE_PAUSE_US);
+        }
+    }
+
     /** The folder, for this user only where mode bits mean that. */
     public static function makePrivateDir(string $path): void
     {

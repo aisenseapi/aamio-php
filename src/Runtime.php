@@ -449,8 +449,9 @@ final class Runtime
         }
         @chmod($tmp, 0600);
         // A write that failed says so. Quietly carrying on, a scope was reported
-        // kept that was never on disk.
-        if ($written === false || !@rename($tmp, $path)) {
+        // kept that was never on disk. On Windows a file another program holds
+        // for a moment is tried again for up to two seconds (Storage::replace).
+        if ($written === false || !Storage::replace($tmp, $path)) {
             throw new CodedRuntime('not_saved', 'could not write ' . $path);
         }
     }
