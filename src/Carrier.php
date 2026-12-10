@@ -169,7 +169,14 @@ final class Carrier
         $rateDown = $process->properties['rate_down'] ?? null;
         $frameDown = $process->properties['max_frame_down'] ?? null;
         $slow = (is_int($rateDown) || is_float($rateDown)) && $rateDown > 0 && is_int($frameDown);
-        $this->reassembly = new CarryReassembly($this->clock, $slow ? $frameDown / $rateDown : 0.0);
+        // A partner sends a message again whole one turn after a try began, and what one try lacks is filled in from the
+        // next: frames are held while it has three of its longest turns, its turn as turn() works it out, the random part
+        // at the top, from the frames and the rate of what comes in here (the field test of 9 December 2026, finding 2).
+        $secondsDown = $slow ? $frameDown / $rateDown : 0.0;
+        $roomDown = $slow ? max(1, $frameDown - Carry::FRAME_HEADER) : 1;
+        $answerDown = $slow ? intdiv(self::ANSWER_BYTES + $roomDown - 1, $roomDown) : 0;
+        $this->reassembly = new CarryReassembly($this->clock, $secondsDown,
+            static fn (int $count): float => self::SLACK * $secondsDown * ($count + $answerDown) * (1 + self::JITTER));
         $this->frameLimit = $process->properties['max_frame_up'];
         $rate = $process->properties['rate_up'] ?? null;
         $this->frameSeconds = (is_int($rate) || is_float($rate)) && $rate > 0 ? $this->frameLimit / $rate : 0.0;

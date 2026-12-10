@@ -676,6 +676,78 @@ $check(count($frames) === 9 && abs($slow->lifetime(9) - 2 * 9 * 16.3) < 1e-9 && 
     && array_filter($early, static fn ($whole) => $whole !== null) === [] && $last === $envelope && $fastLast === null && count($quick->groups) === 1,
     'on a slow medium a group is kept as long as its frames take there, twice over: nine frames over 160 seconds are put together, and a fast medium lets the group go after 120 seconds as before');
 
+// The field test of 9 December 2026, finding 2: a file of 1 KiB over LoRa never came, though the receiver heard the same
+// frames again and again. A message goes again whole until its receipt comes, and the receiver fills in what one try
+// lacks from the next, but it let a group go 120 seconds after its first frame, and over LoRa the next try at eight
+// frames begins 76 to 115 seconds after one began and takes 34 seconds on the air. A group is held now while the sender
+// has three of its longest turns to send it again and the last try its time on the air: here each try lacks two of the
+// eight frames, and only the three together make the message. Over LoRa at SF9 a full frame of 255 bytes took 4.25
+// seconds: 60 bytes a second.
+$lora = 255 / 60;
+$loraByHand = static function (callable $clock) use ($hostByHand): TransportProcess {
+    $process = $hostByHand($clock, 1000);
+    $process->properties = ['max_frame_up' => 255, 'max_frame_down' => 255, 'rate_up' => 60, 'rate_down' => 60];
+
+    return $process;
+};
+$heldBy = new ReflectionProperty(Carrier::class, 'reassembly');
+$clock = clone $fakeClock;
+$stateA = new CarryState($carryA);
+$stateB = new CarryState($carryB);
+[$session, $ask] = $stateA->ask($carryB->publicRaw(), $sealedProfile, $clock->now);
+[, $challenge] = $stateB->deliver($ask, [$carryA->publicRaw()], $sealedProfile, $clock->now, $T);
+[, $opening] = $stateA->deliver($challenge, [$carryB->publicRaw()], $sealedProfile, $clock->now, $T);
+$opened = $stateB->deliver($opening, [$carryA->publicRaw()], $sealedProfile, $clock->now, $T)[0];
+$out = $loraByHand($clock);
+$into = $loraByHand($clock);
+$sender = new Carrier($stateA, $out, $sealedProfile, [$carryB->publicRaw()], $clock, static fn (): int => $T);
+$sender->random = static fn (): float => 0.999;
+$receiver = new Carrier($stateB, $into, $sealedProfile, [$carryA->publicRaw()], $clock, static fn (): int => $T);
+// Three turns of 2 x 4.25 x (8 + 1) seconds with the whole random part, and one try on the air: 378.25 seconds.
+$held = $heldBy->getValue($receiver)->lifetime(8);
+$fast = new Carrier(new CarryState($carryB), $fastByHand($clock), $sealedProfile, [$carryA->publicRaw()], $clock, static fn (): int => $T);
+$heldFast = $heldBy->getValue($fast)->lifetime(8);
+// An answer of 200 bytes is counted in frames after their headers, as the sender's turn counts it: three of 100 bytes.
+$narrow = $hostByHand($clock, 1000);
+$narrow->properties = ['max_frame_up' => 100, 'max_frame_down' => 100, 'rate_up' => 50, 'rate_down' => 50];
+$heldNarrow = $heldBy->getValue(new Carrier(new CarryState($carryB), $narrow, $sealedProfile, [$carryA->publicRaw()], $clock, static fn (): int => $T))->lifetime(8);
+$content = str_repeat('aamio-files ', 140);
+$key = $sender->send($carryB->publicRaw(), $session, $content);
+$before = [];
+$tries = [];
+foreach ([[1, 5], [1, 6], [5, 6]] as $lost) {
+    $before[] = $receiver->inbox();
+    $given = count($givenFrames($out));
+    $until = $clock->now + 200;
+    while (count($givenFrames($out)) === $given && $clock->now < $until) {
+        $clock->now += 1;
+        $pumpAnswered($sender, $out);
+    }
+    $frames = array_slice($givenFrames($out), $given);
+    $tries[] = count($frames);
+    foreach ($frames as $index => $frame) {
+        $clock->now += $lora;
+        if (!in_array($index, $lost, true)) {
+            $into->injected[] = json_encode(['t' => 'received', 'from' => null, 'frame' => Codec::b64url($frame)]);
+            $pumpAnswered($receiver, $into);
+        }
+    }
+}
+$put = array_map(static fn (array $entry): string => $entry[3], $receiver->inbox());
+foreach ($givenFrames($into) as $frame) {
+    $out->injected[] = json_encode(['t' => 'received', 'from' => null, 'frame' => Codec::b64url($frame)]);
+}
+$pumpAnswered($sender, $out);
+$confirmed = $sender->confirmed($key);
+$given = count($givenFrames($out));
+for ($round = 0; $round < 400; $round++) {
+    $clock->now += 1;
+    $pumpAnswered($sender, $out);
+}
+$check($opened === 'accepted' && abs($held - (3 * 2 * $lora * 9 * 1.5 + 8 * $lora)) < 1e-9 && $heldFast === (float) CarryReassembly::SECONDS
+    && abs($heldNarrow - (3 * 2 * 2 * (8 + 3) * 1.5 + 8 * 2)) < 1e-9 && $tries === [8, 8, 8] && $before === [[], [], []] && $put === [$content] && $confirmed && count($givenFrames($out)) === $given,
+    'finding 2 of the field test: over LoRa three tries that each lose two of eight frames fill each other in, as a group is held while the sender has three of its longest turns to send it again, the receipt comes back and the message goes no more');
+
 // Asked again every 5 seconds, the air was full of asks and nothing else had a turn.
 $clock = clone $fakeClock;
 $wire = $slowByHand($clock);

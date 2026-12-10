@@ -12,16 +12,28 @@ namespace Aamio;
  * anything is verified.
  *
  * A group is let go SECONDS after its first frame, or on a slow medium after
- * twice the time its frames take there, whichever is longer. $frameSeconds is a
- * full frame's time on the medium, as the transport's rate says. Over sound a
- * frame takes 16 seconds and more, so a message of more than six frames could
- * never be put together within 120 seconds, and went again and again for nothing.
+ * twice the time its frames take there, or once the sender has had HOLD_TURNS
+ * of its longest turns to send the message again and the last try has had its
+ * time on the medium, whichever is longest. $frameSeconds is a full frame's time
+ * on the medium, as the transport's rate says, and $turn the longest a sender
+ * waits there before it sends a message of so many frames again, as the carrier
+ * works it out; without it, a turn is nothing.
+ *
+ * Over sound a frame takes 16 seconds and more, so a message of more than six
+ * frames could never be put together within 120 seconds, and went again and
+ * again for nothing. A message goes again whole, and what one try lacks is
+ * filled in from the next, but over LoRa the next try at eight frames began 76
+ * to 115 seconds after one and took 34 seconds on the air: a group let go 120
+ * seconds after its first frame never had more than about one try, and a file
+ * of 1 KiB never came (the field test of 9 December 2026, finding 2).
  */
 final class CarryReassembly
 {
     public const GROUPS = 32;
     public const BYTES = 262144;
     public const SECONDS = 120;
+    /** A group is held on a slow medium while the sender has this many of its longest turns to send the message again. */
+    public const HOLD_TURNS = 3;
 
     /** @var array<string, array{first: float, frames: array<int, string>, bytes: int, count: int}> 't' and the tag in hex => the group */
     public array $groups = [];
@@ -29,16 +41,20 @@ final class CarryReassembly
     public int $dropped = 0;
     /** @var callable(): float */
     private $clock;
+    /** @var \Closure(int): float */
+    private \Closure $turn;
 
-    public function __construct(?callable $clock = null, private float $frameSeconds = 0.0)
+    /** @param ?\Closure(int): float $turn */
+    public function __construct(?callable $clock = null, private float $frameSeconds = 0.0, ?\Closure $turn = null)
     {
         $this->clock = $clock ?? static fn (): float => hrtime(true) / 1e9;
+        $this->turn = $turn ?? static fn (int $count): float => 0.0;
     }
 
     /** How long a group of $count frames is kept after its first frame. */
     public function lifetime(int $count): float
     {
-        return max((float) self::SECONDS, 2 * $count * $this->frameSeconds);
+        return max((float) self::SECONDS, 2 * $count * $this->frameSeconds, self::HOLD_TURNS * ($this->turn)($count) + $count * $this->frameSeconds);
     }
 
     public function held(): int
