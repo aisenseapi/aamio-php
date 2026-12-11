@@ -16,7 +16,9 @@ not what moved in the source.
   so a poke answered from one is answered in all. Nothing runs in the background here, so this runtime holds no
   stream of the board: it reads the board for pokes when `poke list` or `aamio_pokes` asks, at a read of a server
   that listens, at most every ten seconds, and in `poke watch`, which asks with a wait until it is stopped. A read
-  tells of each new poke once, in `pokes`. Starting a model when a poke comes, `poke wake`, stays in aamio-python.
+  tells of each new poke once, in `pokes`, and gives the board eight seconds for it: one that could not be read is
+  said in `attention` and asked again a minute later, and one from before the service 0.7.58, with no watch, is said
+  once and not asked again. Starting a model when a poke comes, `poke wake`, stays in aamio-python.
 - `pokes.json` is a file of the home here: one that is there and cannot be read stops the command that needs it
   before anything is saved over it, as the other files of a home do.
 - Over a slow medium the frames of a message are held while the sender may still send it again, so what one try

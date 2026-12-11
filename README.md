@@ -347,7 +347,10 @@ aamio-python and the Node runtime do. The board is read for pokes when it is
 asked: by `aamio poke list` and `aamio_pokes`, by `aamio_read` in a server
 that listens, at most every ten seconds, which then tells of each new poke
 once, in `pokes`, and by `aamio poke watch`, which asks the board with a wait
-of twenty-five seconds, again and again, until it is stopped. `aamio read` on
+of twenty-five seconds, again and again, until it is stopped. A read gives the
+board eight seconds and no more, since the read is what was asked for: a board
+that could not be read is said in `attention` and asked again a minute later,
+not at every read. `aamio read` on
 the command line asks the board nothing: it tells of what one of the others
 kept. The board has its watch from the service 0.7.58, and an older one is not
 listened to, which is said. Starting a model when a poke comes, which

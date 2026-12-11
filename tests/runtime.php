@@ -55,6 +55,8 @@ final class FakeService
     public bool $lost = false;
     /** Every watch of the board that was asked for, as its body. */
     public array $watches = [];
+    /** How many seconds each call was given, in the order of $calls: what Http hands a stand-in as its fifth argument. */
+    public array $timeouts = [];
     /** What the next watches answer, one [status, body, headers] each, before the board is read. */
     public array $watchFailures = [];
     /** A board from before watch: 404 for it. */
@@ -84,6 +86,7 @@ final class FakeService
     public function __invoke(string $method, string $url, ?string $body, array $headers): array
     {
         $this->calls[] = [$method, $url];
+        $this->timeouts[] = func_num_args() > 4 ? func_get_arg(4) : null;
         // What went out, headers and all: a client that never sent a header
         // and a fake that never read one agree with each other and with nothing.
         $this->seen[] = ['method' => $method, 'url' => $url, 'headers' => $headers];

@@ -467,18 +467,19 @@ final class Pokes
     // ------------------------------------------------------------- reading --
 
     /**
-     * One watch of the places from the kept cursor. [status, answer, headers].
+     * One watch of the places from the kept cursor. [status, answer, headers]. $timeout is how many seconds the board
+     * is given, where the one who asks has something else to answer for.
      *
      * @return array{0:int,1:mixed,2:array}
      */
-    public function readOnce(int $wait = 0, ?callable $onPoke = null): array
+    public function readOnce(int $wait = 0, ?callable $onPoke = null, ?int $timeout = null): array
     {
         $begun = $this->begin();
         $request = ['places' => $begun['bodies'], 'after' => $begun['cursor']];
         if ($wait > 0) {
             $request['wait'] = min($wait, self::WAIT);
         }
-        [$status, $data, $headers] = $this->rt->boardWatch($request, $wait);
+        [$status, $data, $headers] = $this->rt->boardWatch($request, $wait, $timeout);
         if ($status === 200) {
             $this->takePage($data, $begun['where'], $onPoke);
         }

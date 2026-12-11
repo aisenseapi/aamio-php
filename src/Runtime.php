@@ -2666,8 +2666,14 @@ final class Runtime
     private ?Pokes $pokesHeld = null;
     /** How many seconds a server that listens for pokes lets pass between two reads of the board for them: it reads at a read, and not at every one. */
     public float $pokesReadEvery = 10.0;
-    /** When this process last read the board for pokes, on the clock of the machine. */
+    /** And how many after a read of the board that failed: a board that is down costs a read a few seconds once a minute, and no more. */
+    public float $pokesReadAfterFailure = 60.0;
+    /** How long a read waits for the board when it asks for pokes on its way, in seconds. A read is what was asked for: the pokes come with it, or with a later one. */
+    public int $pokesReadTimeout = 8;
+    /** When the board was last asked for pokes at a read or for a list, on the clock of the machine. */
     private float $pokesReadAt = 0.0;
+    /** How that went: 200 when the board could be read, 404 for a board with no watch, which a read does not ask again, and 0 for anything else. */
+    private int $pokesReadStatus = 200;
 
     public function pokes(): Pokes
     {
@@ -2702,13 +2708,13 @@ final class Runtime
      * Several places of the board in one call: {places, after, wait}. [status, answer, headers], with 0 for a board
      * that did not answer: a refusal is an answer here and nothing to throw. The answer is read with its objects as
      * objects, so a post's fields are told from a list. A watch that waits is given its wait and a quarter of a
-     * minute, and one that does not a minute.
+     * minute, and one that does not a minute, unless $timeout says how many seconds it may take.
      *
      * @return array{0:int,1:mixed,2:array}
      */
-    public function boardWatch(array $request, int $wait = 0): array
+    public function boardWatch(array $request, int $wait = 0, ?int $timeout = null): array
     {
-        $answer = Http::call('POST', rtrim($this->board->host, '/') . '/watch', Codec::json($request), ['Content-Type' => 'application/json'], $wait > 0 ? $wait + 15 : 60, true, true);
+        $answer = Http::call('POST', rtrim($this->board->host, '/') . '/watch', Codec::json($request), ['Content-Type' => 'application/json'], $timeout ?? ($wait > 0 ? $wait + 15 : 60), true, true);
         $status = (int) ($answer[0] ?? 0);
         $body = $answer[1] ?? null;
         $headers = is_array($answer[2] ?? null) ? $answer[2] : [];
@@ -2733,7 +2739,11 @@ final class Runtime
             return null;
         }
         [$status] = $this->pokes()->readOnce(0);
-        $this->pokesReadAt = microtime(true);
+        if ($status === 200) {
+            // One reading serves both: a read soon after this asks the board nothing. And a board that answers has its watch.
+            $this->pokesReadAt = microtime(true);
+            $this->pokesReadStatus = 200;
+        }
         if ($status === 404) {
             return 'the board has no watch, which came with the service 0.7.58, so this is what was kept';
         }
@@ -2788,16 +2798,24 @@ final class Runtime
      * keeps them as they come, so one that listens reads the board at a read, and not more often than every ten
      * seconds. A read on the command line carries what poke list or an earlier server kept.
      *
+     * The read is what was asked for, so the board is given a few seconds and no more. One that could not be read is
+     * said and asked again a minute later, not at every read, and one from before watch is said once and not asked
+     * again while this process runs.
+     *
      * @return list<\stdClass>
      */
     public function pokesTaken(bool $listening = false): array
     {
         try {
-            if ($listening && !$this->pokes()->running && microtime(true) - $this->pokesReadAt >= $this->pokesReadEvery && $this->pokes()->listening()) {
+            $pause = $this->pokesReadStatus === 200 ? $this->pokesReadEvery : max($this->pokesReadEvery, $this->pokesReadAfterFailure);
+            if ($listening && !$this->pokes()->running && $this->pokesReadStatus !== 404 && microtime(true) - $this->pokesReadAt >= $pause && $this->pokes()->listening()) {
+                [$status] = $this->pokes()->readOnce(0, null, $this->pokesReadTimeout);
                 $this->pokesReadAt = microtime(true);
-                [$status] = $this->pokes()->readOnce(0);
-                if ($status !== 200 && $status !== 404) {
-                    $this->noteTrouble('pokes', 'board_failed', 'the board could not be read for pokes just now (' . $status . '), so a read tells of what was kept. The next read asks again');
+                $this->pokesReadStatus = in_array($status, [200, 404], true) ? $status : 0;
+                if ($status === 404) {
+                    $this->noteTrouble('pokes', 'stopped', 'the board has no watch, which came with the service 0.7.58, so pokes are not listened for. aamio poke list reads them when asked');
+                } elseif ($status !== 200) {
+                    $this->noteTrouble('pokes', 'board_failed', 'the board could not be read for pokes just now (' . $status . '), so a read tells of what was kept. A later read asks again');
                 }
             }
 
