@@ -51,6 +51,14 @@ final class FakeService
     /** The service failing on a write: it answered, and its answer says nothing
      * about whether it stored the message first. */
     public bool $breaks = false;
+    /** A write is stored, and its answer never arrives: the write that leaves a sender not knowing. */
+    public bool $lost = false;
+    /** Every watch of the board that was asked for, as its body. */
+    public array $watches = [];
+    /** What the next watches answer, one [status, body, headers] each, before the board is read. */
+    public array $watchFailures = [];
+    /** A board from before watch: 404 for it. */
+    public bool $noWatch = false;
     public bool $oldBoard = false;
     public bool $forgetScope = false;
     public bool $explode = false;
@@ -165,6 +173,9 @@ final class FakeService
                 $seq = count($thread['messages']) + 1;
                 $message = ['seq' => $seq, 'at' => $this->now + $seq, 'type' => is_array($json) ? 'json' : 'text', 'body' => (string) $body, 'sha256' => hash('sha256', (string) $body), 'from' => $headers['X-Key'] ?? null, 'sig' => $headers['X-Sig'] ?? null, 'verified' => isset($headers['X-Key']), 'sealed' => Keys::isEnvelope((string) $body)];
                 $this->threads[$w]['messages'][] = $message;
+                if ($this->lost) {
+                    return [0, ['error' => 'no answer: the fake lost the answer', 'fix' => 'The request may have landed.'], []];
+                }
 
                 return [201, ['w' => $w, 'seq' => $seq, 'at' => $message['at'], 'sha256' => $message['sha256'], 'verified' => $message['verified'], 'sealed' => $message['sealed'], 'count' => $seq, 'expire_at' => $thread['expire_at']] + (isset($thread['instance']) ? ['instance' => $thread['instance']] : [])
                     + (($this->threads[$w]['opened_via'] ?? null) === 'hosted' ? ['opened_via' => 'hosted', 'opened_via_note' => 'This inbox was opened through the hosted endpoint, which holds no key for whoever opened it.'] : []), []];
@@ -261,6 +272,48 @@ final class FakeService
             }
 
             return [200, $answer, []];
+        }
+        if ($path === '/watch' && $method === 'POST') {
+            // Several places in one answer, as the service 0.7.58 has it: a list for each place, read against one
+            // counter, with one cursor for them all.
+            $this->watches[] = $json;
+            if ($this->noWatch) {
+                return [404, ['error' => 'not on the fake board', 'fix' => 'none'], []];
+            }
+            if ($this->watchFailures !== []) {
+                $failure = array_shift($this->watchFailures);
+
+                return [$failure[0], $failure[1] ?? ['error' => 'the test asked for ' . $failure[0]], $failure[2] ?? []];
+            }
+            $after = (int) ($json['after'] ?? 0);
+            $places = [];
+            $count = 0;
+            foreach ((array) ($json['places'] ?? []) as $filter) {
+                $scope = isset($filter['scope_key']) ? Address::scope((string) $filter['scope_key']) : null;
+                $wanted = (array) ($filter['tags'] ?? []);
+                $matching = array_values(array_filter($this->posts, function (array $p) use ($scope, $filter, $wanted): bool {
+                    if (($p['scope'] ?? null) !== $scope || $p['expire_at'] <= $this->now || (isset($filter['kind']) && $p['kind'] !== $filter['kind'])) {
+                        return false;
+                    }
+                    if ($wanted === []) {
+                        return true;
+                    }
+                    foreach ((array) ($p['tags'] ?? []) as $tag) {
+                        foreach ($wanted as $one) {
+                            if ($tag === $one || str_starts_with($tag, $one . '.')) {
+                                return true;
+                            }
+                        }
+                    }
+
+                    return false;
+                }));
+                $posts = array_values(array_filter($matching, static fn (array $p): bool => $p['seq'] > $after));
+                $count += count($posts);
+                $places[] = ['count' => count($posts), 'live' => count($matching), 'more' => false, 'posts' => $posts] + ($scope !== null && !$this->forgetScope ? ['scope' => $scope] : []);
+            }
+
+            return [200, ['count' => $count, 'next' => $this->seq, 'more' => false, 'places' => $places], []];
         }
         if ($path === '/tags') {
             return [200, ['tags' => []], []];
@@ -806,7 +859,7 @@ $server = new McpServer($a);
 $init = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'initialize', 'params' => ['protocolVersion' => '2025-06-18']]);
 $check($init['result']['protocolVersion'] === '2025-06-18' && str_contains($init['result']['instructions'], 'signed stranger'), 'initialize answers with the same instructions as aamio-python');
 $list = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list']);
-$check(count($list['result']['tools']) === 25 && $list['result']['tools'][0]['name'] === 'aamio_whoami', 'tools/list has the twenty-five tools of the core');
+$check(count($list['result']['tools']) === 28 && $list['result']['tools'][0]['name'] === 'aamio_whoami', 'tools/list has the twenty-eight tools of the core');
 $call = $server->handle(['jsonrpc' => '2.0', 'id' => 21, 'method' => 'tools/call', 'params' => ['name' => 'aamio_scopes', 'arguments' => []]]);
 $check($call['result']['isError'] === false && in_array('chapter-review', array_column($call['result']['structuredContent']['scopes'], 'name'), true) && !str_contains((string) json_encode($call), $teamKey), 'aamio_scopes lists names and never a key');
 $call = $server->handle(['jsonrpc' => '2.0', 'id' => 22, 'method' => 'tools/call', 'params' => ['name' => 'aamio_board_find', 'arguments' => ['scope' => 'nobody']]]);
@@ -975,6 +1028,7 @@ require __DIR__ . '/transport-here.inc.php';
 require __DIR__ . '/readable.inc.php';
 require __DIR__ . '/scope-card.inc.php';
 require __DIR__ . '/replace-held.inc.php';
+require __DIR__ . '/pokes.inc.php';
 $a->close();
 $b->close();
 Http::$override = null;

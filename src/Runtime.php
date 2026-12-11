@@ -63,7 +63,7 @@ final class Runtime
      * save is how a broken file becomes a lost one, with the channels,
      * partners or scope keys in it.
      */
-    private const KEPT_FILES = ['partners.json' => 'list', 'scopes.json' => 'list', 'state.json' => 'object', 'outbox.json' => 'object', 'effects.json' => 'object'];
+    private const KEPT_FILES = ['partners.json' => 'list', 'scopes.json' => 'list', 'state.json' => 'object', 'outbox.json' => 'object', 'effects.json' => 'object', 'pokes.json' => 'object'];
 
     private const SCOPE_NAME = '/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D';
     /**
@@ -2654,6 +2654,394 @@ final class Runtime
         return $answer;
     }
 
+    // -------------------------------------------------------------- pokes --
+    //
+    // A poke is a need on the board that asks this key to get in touch: tagged
+    // poke.<hash prefix> on the open board or in a scope read here, or any need
+    // in a scope marked as a door. Pokes keeps what came, in pokes.json, as the
+    // other two runtimes do. Nothing runs in the background here, so the board
+    // is read for them when it is asked: by poke list, by a read of a server
+    // that listens, and by poke watch in the foreground.
+
+    private ?Pokes $pokesHeld = null;
+    /** How many seconds a server that listens for pokes lets pass between two reads of the board for them: it reads at a read, and not at every one. */
+    public float $pokesReadEvery = 10.0;
+    /** When this process last read the board for pokes, on the clock of the machine. */
+    private float $pokesReadAt = 0.0;
+
+    public function pokes(): Pokes
+    {
+        return $this->pokesHeld ??= new Pokes($this);
+    }
+
+    /** pokes.json as it is, with its objects as objects, or an object with nothing in it. What Pokes reads. */
+    public function pokesFile(): mixed
+    {
+        return $this->loadJson(Pokes::FILE, new \stdClass(), false);
+    }
+
+    /** The scopes this home holds, each with its name, its address and, where it is read here, its key. What Pokes listens to, and nothing that is shown. */
+    public function scopesHeld(): array
+    {
+        return $this->scopes;
+    }
+
+    /** The scope held here under $name, or unknown_scope. What Pokes marks as a door. */
+    public function scopeHeld(string $name): array
+    {
+        return $this->scopeNamed($name);
+    }
+
+    /** A note in attention about the pokes, one for each state until it is taken. */
+    public function notePokes(string $state, string $what): void
+    {
+        $this->noteTrouble('pokes', $state, $what);
+    }
+
+    /**
+     * Several places of the board in one call: {places, after, wait}. [status, answer, headers], with 0 for a board
+     * that did not answer: a refusal is an answer here and nothing to throw. The answer is read with its objects as
+     * objects, so a post's fields are told from a list. A watch that waits is given its wait and a quarter of a
+     * minute, and one that does not a minute.
+     *
+     * @return array{0:int,1:mixed,2:array}
+     */
+    public function boardWatch(array $request, int $wait = 0): array
+    {
+        $answer = Http::call('POST', rtrim($this->board->host, '/') . '/watch', Codec::json($request), ['Content-Type' => 'application/json'], $wait > 0 ? $wait + 15 : 60, true, true);
+        $status = (int) ($answer[0] ?? 0);
+        $body = $answer[1] ?? null;
+        $headers = is_array($answer[2] ?? null) ? $answer[2] : [];
+        if (is_string($body)) {
+            $read = json_decode($body, false);
+            $body = json_last_error() === JSON_ERROR_NONE ? $read : $body;
+        } elseif (is_array($body)) {
+            // A stand-in for the network hands over arrays: read as the JSON they would have been.
+            $body = json_decode(Codec::json($body), false);
+        }
+
+        return [$status, $body, $headers];
+    }
+
+    /**
+     * The board read once for pokes, unless poke watch runs here. Null when it was read, else what to say of a list
+     * made from what was kept.
+     */
+    private function pokesFresh(): ?string
+    {
+        if ($this->pokes()->running) {
+            return null;
+        }
+        [$status] = $this->pokes()->readOnce(0);
+        $this->pokesReadAt = microtime(true);
+        if ($status === 404) {
+            return 'the board has no watch, which came with the service 0.7.58, so this is what was kept';
+        }
+
+        return $status === 200 ? null : 'the board could not be read just now (' . $status . '), so this is what was kept';
+    }
+
+    /** The live pokes for this key, and where they are listened for. */
+    public function pokeList(): array
+    {
+        $note = $this->pokesFresh();
+        $state = $this->pokes()->state();
+        $places = $this->pokes()->places($state);
+        $found = $this->pokes()->live();
+        $answer = ['pokes' => $found, 'count' => count($found), 'listening' => $state->listen, 'places' => array_map(static fn ($one) => $one->place, $places['where']), 'doors' => $state->doors];
+        if ($places['leftOut'] !== []) {
+            $answer['left_out'] = $places['leftOut'];
+            $answer['left_out_note'] = 'a stream takes at most ' . count($places['where']) . ' places, so these scopes are not listened to for pokes';
+        }
+        if ($note !== null) {
+            $answer['note'] = $note;
+        }
+
+        return $answer;
+    }
+
+    /** One poke in full, its words included, also from a key that is not in the address book. */
+    public function pokeShow(string $postId): \stdClass
+    {
+        // A poke an earlier version kept is read again from the board once after the upgrade, so where to answer it
+        // is shown with it.
+        $this->pokes()->readAgain();
+
+        return $this->pokes()->show($postId);
+    }
+
+    /** Mark a scope as a door: every need in it is a poke, with the poke tag or without. */
+    public function pokeDoor(string $name, bool $on = true): array
+    {
+        return $this->pokes()->setDoor($name, $on);
+    }
+
+    public function pokeListen(bool $on): array
+    {
+        return $this->pokes()->setListen($on);
+    }
+
+    /**
+     * The pokes nobody was told of yet, each once, for a read to carry. A fault is said, and never breaks the read.
+     *
+     * A read asks the board nothing for them, unless $listening: a server has nothing in the background here that
+     * keeps them as they come, so one that listens reads the board at a read, and not more often than every ten
+     * seconds. A read on the command line carries what poke list or an earlier server kept.
+     *
+     * @return list<\stdClass>
+     */
+    public function pokesTaken(bool $listening = false): array
+    {
+        try {
+            if ($listening && !$this->pokes()->running && microtime(true) - $this->pokesReadAt >= $this->pokesReadEvery && $this->pokes()->listening()) {
+                $this->pokesReadAt = microtime(true);
+                [$status] = $this->pokes()->readOnce(0);
+                if ($status !== 200 && $status !== 404) {
+                    $this->noteTrouble('pokes', 'board_failed', 'the board could not be read for pokes just now (' . $status . '), so a read tells of what was kept. The next read asks again');
+                }
+            }
+
+            return $this->pokes()->taken();
+        } catch (\Throwable $error) {
+            $this->noteTrouble('pokes', 'stopped', 'the pokes could not be read: ' . (new \ReflectionClass($error))->getShortName() . ': ' . $error->getMessage());
+
+            return [];
+        }
+    }
+
+    /**
+     * Ask someone to get in touch: a contact invitation, which on the board is a need as it always was.
+     *
+     * A person, an agent or a device on either side: nothing on the wire says which. $to is the recipient's exact
+     * hash prefix, or the name of a partner in this address book, so a friend already known is poked without being
+     * added again; the poke goes on the open board with the tag poke.<prefix>, or with $scope, the name of a scope
+     * held here, into that scope with the same tag. $door is the name of a scope held here that the recipient gave out
+     * as a door: every need there is a poke for it, so no tag is needed. The post carries this runtime's reply inbox
+     * in its signed body, so the recipient can answer once and the conversation go on from there. Without words the
+     * client says a short default, since the board asks for a title and a text. Words given are kept as they are, a
+     * question or a task included, and nothing is read out of them.
+     */
+    public function pokeSend(mixed $to = null, mixed $scope = null, mixed $door = null, mixed $title = null, mixed $text = null, int $ttl = self::BOARD_TTL, ?string $lang = null): array
+    {
+        $partner = null;
+        $prefix = null;
+        if ($door !== null) {
+            if ($to !== null || $scope !== null) {
+                throw new CodedInvalidArgument('invalid_poke', 'a poke goes through a door, or to a recipient on the open board or in a scope: give door alone, or to with an optional scope');
+            }
+            $tags = [];
+            $place = $door;
+        } else {
+            [$prefix, $partner] = $this->pokeRecipient($to);
+            $tags = [Pokes::tag($prefix)];
+            $place = $scope;
+        }
+        $words = ['title' => $title ?? Contact::DEFAULT_TITLE, 'text' => $text ?? Contact::DEFAULT_TEXT];
+        foreach ($words as $name => $value) {
+            if (!is_string($value) || trim($value) === '') {
+                throw new CodedInvalidArgument('invalid_poke', 'the ' . $name . ' of a poke is text; leave it out for the default');
+            }
+        }
+        if ($place !== null && !is_string($place)) {
+            throw new CodedInvalidArgument('invalid_poke', 'scope and door are names of scopes held here');
+        }
+        $posted = $this->boardPost('need', $words['title'], $words['text'], $tags, $ttl, $lang, null, $place);
+        $sent = array_filter(['to' => $prefix, 'partner' => $partner, 'scope' => $scope, 'door' => $door], static fn ($value) => $value !== null);
+        $sent['note'] = 'A contact invitation. An answer comes to your board inbox, which read shows, and the conversation goes on from the reply address it gives.';
+        $posted['poke'] = $sent;
+
+        return $posted;
+    }
+
+    /**
+     * [prefix, partner's name or null] for a poke's to: an exact 8-hex prefix, or a partner's name.
+     *
+     * A name that is also another key's prefix is not guessed between, and an unknown name posts nothing.
+     *
+     * @return array{0:string,1:?string}
+     */
+    private function pokeRecipient(mixed $to): array
+    {
+        if (!is_string($to) || $to === '') {
+            throw new CodedInvalidArgument('invalid_poke', "to is the recipient's exact hash prefix, 8 lowercase hex characters as aamio whoami shows it, or the name of a partner in your address book");
+        }
+        try {
+            $partner = $this->partnerByName($to);
+        } catch (AmbiguousPartner $error) {
+            throw new CodedInvalidArgument('invalid_poke', $error->getMessage());
+        }
+        if ($partner !== null) {
+            $prefix = Keys::hashPrefixOf($partner['key']);
+            if (Contact::isPrefix($to) && $to !== $prefix) {
+                throw new CodedInvalidArgument('invalid_poke', $to . ' is the name of a partner whose prefix is ' . $prefix . ', and a prefix of its own, so nothing was posted. Give the prefix you mean');
+            }
+
+            return [$prefix, $partner['name']];
+        }
+        if (Contact::isPrefix($to)) {
+            $known = [];
+            foreach ($this->partners as $one) {
+                if (Codec::isKey((string) $one['key']) && Keys::hashPrefixOf($one['key']) === $to) {
+                    $known[] = $one['name'];
+                }
+            }
+
+            return [$to, count($known) === 1 ? $known[0] : null];
+        }
+        throw new CodedInvalidArgument('invalid_poke', 'no partner is called ' . $to . " here, and it is not an 8 character prefix, so nothing was posted. to is the recipient's exact hash prefix, or the name of a partner in your address book");
+    }
+
+    /**
+     * The one first answer to a poke, by its owner: sealed to the sender's key, signed by this one, to the inbox the
+     * poke named, with this runtime's reply address in it. A person or an agent answering as this home.
+     *
+     * One for each invitation, whoever asks and whatever happens around it. It is written to the outbox with the key
+     * of the action and the digest of its exact words before anything is sent, so a second call with the same words
+     * gives the same message and its outcome, also after a restart or from another runtime in this home, and never
+     * seals a new one; other words are a conflict. A send whose answer was lost is unknown and goes again only as the
+     * same bytes, with aamio outbox retry. What it gives back is the outcome, whatever it is: delivered, or what the
+     * answer of the service left open. The conversation goes on with ordinary messages to the reply address the
+     * answer gives.
+     */
+    public function pokeAnswer(mixed $postId, mixed $text): array
+    {
+        if (!is_string($postId) || $postId === '' || !Contact::wellFormed($postId) || preg_match_all('/./su', $postId) > 256) {
+            throw new CodedInvalidArgument('invalid_answer', 'post_id is the id of a poke, as poke list shows it');
+        }
+        if (!is_string($text) || trim($text) === '') {
+            throw new CodedInvalidArgument('invalid_answer', 'the answer to a poke is text; the conversation goes on with ordinary messages to the reply address it gives');
+        }
+        // Half of a character has no bytes of its own: the digest of the words would be of other words than the ones sent.
+        if (!Contact::wellFormed($text)) {
+            throw new CodedInvalidArgument('invalid_answer', 'the answer holds half of a UTF-16 surrogate pair, as "\\' . 'ud800" is: JSON can write it, and UTF-8 cannot carry it, so nothing was sent');
+        }
+        $action = Contact::actionKey($this->keys->hash, $this->boardIdentity(), $postId);
+        $digest = Contact::textDigest($text);
+        $earlier = $this->contactAction($action);
+        if ($earlier !== null) {
+            // Before anything is looked up or opened: an answer made earlier has its own kept outcome, also when the
+            // poke has expired since.
+            if (($earlier['request_text_sha256'] ?? null) !== $digest) {
+                throw new CodedInvalidArgument('contact_conflict', 'poke ' . $postId . ' has its first answer already, message ' . ($earlier['id'] ?? $earlier['message_id'] ?? '') . ', with other words, so nothing more was sent. Go on with an ordinary message to the reply address that answer gave');
+            }
+
+            return $this->contactOutcome($earlier, true);
+        }
+        $record = $this->pokes()->record($postId);
+        $trouble = null;
+        if ($record !== null && Contact::replyAddress($record->w ?? null) === null) {
+            // A poke an earlier version kept has no reply address, and gets it when the board is read again from 0,
+            // once after the upgrade: an answer asked for first reads it too.
+            $trouble = $this->pokes()->readAgain();
+            $record = $this->pokes()->record($postId);
+        }
+        if ($record === null) {
+            throw new CodedRuntime('poke_not_found', 'no live poke with id ' . $postId . ' here, so nothing was sent. aamio poke list shows the ones there are');
+        }
+        $w = Contact::replyAddress($record->w ?? null);
+        $key = $record->key;
+        if ($w === null) {
+            if ($trouble !== null) {
+                throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' was kept without its reply address, and reading the board again to find it did not finish (' . $trouble . '), so nothing was sent. Ask again: the reading goes on where it stopped');
+            }
+            $back = Codec::isKey($key) ? '. A poke back reaches its sender: aamio poke send --to ' . Keys::hashPrefixOf($key) : '';
+            throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' has no reply address here, so it cannot be answered as a contact, and nothing was sent: a version from before 0.7.9 kept it and it was not on the board when this home read it again, or the runtime that sent it named none' . $back);
+        }
+        $remaining = max(0, (int) $record->expire_at - time());
+        $channel = $this->ensureBoardInbox($remaining + self::ANSWER_MARGIN);
+        $body = ['post' => $postId, 'reply_to' => $channel->w, 'from' => $this->keys->hashPrefix];
+        $body += $this->conversation($key);
+        $body['text'] = $text;
+        try {
+            $envelope = $this->keys->seal($key, Codec::json($body));
+        } catch (\Throwable $error) {
+            // The key on a post is a stranger's: one that signs and cannot be sealed to is theirs to have made.
+            throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' carries a key that nothing can be sealed to (' . $error->getMessage() . '), so it cannot be answered, and nothing was sent');
+        }
+        $entry = $this->outboxAdd($w, $key, $envelope, $body, null, [
+            'action_key' => $action, 'action_kind' => 'contact_reply', 'action_fingerprint' => Contact::fingerprint($record, $text), 'request_text_sha256' => $digest,
+            'post_id' => $postId, 'contact_reply_to' => $channel->w, 'contact_reply_expires_at' => $channel->expireAt,
+        ]);
+        $this->peers[$w] = $key;
+        $stopped = null;
+        $status = 0;
+        try {
+            [$status] = $this->deliver($entry);
+        } catch (GateStop $stop) {
+            // Stopped at the gate before it left: the entry says so, and the answer says why beside its outcome.
+            $stopped = $stop->getMessage();
+        }
+        if (in_array($status, [404, 410], true)) {
+            $this->forgetGate($w);
+        }
+        $entry = $this->outbox[$entry['id']];
+        $archiveError = $this->archiveDone('board', ['kind' => 'answered', 'at' => time(), 'post' => $postId, 'w' => $w, 'status' => $status, 'message_id' => $entry['id'], 'outcome' => $entry['status'], 'body' => $body, 'contact' => $action], 'the answer ' . $entry['id']);
+        $answer = $this->contactOutcome($entry, false);
+        if ($stopped !== null) {
+            $answer['stopped'] = $stopped;
+        }
+        // Beside the outcome, never instead of it: a delivery whose trace or archive could not be written is delivered.
+        if (($entry['trace_error'] ?? null) !== null) {
+            $answer['trace_error'] = $entry['trace_error'];
+        }
+        if ($archiveError !== null) {
+            $answer['archive_error'] = $archiveError;
+        }
+
+        return $answer;
+    }
+
+    /**
+     * The board this home posts to and reads, as it was given: part of a first answer's key, since a post id names a
+     * post on one board.
+     */
+    private function boardIdentity(): string
+    {
+        $board = rtrim($this->board->host, '/');
+
+        return $board !== '' ? $board : rtrim($this->host, '/');
+    }
+
+    /** The first answer already made for this action: its outbox entry, or the mark it left when it was forgotten. */
+    private function contactAction(string $action): ?array
+    {
+        foreach ($this->outbox as $entry) {
+            if (is_array($entry) && ($entry['action_key'] ?? null) === $action) {
+                return $entry;
+            }
+        }
+        $kept = $this->effects[$action] ?? null;
+
+        return is_array($kept) && ($kept['action_kind'] ?? null) === 'contact_reply' ? $kept : null;
+    }
+
+    /** What a first answer was and how it went, as its entry says it, or as the mark of a forgotten one does. */
+    private function contactOutcome(array $entry, bool $reused): array
+    {
+        $held = array_key_exists('envelope', $entry);
+        $messageId = $held ? ($entry['id'] ?? null) : ($entry['message_id'] ?? null);
+        $outcome = $held ? self::outboxOutcome($entry) : ($entry['outcome'] ?? null);
+        $answer = ['post_id' => $entry['post_id'] ?? null, 'action_id' => $entry['action_key'] ?? null, 'message_id' => $messageId, 'outcome' => $outcome, 'reply_to' => $entry['contact_reply_to'] ?? null, 'reused' => $reused];
+        if (!empty($entry['contact_reply_expires_at'])) {
+            // How long the conversation can go on at reply_to before a new address is needed.
+            $answer['reply_to_expires_at'] = $entry['contact_reply_expires_at'];
+        }
+        if (!$held && in_array($outcome, ['unknown', 'attempted', 'never_sent'], true)) {
+            // A mark: its entry was forgotten, so outbox retry has nothing to send again.
+            $answer['note'] = 'Its entry was forgotten with aamio outbox forget, so it is not sent again' . ($outcome === 'never_sent' ? '' : ', and whether it arrived is unknown') . '; a new answer is never sealed for this poke.';
+        } elseif (in_array($outcome, ['unknown', 'attempted'], true)) {
+            $answer['note'] = 'Whether it arrived is unknown. aamio outbox retry --id ' . $messageId . ' sends the same bytes again; a new answer is never sealed for this poke.';
+        } elseif ($outcome === 'never_sent') {
+            $answer['note'] = 'It has not left this machine. aamio outbox retry --id ' . $messageId . ' sends it; a new answer is never sealed for this poke.';
+        } elseif ($outcome === 'delivered') {
+            $answer['note'] = "Delivered to the sender's inbox, which is not the same as read. A reply comes to your board inbox at reply_to, and read shows it.";
+        } elseif ($outcome === 'refused') {
+            $answer['note'] = "The sender's inbox refused it, so it was not stored there. This poke keeps its first answer as it was.";
+        }
+
+        return $answer;
+    }
+
     /** Answers received on every channel and in the archive, decrypted and verified, oldest first. */
     /** How many messages the last boardReplies() left out, for a caller to say so. */
     public int $boardRepliesLeftOut = 0;
@@ -3366,7 +3754,12 @@ final class Runtime
         $this->client->forgetGate($w);
     }
 
-    private function outboxAdd(string $w, ?string $key, string $envelope, array $body, ?string $replaces = null): array
+    /**
+     * One durable entry for each message, written before the first attempt. $extra is written with it in the same
+     * save: what an action keyed above the message has to find again, as the one first answer to a poke does, without
+     * a moment where the envelope is kept and its key is not.
+     */
+    private function outboxAdd(string $w, ?string $key, string $envelope, array $body, ?string $replaces = null, ?array $extra = null): array
     {
         // Every send passes here, so a message too large for any inbox stops
         // here, before an entry exists, a byte leaves or a gate is worked for.
@@ -3384,6 +3777,10 @@ final class Runtime
             // For the trace: what the message was made of, without what it said.
             'shape' => self::messageShape($body, $envelope),
         ];
+        if ($extra !== null) {
+            // The fields of every entry first, in their order, and what was added after them.
+            $entry = array_diff_key($entry, $extra) + $extra;
+        }
         $earlier = $this->outbox[$entry['id']] ?? null;
         $this->outbox[$entry['id']] = $entry;
         try {
@@ -3585,6 +3982,31 @@ final class Runtime
     {
         $entry = $this->outbox[$messageId] ?? null;
         $outcome = self::outboxOutcome($entry);
+        if (is_array($entry) && is_string($entry['action_key'] ?? null) && $entry['action_key'] !== '') {
+            // The first answer to a poke is found as its entry or as the mark it leaves, never as neither: the mark
+            // goes in and is written down before the entry goes. A mark that cannot be written forgets nothing. The
+            // outbox is written after it, so a stop between the two finds the entry again at the next start, and the
+            // same answer with it.
+            $action = $entry['action_key'];
+            $had = array_key_exists($action, $this->effects);
+            $before = $this->effects[$action] ?? null;
+            $this->effects[$action] = [
+                'action_kind' => $entry['action_kind'] ?? null, 'action_key' => $action, 'post_id' => $entry['post_id'] ?? null, 'message_id' => $entry['id'] ?? $messageId,
+                'request_text_sha256' => $entry['request_text_sha256'] ?? null, 'action_fingerprint' => $entry['action_fingerprint'] ?? null,
+                'contact_reply_to' => $entry['contact_reply_to'] ?? null, 'contact_reply_expires_at' => $entry['contact_reply_expires_at'] ?? null, 'w' => $entry['w'] ?? null,
+                'created_at' => $entry['created_at'] ?? null, 'outcome' => $outcome, 'at' => time(),
+            ];
+            try {
+                $this->saveEffects();
+            } catch (\Throwable $error) {
+                if ($had) {
+                    $this->effects[$action] = $before;
+                } else {
+                    unset($this->effects[$action]);
+                }
+                throw $error;
+            }
+        }
         unset($this->outbox[$messageId]);
         $this->saveOutbox();
 

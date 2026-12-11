@@ -754,10 +754,30 @@ final class McpServer
                     }
 
                     $messages = $r->read(self::number($a, 'wait'), $asked > 0 ? min($asked, 200) : 50, $budget);
+                    // Before attention, which carries what taking them could not do. Nothing listens in the
+                    // background here, so a server that listens for pokes reads the board for them at a read.
+                    $pokes = $r->pokesTaken(true);
                     $attention = $r->attentionTaken();
                     $result = ['messages' => $messages, 'count' => count($messages)];
+                    if ($attention !== []) {
+                        $result['attention'] = $attention;
+                    }
+                    if ($pokes !== []) {
+                        $result['pokes'] = $pokes;
+                    }
 
-                    return self::resultOf($attention === [] ? $result : $result + ['attention' => $attention]);
+                    return self::resultOf($result);
+                case 'aamio_pokes':
+                    $id = self::text($a, 'id');
+
+                    // One poke in full by its id, or the live ones: a poke's fields are the answer, as the list's are.
+                    return self::resultOf($id !== null && $id !== '' ? get_object_vars($r->pokeShow($id)) : $r->pokeList());
+                case 'aamio_poke_send':
+                    // Without ttl the invitation lives as long as a post does by default, as aamio-python's server gives it.
+                    return self::resultOf($r->pokeSend($a['to'] ?? null, $a['scope'] ?? null, $a['door'] ?? null, $a['title'] ?? null, $a['text'] ?? null, isset($a['ttl']) ? self::number($a, 'ttl') : Runtime::BOARD_TTL, self::text($a, 'lang')));
+                case 'aamio_poke_answer':
+                    // The answer is the outcome, whatever it is: a send left open is said in it, with the id to settle it by.
+                    return self::resultOf($r->pokeAnswer($a['id'] ?? null, $a['text'] ?? null));
                 case 'aamio_receipt':
                     return self::resultOf($r->receipt(self::text($a, 'channel') ?: 'inbox', (bool) ($a['anchor'] ?? false)));
                 case 'aamio_open_channel':

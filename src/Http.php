@@ -24,8 +24,13 @@ final class Http
      */
     public static $override = null;
 
-    /** @return array{0:int,1:mixed,2:array<string,string>} */
-    public static function call(string $method, string $url, ?string $body = null, array $headers = [], int $timeout = 40, bool $keepStatus = false): array
+    /**
+     * With $raw, an answer that came is given as the text it was, undecoded: for a caller that reads its JSON with the
+     * objects as objects, where {} and [] are two values.
+     *
+     * @return array{0:int,1:mixed,2:array<string,string>}
+     */
+    public static function call(string $method, string $url, ?string $body = null, array $headers = [], int $timeout = 40, bool $keepStatus = false, bool $raw = false): array
     {
         if (self::$override !== null) {
             return (self::$override)($method, $url, $body, $headers, $timeout);
@@ -84,6 +89,9 @@ final class Http
             return [0, ['error' => 'no answer: ' . $reason, 'fix' => 'The request may have landed. Keep the bytes, mark the send unknown, and retry only when somebody has decided it is safe to.'], []];
         }
         $status = (int) curl_getinfo($handle, CURLINFO_RESPONSE_CODE);
+        if ($raw) {
+            return [$status, (string) $text, $responseHeaders, false];
+        }
         $decoded = json_decode((string) $text, true);
         $json = json_last_error() === JSON_ERROR_NONE;
 
