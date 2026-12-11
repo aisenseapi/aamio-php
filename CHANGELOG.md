@@ -6,6 +6,19 @@ not what moved in the source.
 
 ## Unreleased
 
+- Pokes, as aamio-python has them: a contact invitation on the board, a need tagged `poke.<the recipient's hash
+  prefix>` or any need in a scope marked as a door. On the command line `poke send`, `poke list`, `poke show`,
+  `poke answer`, `poke watch`, `poke door` and `poke listen`, and over MCP `aamio_pokes`, `aamio_poke_send` and
+  `aamio_poke_answer`, so the server has twenty-eight tools. `poke answer` is the one first answer to a poke: the
+  same words again are the same message and how it went, other words are refused as `contact_conflict`, and
+  `outbox forget` leaves a mark in `effects.json` so the poke is not greeted twice. The home is shared with
+  aamio-python and the Node runtime: `pokes.json`, the key of a first answer and its mark are the same in the three,
+  so a poke answered from one is answered in all. Nothing runs in the background here, so this runtime holds no
+  stream of the board: it reads the board for pokes when `poke list` or `aamio_pokes` asks, at a read of a server
+  that listens, at most every ten seconds, and in `poke watch`, which asks with a wait until it is stopped. A read
+  tells of each new poke once, in `pokes`. Starting a model when a poke comes, `poke wake`, stays in aamio-python.
+- `pokes.json` is a file of the home here: one that is there and cannot be read stops the command that needs it
+  before anything is saved over it, as the other files of a home do.
 - Over a slow medium the frames of a message are held while the sender may still send it again, so what one try
   lacks is filled in from the next. A message goes again whole until its receipt comes, and the receiver puts frames
   from different tries together, but it let frames that made no whole message go 120 seconds after the first of them.
