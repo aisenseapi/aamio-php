@@ -11,7 +11,10 @@ not what moved in the source.
   `poke answer`, `poke watch`, `poke door` and `poke listen`, and over MCP `aamio_pokes`, `aamio_poke_send` and
   `aamio_poke_answer`, so the server has twenty-eight tools. `poke answer` is the one first answer to a poke: the
   same words again are the same message and how it went, other words are refused as `contact_conflict`, and
-  `outbox forget` leaves a mark in `effects.json` so the poke is not greeted twice. The home is shared with
+  `outbox forget` leaves a mark in `effects.json` so the poke is not greeted twice. A first answer that never left
+  the machine, as when the disk was full or a gate asked for more work than a tool call is given time for, goes
+  with `outbox retry`, the one message a retry sends for the first time. A poke from a key that nothing can be
+  sealed to is refused as `contact_not_available` before the reply inbox is opened. The home is shared with
   aamio-python and the Node runtime: `pokes.json`, the key of a first answer and its mark are the same in the three,
   so a poke answered from one is answered in all. Nothing runs in the background here, so this runtime holds no
   stream of the board: it reads the board for pokes when `poke list` or `aamio_pokes` asks, at a read of a server

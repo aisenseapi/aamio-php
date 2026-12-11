@@ -263,6 +263,111 @@ echo "pokes\n";
     $check(count($retried) === 1 && $retried[0]['status'] === 'delivered' && $bodies($sent['inbox']) === [$envelope, $envelope] && $receiver->pokeAnswer($postId, 'Hi.')['outcome'] === 'delivered'
         && count(array_unique(array_column($answersOf($sender, $postId), 'sha256'))) === 1, 'its retry sends the exact bytes, which the reader marks a replay: one logical message');
 
+    // -------------------------------------------------------------- a first answer that never left goes with a retry
+    // Nothing could send it: the same words gave the entry back, a new answer is never sealed for a poke, and outbox
+    // retry passed it by as a message that never left, while its own note said that retry sends it.
+    $unsent = 'It has not left this machine. aamio outbox retry --id %s sends it; a new answer is never sealed for this poke.';
+    // An inbox that asks for more work than a tool call is given time for. The time is estimated from 17 bits.
+    $gated = static function (string $w) use ($fake): void {
+        $fake->threads[$w]['gate'] = ['require' => ['pow' => ['bits' => 17, 'covers' => 1]]];
+    };
+    foreach (['asked for by its id' => [false, true], 'asked for with the others' => [false, false], 'after a restart' => [true, true]] as $how => [$restart, $byId]) {
+        [$sender, $receiver, , $homeReceiver, $asked] = $pair('open');
+        [$postId, $sent] = $invited($sender, $receiver, $asked);
+        $gated($sent['inbox']);
+        $receiver->client->workBudget = 0.000001;
+        $stopped = $receiver->pokeAnswer($postId, 'Hi.');
+        $id = $stopped['message_id'];
+        $envelope = $receiver->outbox[$id]['envelope'] ?? null;
+        $check($stopped['outcome'] === 'never_sent' && $stopped['reused'] === false && str_contains((string) ($stopped['stopped'] ?? ''), '17 bits of work') && $stopped['note'] === sprintf($unsent, $id)
+            && ($receiver->outbox[$id]['status'] ?? null) === 'stopped' && $bodies($sent['inbox']) === [], 'a first answer stopped at a gate has not left the machine, and its note says that a retry sends it: ' . $how, json_encode($stopped));
+        $held = $receiver->outboxRetry($id);
+        $check(count($held) === 1 && $held[0]['status'] === 'stopped' && $held[0]['http'] === 0 && $bodies($sent['inbox']) === [], 'given the same time it stops again and is kept as it was: ' . $how, json_encode($held));
+        if ($restart) {
+            $receiver->close();
+            $receiver = $open($homeReceiver);
+        } else {
+            $receiver->client->workBudget = null;
+        }
+        $same = $receiver->pokeAnswer($postId, 'Hi.');
+        $conflict = $refusal(static fn () => $receiver->pokeAnswer($postId, 'Other words.'));
+        $check($same['message_id'] === $id && $same['reused'] === true && $same['outcome'] === 'never_sent' && $same['note'] === sprintf($unsent, $id) && $code($conflict) === 'contact_conflict' && $bodies($sent['inbox']) === [],
+            'the same words give the entry back and other words are refused, so only a retry can send it: ' . $how, json_encode($same));
+        $retried = $receiver->outboxRetry($byId ? $id : null);
+        $check(count($retried) === 1 && $retried[0]['id'] === $id && $retried[0]['status'] === 'delivered' && $retried[0]['http'] === 201 && $bodies($sent['inbox']) === [$envelope],
+            'where the work has the time it needs, outbox retry sends it, the bytes that were written down: ' . $how, json_encode($retried));
+        $after = $receiver->pokeAnswer($postId, 'Hi.');
+        $read = $answersOf($sender, $postId);
+        $check($after['message_id'] === $id && $after['reused'] === true && $after['outcome'] === 'delivered' && $receiver->outboxRetry($id) === [] && count($bodies($sent['inbox'])) === 1
+            && count($read) === 1 && ($read[0]['body']['text'] ?? null) === 'Hi.', 'once it is delivered a retry sends nothing, and its sender reads it once: ' . $how);
+    }
+
+    // The outbox could not be written as it was about to go: the send stops before a byte leaves, the answer stays
+    // written down as it was, and the next retry sends it.
+    [$sender, $receiver, , $homeReceiver, $asked] = $pair('scope');
+    [$postId, $sent] = $invited($sender, $receiver, $asked);
+    $gated($sent['inbox']);
+    $receiver->client->workBudget = 0.000001;
+    $id = $receiver->pokeAnswer($postId, 'Hi.')['message_id'];
+    $receiver->client->workBudget = null;
+    // A folder where the file being written should be: nothing can be written there.
+    mkdir($homeReceiver . DIRECTORY_SEPARATOR . 'outbox.json.tmp');
+    $full = $refusal(static fn () => $receiver->outboxRetry($id));
+    rmdir($homeReceiver . DIRECTORY_SEPARATOR . 'outbox.json.tmp');
+    $same = $receiver->pokeAnswer($postId, 'Hi.');
+    $check($code($full) === 'not_saved' && ($receiver->outbox[$id]['status'] ?? null) === 'stopped' && $bodies($sent['inbox']) === [] && $same['message_id'] === $id && $same['reused'] === true
+        && $same['outcome'] === 'never_sent' && $same['note'] === sprintf($unsent, $id), 'a first answer whose send stopped at an outbox that could not be written has not left either', $code($full) . ' ' . json_encode($same));
+    $retried = $receiver->outboxRetry($id);
+    $check(count($retried) === 1 && $retried[0]['status'] === 'delivered' && count($bodies($sent['inbox'])) === 1 && $receiver->pokeAnswer($postId, 'Hi.')['outcome'] === 'delivered',
+        'and it goes with the next retry', json_encode($retried));
+
+    // One that was forgotten is not sent: forgetting is its owner's word that it shall not go.
+    [$sender, $receiver, , , $asked] = $pair('open');
+    [$postId, $sent] = $invited($sender, $receiver, $asked);
+    $gated($sent['inbox']);
+    $receiver->client->workBudget = 0.000001;
+    $id = $receiver->pokeAnswer($postId, 'Hi.')['message_id'];
+    $receiver->client->workBudget = null;
+    $forgotten = $receiver->outboxForget($id);
+    $same = $receiver->pokeAnswer($postId, 'Hi.');
+    $check($forgotten['outcome'] === 'never_sent' && $forgotten['already_sending'] === false && $receiver->outboxRetry($id) === [] && $receiver->outboxRetry() === [] && $same['message_id'] === $id && $same['reused'] === true
+        && $same['outcome'] === 'never_sent' && $same['note'] === 'Its entry was forgotten with aamio outbox forget, so it is not sent again; a new answer is never sealed for this poke.' && $bodies($sent['inbox']) === [],
+        'a first answer that never left and was forgotten is not sent by a retry, and says so', json_encode($same));
+
+    // A message that never left and is no first answer is not sent by a retry, as before: whoever sent it sends it
+    // again. Its entry is put in the outbox as a send that stopped before a byte left writes it.
+    [$sender, $receiver] = $pair('open');
+    $to = $sender->ensureInbox()->w;
+    $plain = ['id' => 'm-0123456789abcdef', 'w' => $to, 'to_key' => $sender->keys->public, 'envelope' => $receiver->keys->seal($sender->keys->public, '{"text":"an ordinary message"}'), 'summary' => [],
+        'created_at' => time(), 'attempts' => 1, 'status' => 'stopped', 'last_status' => null, 'replaces' => null, 'shape' => [], 'error' => 'no space left on device'];
+    $receiver->outbox[$plain['id']] = $plain;
+    $check(Runtime::outboxOutcome($plain) === 'never_sent' && Runtime::firstAnswerUnsent($plain) === false && Runtime::firstAnswerUnsent($plain + ['action_key' => 'cr-x']) === true
+        && Runtime::firstAnswerUnsent(['status' => 'delivered', 'last_status' => 201, 'action_key' => 'cr-x'] + $plain) === false && Runtime::firstAnswerUnsent(null) === false
+        && $receiver->outboxRetry($plain['id']) === [] && $receiver->outboxRetry() === [] && $bodies($to) === [], 'a message that never left and is no first answer is not sent by a retry, as before');
+    unset($receiver->outbox[$plain['id']]);
+
+    // ------------------------------------------------------------------------- a key that nothing can be sealed to
+    // A key with a point of order 2 added signs, and libsodium refuses to turn it into one to seal to; text that is no
+    // key is refused where it is turned as well. Both are a stranger's to have put on a post, and the answer says so
+    // with its code, before the reply inbox is opened. The first is the public half of a key made for this test and
+    // thrown away.
+    foreach (['a key of mixed order' => 'AXFGtr1Aw9xY_7DBt8gJoG1VAyz_gJwqdrDHPevRTFU', 'text that is no key' => 'a-key-that-is-no-key'] as $what => $unsealable) {
+        [$sender, $receiver, , , $asked] = $pair('open');
+        $sent = $sender->pokeSend($asked['to'], $asked['scope'], $asked['door'], null, null, Runtime::BOARD_TTL);
+        $postId = $sent['post']['id'];
+        // The board stores what a key of mixed order signs as verified: the fake is told which key the post is from.
+        $fake->posts[$postId]['key'] = $unsealable;
+        $receiver->pokes()->readOnce(0);
+        $threads = count($fake->threads);
+        $refused = $refusal(static fn () => $receiver->pokeAnswer($postId, 'Hi.'));
+        $said = (string) $refused?->getMessage();
+        $check($code($refused) === 'contact_not_available' && str_starts_with($said, 'poke ' . $postId . ' carries a key that nothing can be sealed to (') && str_ends_with($said, '), so it cannot be answered, and nothing was sent')
+            && $receiver->outbox === [] && $receiver->effects === [] && !isset($receiver->channels['board']) && count($fake->threads) === $threads && $bodies($sent['inbox']) === [],
+            'a poke from ' . $what . ' is refused as contact_not_available, before anything is opened or kept', $code($refused) . ': ' . $said);
+        [$other, $sentOther] = $invited($sender, $receiver, $asked, 'Another');
+        $check($receiver->pokeAnswer($other, 'Hi.')['outcome'] === 'delivered' && count($bodies($sentOther['inbox'])) === 1, 'and the poke beside it is answered as before: ' . $what);
+    }
+
     // ----------------------------------------------------------------------------------- forgetting leaves a mark
     [$sender, $receiver, , $homeReceiver, $asked] = $pair('open');
     [$postId, $sent] = $invited($sender, $receiver, $asked);

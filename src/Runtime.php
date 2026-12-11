@@ -2965,17 +2965,19 @@ final class Runtime
             $back = Codec::isKey($key) ? '. A poke back reaches its sender: aamio poke send --to ' . Keys::hashPrefixOf($key) : '';
             throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' has no reply address here, so it cannot be answered as a contact, and nothing was sent: a version from before 0.7.9 kept it and it was not on the board when this home read it again, or the runtime that sent it named none' . $back);
         }
+        try {
+            // Before the reply inbox is opened, as in aamio-python. The key on a post is a stranger's: text that is no
+            // key, or a key that signs and that nothing can be sealed to, is theirs to have made.
+            $this->keys->seal($key, '');
+        } catch (\Throwable $error) {
+            throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' carries a key that nothing can be sealed to (' . $error->getMessage() . '), so it cannot be answered, and nothing was sent');
+        }
         $remaining = max(0, (int) $record->expire_at - time());
         $channel = $this->ensureBoardInbox($remaining + self::ANSWER_MARGIN);
         $body = ['post' => $postId, 'reply_to' => $channel->w, 'from' => $this->keys->hashPrefix];
         $body += $this->conversation($key);
         $body['text'] = $text;
-        try {
-            $envelope = $this->keys->seal($key, Codec::json($body));
-        } catch (\Throwable $error) {
-            // The key on a post is a stranger's: one that signs and cannot be sealed to is theirs to have made.
-            throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' carries a key that nothing can be sealed to (' . $error->getMessage() . '), so it cannot be answered, and nothing was sent');
-        }
+        $envelope = $this->keys->seal($key, Codec::json($body));
         $entry = $this->outboxAdd($w, $key, $envelope, $body, null, [
             'action_key' => $action, 'action_kind' => 'contact_reply', 'action_fingerprint' => Contact::fingerprint($record, $text), 'request_text_sha256' => $digest,
             'post_id' => $postId, 'contact_reply_to' => $channel->w, 'contact_reply_expires_at' => $channel->expireAt,
@@ -3968,8 +3970,9 @@ final class Runtime
             }
             // Worth sending again, which is not the same as unsettled: a rate window
             // is settled and is exactly what a second attempt is for. One the service
-            // will refuse again, or has already stored, is not.
-            if (!self::outboxRetryable($entry)) {
+            // will refuse again, or has already stored, is not. And the first answer
+            // to a poke that never left, which nothing else can send.
+            if (!self::outboxRetryable($entry) && !self::firstAnswerUnsent($entry)) {
                 continue;
             }
             try {
@@ -4125,6 +4128,20 @@ final class Runtime
         return $opened
             + ['error' => $error->getMessage(), 'error_code' => 'send_' . $error->outcome, 'outcome' => $error->outcome, 'message_id' => $error->messageId, 'status' => $error->status, 'retryable' => $retryable, 'fix' => self::handoverStill($error->opened, $error->outcome, '`aamio channel list`') . $fix]
             + $error->traceSaid() + $error->archiveSaid();
+    }
+
+    /**
+     * Whether this is the one first answer to a poke, written down and never sent: no byte of it has left this machine.
+     *
+     * A message that never left is not sent by a retry, since whoever made it makes it again. The first answer to a
+     * poke cannot be made again: the same words give this entry back, and a new one is never sealed for the poke. So
+     * when the disk was full as it was about to go, or a gate stopped it, it could never be sent at all, while its own
+     * note said that aamio outbox retry sends it. It is the one message a retry sends for the first time, as in
+     * aamio-python and the Node runtime.
+     */
+    public static function firstAnswerUnsent(?array $entry): bool
+    {
+        return $entry !== null && is_string($entry['action_key'] ?? null) && $entry['action_key'] !== '' && self::outboxOutcome($entry) === 'never_sent';
     }
 
     /**
