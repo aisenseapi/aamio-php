@@ -1096,6 +1096,38 @@ echo "pairing\n";
         && $done === 'done' && $yesOf($b) === [] && $taken($a) === ['agreed'] && $names($a) === ['kari'] && $names($b) === ['ola'],
         'forgetting a step delivered before its id was written back keeps that it reached them', json_encode([$said, $marked, $done]));
 
+    // The same through a door for one invitation, whose owner says the last yes: the door goes when the pairing is done.
+    $two = $carded(null, 'stue-tv', true);
+    [$a, $postId] = [$two->sender, $two->postId];
+    $went = [$a->pokePair($postId)['did'], $taken($two->receiver), $two->receiver->pokePair($postId)['did'], $taken($a)];
+    $digits = $a->pokePair($postId)['contact']['pair']['code'];
+    $went[] = $taken($two->receiver);
+    $a->pokePair($postId, $digits, 'kari');
+    $went[] = $taken($two->receiver);
+    $blocked = $two->receiver->home . DIRECTORY_SEPARATOR . 'partners.json.tmp';
+    mkdir($blocked);
+    $two->receiver->pokePair($postId, $digits, 'ola');
+    $two->receiver->close();
+    rmdir($blocked);
+    $sentId = null;
+    $rewrite($two->receiver->home, 'contacts.json', static function (array $file) use ($postId, &$sentId): array {
+        foreach ($file['contacts'] as $i => $one) {
+            if ($one['id'] === $postId) {
+                $sentId = $one['pair']['out']['id'];
+                $file['contacts'][$i]['pair']['out'] = ['step' => 'yes', 'id' => null];
+            }
+        }
+
+        return $file;
+    });
+    $b = $two->receiver = $open($two->receiver->home, $two->clock);
+    $forgot = $b->outboxForget((string) $sentId)['forgotten'];
+    $b = $restarted($two, 'receiver');
+    $done = $b->pokePair($postId)['contact']['pair']['state'];
+    $check($went === ['asked', ['asked'], 'joined', ['answered'], ['code'], ['heard_yes']] && is_string($sentId) && $forgot === true && $done === 'done' && $yesOf($b) === []
+        && $taken($a) === ['agreed'] && $b->scopeList() === [] && $b->pokeList()['doors'] === [] && $names($b) === ['ola'],
+        'a door for one invitation goes when a forgotten yes had reached them', json_encode([$went, $done, $b->pokeList()['doors']]));
+
     $two = $toTheCode();
     [$a, $postId, $digits] = [$two->sender, $two->postId, $two->code];
     $a->pokePair($postId, $digits, 'kari');
