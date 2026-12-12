@@ -755,8 +755,28 @@ final class McpServer
     {
         $said['note'] = str_replace('aamio poke pair ' . $postId, 'aamio_poke_pair with id ' . $postId, str_replace('aamio poke pair ' . $postId . ' --no ends it', 'declining that dialog ends it',
             str_replace('aamio poke pair ' . $postId . ' --code DIGITS --name NAME, with their digits and the name you want them under', 'the user gives their digits in the dialog aamio_poke_pair shows', $said['note'])));
+        if (is_array($said['outbox'] ?? null) && is_string($said['outbox']['note'] ?? null)) {
+            $said['outbox']['note'] = str_replace('aamio poke pair ' . $postId, 'aamio_poke_pair with id ' . $postId, $said['outbox']['note']);
+        }
 
         return $said;
+    }
+
+    /**
+     * The command the user says the other side's digits with, instead of the dialog. A name the address book has for
+     * the key already is left out, since the command takes it from the book: a name an earlier version took can hold
+     * what a shell splits or reads (a review of 12 December 2026). Any other name was held to the one-word rule.
+     *
+     * @return array<string, string>
+     */
+    private function pairByHand(string $postId, string $name, mixed $key): array
+    {
+        $known = is_string($key) ? $this->runtime->partnerByKey($key) : null;
+        if ($known !== null && $known['name'] === $name) {
+            return $this->commandByHand('poke pair ' . $postId . ' --code DIGITS');
+        }
+
+        return $this->commandByHand('poke pair ' . $postId . ' --code DIGITS --name ' . $name);
     }
 
     /** aamio_poke_pair: the steps from the model's call, and the yes or the no from the user alone, in a form. */
@@ -796,8 +816,21 @@ final class McpServer
         }
         // Both sides know the six digits, and this user's word is to be said. What the partner will be called is
         // settled before the user is asked, so the question names it.
-        $name = $r->pokePairName($postId, $name);
-        $manual = $this->commandByHand('poke pair ' . $postId . ' --code DIGITS --name ' . $name);
+        try {
+            $name = $r->pokePairName($postId, $name);
+        } catch (CodedInvalidArgument $error) {
+            if ($error->errorCode() !== 'pair_name_needed') {
+                throw $error;
+            }
+
+            // Said for this tool: the command line's way, with digits, is not the model's to give.
+            return self::resultOf(self::pairWords($said, $postId) + [
+                'error' => 'there is no name for this partner yet, in the address book or on a card, so the user was not asked',
+                'error_code' => 'pair_name_needed',
+                'fix' => 'Ask the user what this partner is to be called, and call aamio_poke_pair again with it as name: 1 to 32 letters, digits, dots, dashes and underscores.',
+            ], true);
+        }
+        $manual = $this->pairByHand($postId, $name, $contact['key'] ?? null);
         $instead = 'stop this server, run the command in by_hand in ' . $manual['shell'] . ' with the six digits the other side shows in place of DIGITS, and start the server again';
         if ($ask === null) {
             return self::resultOf(self::pairWords($said, $postId) + [
@@ -807,14 +840,22 @@ final class McpServer
                 'by_hand' => $manual,
             ], true);
         }
-        $asked = $ask($this->pairQuestion($contact, $name), $postId, 'aamio_poke_pair', self::PAIR_QUESTION);
-        if (isset($asked['no_dialog'])) {
-            return self::resultOf(self::pairWords($said, $postId) + [
-                'error' => $asked['no_dialog'] . ', so nothing was said for the user',
-                'error_code' => 'no_dialog',
-                'fix' => 'Call aamio_poke_pair again to ask the user again, or the user says it on the command line: ' . $instead . '.',
-                'by_hand' => $manual,
-            ], true);
+        // The name the form showed is sealed into it, and the answer counts for that name alone: over 2026-07-28 the
+        // call that brings the answer is made again, and its name, or the address book, may say otherwise by then. The
+        // user is then asked again, under the name this call has (a review of 12 December 2026).
+        for ($round = 0; $round < 2; $round++) {
+            $asked = $ask($this->pairQuestion($contact, $name), $postId, 'aamio_poke_pair', self::PAIR_QUESTION, $name, $round > 0);
+            if (isset($asked['no_dialog'])) {
+                return self::resultOf(self::pairWords($said, $postId) + [
+                    'error' => $asked['no_dialog'] . ', so nothing was said for the user',
+                    'error_code' => 'no_dialog',
+                    'fix' => 'Call aamio_poke_pair again to ask the user again, or the user says it on the command line: ' . $instead . '.',
+                    'by_hand' => $manual,
+                ], true);
+            }
+            if (($asked['held'] ?? null) === $name) {
+                break;
+            }
         }
         $answer = $asked['answer'];
         $action = $answer['action'] ?? null;

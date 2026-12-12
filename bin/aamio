@@ -146,7 +146,7 @@ function csv(?string $text): ?array
     return array_values(array_filter(array_map('trim', explode(',', $text)), static fn (string $t): bool => $t !== ''));
 }
 
-[$args, $opts] = parse(array_slice($argv, 1), ['no-archive', 'anchor', 'all', 'help', 'version', 'readable', 'allow-secret', 'off']);
+[$args, $opts] = parse(array_slice($argv, 1), ['no-archive', 'anchor', 'all', 'help', 'version', 'readable', 'allow-secret', 'off', 'once', 'no']);
 // An option that takes a value, given without one, is refused before anything
 // is read or written: `--home` alone would otherwise mean the default home.
 foreach (['home' => 'DIR', 'host' => 'URL', 'tags' => 'a,b'] as $takesValue => $what) {

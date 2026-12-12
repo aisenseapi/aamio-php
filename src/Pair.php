@@ -96,8 +96,14 @@ final class Pair
         'reveal_mismatch' => 'The number they showed is not the one they locked at the start, so the pairing is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.',
         'changed' => 'They sent a step again with other content than the first time, so the pairing is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.',
         'unreadable' => 'What this home kept of the pairing cannot be read, so it is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.',
+        'unreachable' => 'A step from this side could not be delivered: the other side\'s reply address refused it, so the pairing is over and nobody was added. '
+            . 'This contact takes no new one: a new pairing needs a new poke.',
     ];
     public const OVER_OTHER = 'The pairing is over, and nobody was added. This contact takes no new one: a new pairing needs a new poke.';
+    // What a read says of their yes when this side's own yes has not reached them yet: nothing is written until it has.
+    public const TOLD_WAITING = 'Both of you have said yes, and yours has not reached them yet: aamio poke pair %(id)s sends it again, and the partner is written when it has.';
+    // How this side's own yes stands, for said: gone, not gone yet, or still being sent with the proof of work its inbox asks for.
+    public const YES = ['left', 'waiting', 'sending'];
 
     private static function whole(string $pattern, mixed $value): bool
     {
@@ -114,6 +120,16 @@ final class Pair
     private static function digest(array $parts): string
     {
         return hash('sha256', json_encode($parts, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * What a step is, as one value: sha256 over the step as it is sent, for finding the send of the same step again.
+     *
+     * @param array<string, mixed> $message
+     */
+    public static function stepDigest(array $message): string
+    {
+        return hash('sha256', json_encode($message, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
     }
 
     public static function isId(mixed $value): bool
@@ -144,10 +160,12 @@ final class Pair
      */
     public static function code(string $contactId, string $keyA, string $keyB, string $numberA, string $numberB): string
     {
-        // Six bytes are 48 bits, which a whole number here holds.
-        $first = (int) hexdec(substr(self::digest([self::LABEL, 'code', $contactId, $keyA, $keyB, $numberA, $numberB]), 0, 12));
+        // Six bytes are 48 bits: a whole number on a 64-bit build, and on a 32-bit one a float that holds them exactly,
+        // which a cast to a whole number there would overflow (a review of 12 December 2026). What is left after a
+        // million is taken as a float, exact below 2^53, and only then made whole.
+        $first = hexdec(substr(self::digest([self::LABEL, 'code', $contactId, $keyA, $keyB, $numberA, $numberB]), 0, 12));
 
-        return str_pad((string) ($first % 1000000), 6, '0', STR_PAD_LEFT);
+        return str_pad((string) (int) fmod((float) $first, 1000000.0), 6, '0', STR_PAD_LEFT);
     }
 
     /** Whether this side stays A when both started at once: the key that sorts first as text does. */
@@ -597,9 +615,12 @@ final class Pair
     /**
      * Where a pairing stands and what comes next, in words for its owner. view is what view gave, or null.
      *
+     * yes is how this side's own yes stands, once it has said it: left (or not said), waiting when it has not reached
+     * them, and sending while the proof of work their inbox asks for is still being done here.
+     *
      * @param array<string, mixed>|null $view
      */
-    public static function said(string $contactId, ?array $view): string
+    public static function said(string $contactId, ?array $view, string $yes = 'left'): string
     {
         if ($view === null) {
             return 'No pairing has begun with this contact. aamio poke pair ' . $contactId . ' asks them.';
@@ -618,6 +639,12 @@ final class Pair
         if ($state === 'answered') {
             return 'Their number has come: aamio poke pair ' . $contactId . ' shows the six digits.';
         }
+        if ($state === 'code' && $view['you'] === 'yes' && $yes === 'waiting') {
+            return 'You have said yes, and it has not reached them yet: aamio poke pair ' . $contactId . ' sends it again. When it has, and their yes has come, ' . $name . ' is written as your partner.';
+        }
+        if ($state === 'code' && $view['you'] === 'yes' && $yes === 'sending') {
+            return 'You have said yes, and it is still being sent, with the proof of work their inbox asks for. When it has gone and their yes has come, ' . $name . ' is written as your partner.';
+        }
         if ($state === 'code' && $view['you'] === 'yes') {
             return 'You have said yes. When their yes has come, which a read brings in, ' . $name . ' is written as your partner.';
         }
@@ -626,11 +653,18 @@ final class Pair
                 . 'When they are the same: aamio poke pair ' . $contactId . ' --code DIGITS --name NAME, with their digits and the name you want them under. '
                 . 'When they differ, somebody may stand between you: aamio poke pair ' . $contactId . ' --no ends it, and nobody is added.';
         }
+        if ($state === 'agreed' && $yes === 'waiting') {
+            return 'Both of you have said yes, and yours has not reached them yet: aamio poke pair ' . $contactId . ' sends it again, and ' . $name . ' is written as your partner when it has.';
+        }
+        if ($state === 'agreed' && $yes === 'sending') {
+            return 'Both of you have said yes, and yours is still being sent, with the proof of work their inbox asks for: ' . $name . ' is written as your partner when it has gone.';
+        }
         if ($state === 'agreed') {
             return 'Both of you have said yes, and ' . $name . ' is written as your partner at the next read, or at aamio poke pair ' . $contactId . '.';
         }
         if ($state === 'done') {
-            $bound = $view['bound'] ? ', bound to ' . $view['bound'] . ': messages to them go over it, and aamio transport unbind takes that back' : '';
+            // A transport may be called 0, which is a name and no false (a review of 12 December 2026).
+            $bound = is_string($view['bound']) && $view['bound'] !== '' ? ', bound to ' . $view['bound'] . ': messages to them go over it, and aamio transport unbind takes that back' : '';
 
             return $name . ' is your partner now, in the address book' . $bound . '. The contact ends at its time, and the partner stays.';
         }

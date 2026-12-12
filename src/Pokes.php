@@ -251,11 +251,16 @@ final class Pokes
         return self::stateOf($this->rt->pokesFile());
     }
 
-    /** What has expired goes, and what is left is written whole, in one step. */
+    /**
+     * What has expired goes, and what is left is written whole, in one step. A poke a contact of this home was made over
+     * is kept, past its end, while that contact lives: its door is found from it when a pairing is done, and a contact
+     * outlives the poke it came from (a review of 12 December 2026).
+     */
     public function save(\stdClass $state, int $now): void
     {
+        $held = $this->rt->contactIds();
         foreach (get_object_vars($state->pokes) as $id => $one) {
-            if (!($one->expire_at > $now)) {
+            if (!($one->expire_at > $now) && !in_array((string) $id, $held, true)) {
                 unset($state->pokes->{(string) $id});
             }
         }
@@ -408,13 +413,16 @@ final class Pokes
         return self::view($record, $this->rt->keys->hashPrefix, $partner['name'] ?? null, $full);
     }
 
-    /** The kept poke itself, live, or null: what an answer is built from, never a view of it. */
-    public function record(string $postId): ?\stdClass
+    /**
+     * The kept poke itself, live, or null: what an answer is built from, never a view of it. With live false, one kept
+     * past its end as well, for what it came through.
+     */
+    public function record(string $postId, bool $live = true): ?\stdClass
     {
         $state = $this->state();
         $record = property_exists($state->pokes, $postId) ? $state->pokes->{$postId} : null;
 
-        return $record === null || $record->expire_at <= time() ? null : $record;
+        return $record === null || ($live && $record->expire_at <= time()) ? null : $record;
     }
 
     /** In the order they came, and by id among the ones that came together. */

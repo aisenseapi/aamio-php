@@ -53,6 +53,8 @@ final class FakeService
     public bool $breaks = false;
     /** A write is stored, and its answer never arrives: the write that leaves a sender not knowing. */
     public bool $lost = false;
+    /** A write turned away for now, as a rate window turns it away: 429, and nothing stored. */
+    public bool $tryLater = false;
     /** Every watch of the board that was asked for, as its body. */
     public array $watches = [];
     /** How many seconds each call was given, in the order of $calls: what Http hands a stand-in as its fifth argument. */
@@ -160,6 +162,9 @@ final class FakeService
                 }
                 if ($this->refuse) {
                     return [403, ['error' => 'refused by the fake', 'fix' => 'change the request'], []];
+                }
+                if ($this->tryLater) {
+                    return [429, ['error' => 'too many writes for now', 'fix' => 'wait, then send it again'], []];
                 }
                 if ($this->breaks) {
                     return [500, ['error' => 'the fake broke', 'fix' => 'ask again'], []];

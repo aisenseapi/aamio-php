@@ -31,6 +31,7 @@ echo "pairing: the shared vectors\n";
         && Pair::STEPS === $vectors['steps'] && Pair::STATES === $vectors['states'] && Pair::FIELDS === $vectors['fields'], 'the label, the numbers, the steps, the states and the fields are the ones the file names');
     $check(Pair::TEXT === $vectors['text'] && Pair::TOLD === $vectors['told'] && Pair::NOTED === $vectors['noted'] && Pair::OVER === $vectors['over']
         && Pair::OVER_OTHER === $vectors['over_other'] && Runtime::NEW_PARTNER_NAME === $vectors['new_name'], 'and the words are the file\'s, in the order they are written');
+    $check(Pair::TOLD_WAITING === $vectors['told_waiting'] && Pair::YES === $vectors['yes'] && $vectors['yes'] === ['left', 'waiting', 'sending'], 'and what is said while this side\'s yes has not reached them');
 
     // One line for a section: every case of it, and the ones that differ by what they are about.
     $section = static function (string $label, array $cases, int $least, callable $wrong) use ($check): void {
@@ -139,7 +140,9 @@ echo "pairing: the shared vectors\n";
 
         return ($shown['code'] !== null) === in_array($shown['state'], ['code', 'agreed'], true) ? null : 'the digits are shown when they are not to be compared';
     });
-    $section('what is said of where a pairing stands', $vectors['said'], 20, static fn (array $case): ?string => Pair::said($case['id'], $case['view']) === $case['said'] ? null : 'it says: ' . Pair::said($case['id'], $case['view']));
+    $section('what is said of where a pairing stands', $vectors['said'], 20, static fn (array $case): ?string => Pair::said($case['id'], $case['view'], $case['yes'] ?? 'left') === $case['said'] ? null : 'it says: ' . Pair::said($case['id'], $case['view'], $case['yes'] ?? 'left'));
+    $section('a step as one value, for finding its send again', $vectors['digest'], 7, static fn (array $case): ?string => Pair::stepDigest($case['message']) === $case['digest']
+        && $case['digest'] === hash('sha256', json_encode($case['message'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) ? null : 'made ' . Pair::stepDigest($case['message']));
     $wrong = [];
     foreach ($vectors['told'] as $taken => $words) {
         if (Pair::told($taken, 'abc') !== str_replace('%(id)s', 'abc', $words) || str_contains(Pair::told($taken, 'abc'), '%(')) {
