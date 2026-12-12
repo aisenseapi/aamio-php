@@ -238,17 +238,23 @@ echo "contacts\n";
     $check($sent['contact'] === null && $sent['contact_note'] === '8 contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in 3520 seconds. The poke is on the board, and its answer is read as before.'
         && count($fake->posts) >= 9 && $ids($two->sender->contactList()) === $all, 'the ninth poke goes as a poke always went, with no contact held for it, and says so', json_encode($sent['contact_note'] ?? null));
     $quiet = true;
+    // Each answer has an inbox of its own. The fake's clock is ahead of the machine's here by the seconds the test let
+    // pass, as a machine's clock can be behind the service's: an inbox just opened has more than the hour left then.
+    $replies = [];
     foreach ($all as $postId) {
-        $quiet = $quiet && !array_key_exists('contact_note', $two->receiver->pokeAnswer($postId, 'Hi.'));
+        $said = $two->receiver->pokeAnswer($postId, 'Hi.');
+        $quiet = $quiet && !array_key_exists('contact_note', $said);
+        $replies[] = $said['reply_to'] ?? null;
     }
     $answer = $two->receiver->pokeAnswer($ninth, 'Hi.');
+    $replies[] = $answer['reply_to'] ?? null;
     // Each answer is read from the inbox of its own poke.
     $posts = array_map(static fn (array $entry): mixed => $entry['body']['post'] ?? null, $two->sender->read());
     sort($posts);
     $every = array_merge($all, [$ninth]);
     sort($every);
     $check($quiet && $answer['outcome'] === 'delivered' && ($answer['contact_note'] ?? null) === '8 contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in 3520 seconds. The answer went as before, and the conversation goes on from the reply address in it.'
-        && $ids($two->receiver->contactList()) === $all && $posts === $every,
+        && $ids($two->receiver->contactList()) === $all && $posts === $every && count(array_unique($replies)) === 9,
         'whoever is knocked on answers all nine, as it always could: eight contacts, and the ninth answer says why it has none', json_encode($answer['contact_note'] ?? null));
     $two->receiver->scopeNew('door');
     $two->receiver->pokeDoor('door');
