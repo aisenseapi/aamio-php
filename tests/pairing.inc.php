@@ -861,7 +861,11 @@ echo "pairing\n";
     $pokesState = json_decode((string) file_get_contents($pokesPath));
     $pokesState->pokes->{$two->postId}->expire_at = time() - 1;
     file_put_contents($pokesPath, json_encode($pokesState));
+    // A read of the board writes pokes.json again, and an ended poke goes from it unless a contact lives over it.
+    [$readStatus] = $two->receiver->pokes()->readOnce(0);
+    $keptPoke = property_exists(json_decode((string) file_get_contents($pokesPath))->pokes, $two->postId);
     [, , $right] = $through($two);
+    $right = $right && $readStatus === 200 && $keptPoke;
     $check($right && $two->receiver->scopeList() === [] && $two->receiver->pokeList()['doors'] === [] && $names($two->receiver) === ['ola'],
         'a door for one invitation goes when the pairing is done after its poke has ended', json_encode($two->receiver->pokeList()['doors']));
 
@@ -1180,6 +1184,59 @@ echo "pairing\n";
             && $taken($a) === ['agreed'] && $names($a) === ['kari'] && $names($b) === ['ola'],
             'forgetting a step of which nothing was stored says the next poke pair sends it again (' . $how . ')', json_encode([$said, $marked, $again['did']]));
     }
+
+    // Only a yes is finished by a read: a number their inbox will not take is found by the next poke pair, which ends the
+    // pairing and sends nothing.
+    $two = $inContact();
+    [$a, $b, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $went = [$a->pokePair($postId)['did'], $taken($b)];
+    $fake->refuse = true;
+    $refusedNumber = $refusal(static fn () => $b->pokePair($postId));
+    $fake->refuse = false;
+    $w = $b->contactList()[0]['w'];
+    $calls = count($fake->calls);
+    $shown = $b->pokePair($postId)['contact']['pair'];
+    $writes = array_values(array_filter(array_slice($fake->calls, $calls), static fn (array $call): bool => $call[0] === 'POST' && str_ends_with($call[1], '/' . $w)));
+    $check($went === ['asked', ['asked']] && $refusedNumber instanceof \Aamio\SendFailed && [$shown['state'], $shown['why']] === ['over', 'unreachable'] && $writes === [] && $taken($a) === [],
+        'a step before the yes that their inbox refuses for good ends the pairing at the next poke pair', json_encode([$shown, $writes]));
+
+    // What a runtime says to do with an outbox it cannot read: move it away, and start without what was in it. A step
+    // that had reached them is known by the pairing as such, and is not sent again.
+    $two = $inContact();
+    [$b, $postId] = [$two->receiver, $two->postId];
+    $went = [$two->sender->pokePair($postId)['did'], $taken($b), $kept($two->sender, $postId)['out']['delivered'] ?? null];
+    $two->sender->close();
+    rename($two->sender->home . DIRECTORY_SEPARATOR . 'outbox.json', $two->sender->home . DIRECTORY_SEPARATOR . 'outbox.json.moved');
+    $a = $two->sender = $open($two->sender->home, $two->clock);
+    $check($went === ['asked', ['asked'], true] && $a->outbox === [] && $a->pokePair($postId)['did'] === 'nothing' && $taken($b) === [],
+        'a step that reached them is known to have when the outbox is moved away', json_encode($went));
+
+    // The first send of the yes never left, and the second one's answer was lost: the step's state is the second one's.
+    // Looked for by what it is, the first was found, and every poke pair sent the yes again as a new message.
+    $two = $toTheCode();
+    [$a, $postId, $digits] = [$two->sender, $two->postId, $two->code];
+    $a->pokePair($postId, $digits, 'kari');
+    $heard = $taken($two->receiver);
+    $fake->silent = true;
+    $failed = $refusal(static fn () => $two->receiver->pokePair($postId, $digits, 'ola'));
+    $fake->silent = false;
+    $two->receiver->close();
+    // As a stop before the post leaves it: a gate that asked for more work than this machine would do.
+    $rewrite($two->receiver->home, 'outbox.json', static function (array $outbox) use ($failed): array {
+        $outbox[$failed->messageId] = array_diff_key(array_merge($outbox[$failed->messageId], ['status' => 'stopped', 'last_status' => null]), ['ever_open' => true, 'posting' => true]);
+
+        return $outbox;
+    });
+    $b = $two->receiver = $open($two->receiver->home, $two->clock);
+    $fake->lost = true;
+    $second = $refusal(static fn () => $b->pokePair($postId));
+    $fake->lost = false;
+    $both = [$yesOf($b), $kept($b, $postId)['out']];
+    $again = $b->pokePair($postId);
+    $check($heard === ['heard_yes'] && $failed instanceof \Aamio\SendFailed && $second instanceof \Aamio\SendFailed
+        && $both === [[$failed->messageId, $second->messageId], ['step' => 'yes', 'id' => $second->messageId]] && $again['did'] === 'sent_again' && $again['contact']['pair']['state'] === 'done'
+        && $yesOf($b) === [$failed->messageId, $second->messageId] && $taken($a) === ['agreed', 'replay'] && $names($a) === ['kari'] && $names($b) === ['ola'],
+        'the send a step was given last is the one looked at, when an earlier one never left', json_encode([$both, $again['did']]));
 
     $two = $inContact();
     [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];

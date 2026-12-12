@@ -433,6 +433,19 @@ echo "contacts\n";
     rmdir($two->homeSender . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
     rmdir($two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
 
+    // Opened in memory alone, the contact was lost to the next process, which took the answer's bytes for a replay and
+    // never opened it (a review of 12 December 2026). The read stops before the answer, and the next read takes it.
+    $two = $pair();
+    [$postId] = $invited($two);
+    $answered = $two->receiver->pokeAnswer($postId, 'Hi.')['outcome'];
+    mkdir($two->homeSender . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    $held = [$texts($two->sender), array_column($two->sender->contactList(), 'state'), count($notes($two->sender, 'contact_unsaved'))];
+    rmdir($two->homeSender . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    $sender = $restarted($two, 'sender');
+    $came = array_map(static fn (array $entry): mixed => $entry['body']['post'] ?? null, $sender->read());
+    $check($answered === 'delivered' && $held === [[], ['waiting'], 1] && $came === [$postId] && array_column($sender->contactList(), 'state') === ['open'],
+        'an answer that opens a contact is not taken while contacts.json cannot be written: the read stops before it, and the next read takes it', json_encode([$held, $came]));
+
     // ------------------------------------------------------------------------------------------------ over MCP
     $two = $pair();
     $two->receiver->scopeNew('door');
