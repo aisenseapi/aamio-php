@@ -3855,8 +3855,11 @@ final class Runtime
     }
 
     /**
-     * The outbox entry that carries the step this side sent last: by its id, or, when the id was never written back, by
-     * what it is, the same contact, the same key, the same step and the same bytes of the step. null when there is none.
+     * The outbox entry that carries the step this side sent last: a try of it that reached them, or else one whose outcome
+     * is open, the same contact, the same key, the same step and the same bytes of the step, the latest of them; else the
+     * one its id names, or, when the id was never written back, the first by what it is. null when there is none. The id
+     * is written after the send, so a stop between the two left it on an earlier try, and the step went again as new bytes
+     * after one that had reached them (a review of 12 December 2026).
      *
      * @param array<string, mixed> $pair
      * @return ?array<string, mixed>
@@ -3865,22 +3868,39 @@ final class Runtime
     {
         $out = $pair['out'];
         $id = $out['id'] ?? null;
+        $message = Pair::message($pair, $postId);
+        $digest = $message === null ? null : Pair::stepDigest($message);
+        $same = [];
+        if ($digest !== null) {
+            foreach ($this->outbox as $one) {
+                if (is_array($one) && ($one['pair_id'] ?? null) === $postId && ($one['to_key'] ?? null) === ($this->contacts[$at]['key'] ?? null)
+                    && ($one['pair_step'] ?? null) === $out['step'] && ($one['pair_digest'] ?? null) === $digest) {
+                    $same[] = $one;
+                }
+            }
+        }
+        $time = static fn (array $one): float => is_int($one['created_at'] ?? null) || is_float($one['created_at'] ?? null) ? (float) $one['created_at'] : 0.0;
+        $later = static fn (array $one, array $best): bool => $time($one) > $time($best)
+            || ($time($one) === $time($best) && ($one['id'] ?? null) === $id && ($best['id'] ?? null) !== $id);
+        foreach ([
+            array_filter($same, static fn (array $one): bool => self::outboxOutcome($one) === 'delivered'),
+            array_filter($same, static fn (array $one): bool => self::outboxOpen($one) || ($one['status'] ?? null) === 'working'),
+        ] as $chosen) {
+            $best = null;
+            foreach ($chosen as $one) {
+                if ($best === null || $later($one, $best)) {
+                    $best = $one;
+                }
+            }
+            if ($best !== null) {
+                return $best;
+            }
+        }
         if ($id !== null) {
             return is_string($id) && is_array($this->outbox[$id] ?? null) ? $this->outbox[$id] : null;
         }
-        $message = Pair::message($pair, $postId);
-        if ($message === null) {
-            return null;
-        }
-        $digest = Pair::stepDigest($message);
-        foreach ($this->outbox as $one) {
-            if (is_array($one) && ($one['pair_id'] ?? null) === $postId && ($one['to_key'] ?? null) === ($this->contacts[$at]['key'] ?? null)
-                && ($one['pair_step'] ?? null) === $out['step'] && ($one['pair_digest'] ?? null) === $digest) {
-                return $one;
-            }
-        }
 
-        return null;
+        return $same[0] ?? null;
     }
 
     /**

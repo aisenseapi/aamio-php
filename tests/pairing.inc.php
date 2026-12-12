@@ -1245,6 +1245,56 @@ echo "pairing\n";
         && $yesOf($b) === [$failed->messageId, $second->messageId] && $taken($a) === ['agreed', 'replay'] && $names($a) === ['kari'] && $names($b) === ['ola'],
         'the send a step was given last is the one looked at, when an earlier one never left', json_encode([$both, $again['did']]));
 
+    // Two stops around the yes: the first send never left, and the second reached them and the process ended before its
+    // id was written into the pairing. The pairing still named the first, and the next poke pair sent the yes a third time
+    // as a new message, which the other side took as the same yes again (a review of 12 December 2026).
+    $two = $toTheCode();
+    [$a, $postId, $digits] = [$two->sender, $two->postId, $two->code];
+    $a->pokePair($postId, $digits, 'kari');
+    $heard = $taken($two->receiver);
+    $fake->silent = true;
+    $failed = $refusal(static fn () => $two->receiver->pokePair($postId, $digits, 'ola'));
+    $fake->silent = false;
+    $two->receiver->close();
+    $rewrite($two->receiver->home, 'outbox.json', static function (array $outbox) use ($failed): array {
+        $outbox[$failed->messageId] = array_diff_key(array_merge($outbox[$failed->messageId], ['status' => 'stopped', 'last_status' => null]), ['ever_open' => true, 'posting' => true]);
+
+        return $outbox;
+    });
+    // A stop right after the outbox took the outcome of the second send: the home is as it was before that send, its
+    // outbox aside.
+    $receiverHome = $two->receiver->home;
+    $files = static function () use ($receiverHome): array {
+        $found = [];
+        foreach (scandir($receiverHome) ?: [] as $file) {
+            if ($file !== 'outbox.json' && is_file($receiverHome . DIRECTORY_SEPARATOR . $file)) {
+                $found[$file] = (string) file_get_contents($receiverHome . DIRECTORY_SEPARATOR . $file);
+            }
+        }
+
+        return $found;
+    };
+    $before = $files();
+    $b = $two->receiver = $open($receiverHome, $two->clock);
+    $b->pokePair($postId);
+    $b->close();
+    foreach (array_keys(array_diff_key($files(), $before)) as $file) {
+        unlink($receiverHome . DIRECTORY_SEPARATOR . $file);
+    }
+    foreach ($before as $file => $bytes) {
+        file_put_contents($receiverHome . DIRECTORY_SEPARATOR . $file, $bytes);
+    }
+    $b = $two->receiver = $open($receiverHome, $two->clock);
+    $went = [$yesOf($b), $kept($b, $postId)['out'] ?? null];
+    $reached = Runtime::outboxOutcome($b->outbox[$went[0][1] ?? ''] ?? null);
+    $again = $b->pokePair($postId);
+    $came = $taken($a);
+    $check($heard === ['heard_yes'] && $failed instanceof \Aamio\SendFailed && count($went[0]) === 2 && $went[0][0] === $failed->messageId
+        && $went[1] === ['step' => 'yes', 'id' => $failed->messageId] && $reached === 'delivered' && $yesOf($b) === $went[0]
+        && ($kept($b, $postId)['out']['id'] ?? null) === $went[0][1] && ($again['contact']['pair']['state'] ?? null) === 'done'
+        && $came === ['agreed'] && $names($a) === ['kari'] && $names($b) === ['ola'],
+        'a yes that reached them after one that never left is found when its id was not written back', json_encode([$went, $reached, $again['did'] ?? null, $came]));
+
     $two = $inContact();
     [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];
     $sender->pokePair($postId);
