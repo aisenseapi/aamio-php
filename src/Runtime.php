@@ -2932,8 +2932,17 @@ final class Runtime
      * client says a short default, since the board asks for a title and a text. Words given are kept as they are, a
      * question or a task included, and nothing is read out of them.
      */
-    public function pokeSend(mixed $to = null, mixed $scope = null, mixed $door = null, mixed $title = null, mixed $text = null, int $ttl = self::BOARD_TTL, ?string $lang = null, mixed $card = null, mixed $proof = null): array
+    public function pokeSend(mixed $to = null, mixed $scope = null, mixed $door = null, mixed $title = null, mixed $text = null, int $ttl = self::BOARD_TTL, ?string $lang = null, mixed $card = null, mixed $proof = null, mixed $over = null): array
     {
+        // $over is lan for a poke on the local network, with no service between: sent as one signed datagram to the place
+        // on the local network the card names, by the add-on aamio-discovery, and answered over aamio-lan (step 4 of first
+        // contact). It goes with a card and its proof alone.
+        if ($over !== null && $over !== 'lan') {
+            throw new CodedInvalidArgument('invalid_poke', 'over is lan, for a poke sent on the local network to the place a card names there; leave it out for the board');
+        }
+        if ($over !== null && $card === null) {
+            throw new CodedInvalidArgument('invalid_poke', 'a poke goes over the local network only to the place a signed card names there: give card and proof with it');
+        }
         $partner = null;
         $prefix = null;
         // $card is a signed card and $proof the proof beside it, as scope card makes them and aamio-earshot and
@@ -2970,6 +2979,9 @@ final class Runtime
             if (!is_string($value) || trim($value) === '') {
                 throw new CodedInvalidArgument('invalid_poke', 'the ' . $name . ' of a poke is text; leave it out for the default');
             }
+        }
+        if ($over === 'lan') {
+            return $this->pokeOverLan($knock, (string) $card, $words['title'], $words['text'], $ttl);
         }
         if ($place !== null && !is_string($place)) {
             throw new CodedInvalidArgument('invalid_poke', 'scope and door are names of scopes held here');
@@ -3010,6 +3022,466 @@ final class Runtime
         }
 
         return $posted;
+    }
+
+    // ------------------------------------------------------------------------------------------- the local network
+    //
+    // A poke with no service between (step 4 of first contact): signed here as a knock (Knock), sent and heard by the
+    // add-on aamio-discovery, which carries text and holds no key, and answered over aamio-lan, which knows a contact's
+    // key while the contact lives. Nothing an add-on answers changes this home by itself: poke hear takes in only what it
+    // checked here. The same as aamio-python's.
+
+    /** How a first answer on the local network went, by its outcome, as aamio-python says it. */
+    private const LAN_ANSWER_NOTES = [
+        'delivered' => "Delivered over the local network, with the other machine's receipt, which is not the same as read. An answer comes over the local network, and read shows it.",
+        'unknown' => 'Handed to the local network without a receipt yet, so whether it arrived is unknown; the transport tries the same bytes again while it runs. A new answer is never sealed for this poke.',
+        'never_sent' => 'It did not go: the other machine did not answer on the local network. The same words again try once more while the poke lives; other words are refused.',
+        'attempted' => 'This home stopped while the answer was being sent, so whether it went is unknown. It is not made again; a new answer is never sealed for this poke.',
+    ];
+
+    /** Where each contact is reached on the local network, for the transports to read: made when the contacts are read. */
+    private ?array $lanRoutes = null;
+
+    /**
+     * What runs a call of aamio-discovery's process, for a test to put its own in its place: fn (AddonManifest $manifest,
+     * string $name, array $arguments): array, the answer as AddonProcess::run gives it.
+     */
+    public ?\Closure $discoveryRun = null;
+
+    /**
+     * The port pokes on the local network go to and are heard on: AAMIO_DISCOVERY_PORT, else 47475, the port
+     * aamio-discovery listens on. The card does not carry it, so both machines use the same.
+     */
+    public static function discoveryPort(): int
+    {
+        $said = getenv('AAMIO_DISCOVERY_PORT');
+        $port = is_string($said) && preg_match('/^[0-9]{1,5}$/D', $said) === 1 ? (int) $said : 0;
+
+        return $port >= 1 && $port <= 65535 ? $port : 47475;
+    }
+
+    /** The add-on aamio-discovery, as enabled here, or why a poke on the local network cannot go. */
+    private function discoveryAddon(): AddonManifest
+    {
+        foreach (Addons::loaded($this->home) as $addon) {
+            if ($addon instanceof AddonManifest && $addon->name === 'discovery') {
+                return $addon;
+            }
+        }
+        throw new CodedRuntime('discovery_not_enabled', 'a poke on the local network is sent and heard by the add-on aamio-discovery, and it is not enabled here, so nothing was sent. '
+            . 'composer require aisenseapi/aamio-discovery, then aamio addon enable discovery');
+    }
+
+    /** Where this home's transport on the local network is reached, lan:IP:PORT, as it says it itself: the place a poke there gives for its answer. */
+    private function lanReachHere(): string
+    {
+        $said = [];
+        try {
+            $said = $this->transportService()->hereForAddons();
+        } catch (\Throwable $error) {
+            $this->logged('transports: where they are reached could not be read: ' . $error->getMessage());
+        }
+        foreach ($said as $item) {
+            if (!is_array($item) || ($item['medium'] ?? null) !== 'lan') {
+                continue;
+            }
+            foreach ($item['here'] ?? [] as $address) {
+                if (Knock::reachOf($address) !== null) {
+                    return (string) $address;
+                }
+            }
+        }
+        throw new CodedRuntime('lan_not_here', 'this home has no transport on the local network that says where it is reached, so an answer to a poke there could not come, and nothing '
+            . 'was sent. aamio addon enable lan, and aamio transport here lan says where it is reached');
+    }
+
+    /**
+     * One call of aamio-discovery's process: its result, or the reason it gave as a CodedRuntime. nothingWent says the
+     * add-on said itself that nothing left this machine.
+     *
+     * @param array<string, string> $arguments
+     * @return array<string, mixed>
+     */
+    private function discoveryCall(string $name, array $arguments, ?bool &$nothingWent = null): array
+    {
+        $nothingWent = false;
+        $manifest = $this->discoveryAddon();
+        // Held to the same few calls at once and starts a minute as the add-on's own commands are.
+        $busy = AddonProcess::take($manifest->name);
+        if ($busy !== null) {
+            $nothingWent = true;
+            throw new CodedRuntime($busy, 'at most ' . AddonProcess::MAX_AT_ONCE . ' calls of the add-on ' . $manifest->name . ' run at once and ' . AddonProcess::MAX_PER_WINDOW
+                . ' start per minute here, so nothing was done. Try again shortly');
+        }
+        try {
+            $said = $this->discoveryRun !== null ? ($this->discoveryRun)($manifest, $name, $arguments)
+                : AddonProcess::run($manifest, 'command', $name, $arguments, null, null, null, function (string $text): void {
+                    $this->logged('discovery: ' . trim($text));
+                });
+        } finally {
+            AddonProcess::giveBack($manifest->name);
+        }
+        $result = is_array($said['result'] ?? null) ? $said['result'] : [];
+        if (!in_array($said['exit_code'] ?? null, [0, 3], true) || in_array($result['status'] ?? null, ['invalid', 'unreachable'], true)) {
+            // Sure only where the add-on said it itself: it turned the call down before anything went, or no datagram left
+            // this machine. A process that stopped or answered nothing readable may have sent.
+            $nothingWent = ($result['status'] ?? null) === 'invalid' || (($result['status'] ?? null) === 'unreachable' && ($result['reason'] ?? null) === 'not_sent' && ($result['datagrams'] ?? null) === 0);
+            throw new CodedRuntime(is_string($result['reason'] ?? null) ? $result['reason'] : 'discovery_failed', 'aamio-discovery did not ' . $name . ': '
+                . (is_string($result['fix'] ?? null) ? $result['fix'] : (string) json_encode($said, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)));
+        }
+
+        return $result;
+    }
+
+    /**
+     * A poke as one signed datagram on the local network, to the place the card names there, and the contact of the one
+     * who knocks held from before it goes, with the key and the place on the card.
+     *
+     * @param array<string, mixed> $knock
+     * @return array<string, mixed>
+     */
+    private function pokeOverLan(array $knock, string $card, string $title, string $text, int $ttl): array
+    {
+        $target = null;
+        foreach ($knock['via'] ?? [] as $entry) {
+            if (Knock::reachOf($entry) !== null) {
+                $target = (string) $entry;
+                break;
+            }
+        }
+        if ($target === null) {
+            throw new CodedInvalidArgument('card_not_on_lan', 'the card names no place on the local network, so a poke cannot go there, and nothing was sent. Send it without --over lan, through the board');
+        }
+        // Before anything is held: the add-on that sends it, and where the answer comes to.
+        $this->discoveryAddon();
+        $reach = $this->lanReachHere();
+        $life = max(Knock::TTL_MIN, min($ttl, Knock::TTL_MAX));
+        try {
+            $data = Knock::make($this->keys, $card, $reach, $title, $text, time(), $life);
+        } catch (NotAKnock $why) {
+            throw new CodedInvalidArgument('invalid_poke', 'a poke on the local network has a title of 1 to ' . Knock::TITLE_MOST . ' characters and words of 1 to ' . Knock::TEXT_MOST . ', and fits in '
+                . Knock::MAX_BYTES . ' bytes, so nothing was sent (' . $why->reason . ')');
+        }
+        $made = Knock::read($data);
+        $before = false;
+        foreach ($this->contactsHeld() as $one) {
+            $before = $before || (is_array($one) && ($one['id'] ?? null) === $made['id'] && ($one['role'] ?? null) === 'knocker');
+        }
+        // Held before the poke goes: an answer comes over the transport only from a contact's key, and may come at once.
+        [$held, $full] = $this->contactHold($made['id'], 'knocker', 'A poke on the local network is answered over it, and only to a contact, so nothing was sent.',
+            ['key' => $knock['key'], 'expect' => ['key' => $knock['key']], 'pending_lan' => $target, 'via' => $knock['via'], 'name' => $knock['name'], 'card' => true]);
+        if ($held === null) {
+            throw new CodedRuntime('contacts_full', (string) $full);
+        }
+        $nothingWent = false;
+        try {
+            // Three times, a second apart: a datagram goes without a receipt, and the one heard first is kept, the rest by id.
+            $sent = $this->discoveryCall('knock', ['knock' => $data, 'to' => explode(':', $target)[1], 'port' => (string) self::discoveryPort(), 'repeat' => '3', 'interval' => '1'], $nothingWent);
+        } catch (CodedRuntime $error) {
+            // Only what surely went nowhere takes the contact out again, and only the one made here now: a knock that may
+            // have gone keeps the way its answer comes back for as long as the contact lives (a review of 12 December 2026).
+            if ($nothingWent && !$before) {
+                $this->contactDrop($made['id'], 'knocker');
+            }
+            throw $error;
+        }
+
+        return [
+            'post' => ['id' => $made['id'], 'over' => 'lan', 'to' => $sent['to'] ?? null, 'made_at' => $made['made_at'], 'expire_at' => $made['expire_at']],
+            'poke' => [
+                'card' => ['address' => $knock['address'], 'key' => $knock['key'], 'hash_prefix' => $knock['hash_prefix'], 'name' => $knock['name'], 'via' => $knock['via']], 'over' => 'lan', 'reach' => $reach,
+                'note' => "A contact invitation on the local network. Whoever made the card hears it with aamio poke hear and may answer once, over the local network; the answer comes to this home's transport there, and read shows it.",
+            ],
+            'contact' => $held,
+        ];
+    }
+
+    /**
+     * The door a knock heard here is for, [name, address], or NotAKnock with why not: its card is one this home made, for
+     * a scope that is a door here, and the knock is good now and was made while the card was.
+     *
+     * @param array<string, mixed> $made
+     * @return array{0: string, 1: string}
+     */
+    private function knockDoor(array $made, int $now): array
+    {
+        try {
+            $found = Cards::read($made['card']);
+        } catch (\Throwable) {
+            throw new NotAKnock('not_our_card');
+        }
+        if (($found['key'] ?? null) !== $this->keys->public) {
+            throw new NotAKnock('not_our_card');
+        }
+        $entry = null;
+        foreach ($this->scopes as $one) {
+            if (($one['address'] ?? null) === ($found['address'] ?? null) && ($one['made_here'] ?? null) === true) {
+                $entry = $one;
+                break;
+            }
+        }
+        if ($entry === null || !in_array($entry['name'], $this->pokes()->doors(), true)) {
+            throw new NotAKnock('not_a_door');
+        }
+        if ($made['key'] === $this->keys->public) {
+            throw new NotAKnock('own_knock');
+        }
+        if ($made['expire_at'] <= $now) {
+            throw new NotAKnock('knock_expired');
+        }
+        if ($made['made_at'] > $now + Knock::SKEW) {
+            throw new NotAKnock('knock_ahead');
+        }
+        if (($found['expires_at'] ?? null) !== null && $made['made_at'] >= $found['expires_at']) {
+            throw new NotAKnock('card_expired');
+        }
+
+        return [(string) $entry['name'], (string) $entry['address']];
+    }
+
+    /**
+     * Hear the pokes sent to this home on the local network for a while, with aamio-discovery: each one checked here, its
+     * signature, the card it knocks on and its time, and kept as a poke from the board is, through the door its card is
+     * for. What is not a poke for this home is counted by why, and kept nowhere.
+     *
+     * @return array<string, mixed>
+     */
+    public function pokeHear(string $bind, ?string $port = null, ?string $seconds = null, ?string $broadcast = null): array
+    {
+        $arguments = ['bind' => $bind, 'port' => $port ?? (string) self::discoveryPort()];
+        if ($seconds !== null) {
+            $arguments['seconds'] = $seconds;
+        }
+        if ($broadcast !== null) {
+            $arguments['broadcast'] = $broadcast;
+        }
+        $result = $this->discoveryCall('listen', $arguments);
+        $now = time();
+        $knocks = is_array($result['knocks'] ?? null) ? $result['knocks'] : [];
+        $kept = [];
+        $refused = [];
+        foreach ($knocks as $one) {
+            $text = is_array($one) && is_string($one['knock'] ?? null) ? $one['knock'] : '';
+            try {
+                $made = Knock::read($text);
+                [$door, $address] = $this->knockDoor($made, $now);
+            } catch (NotAKnock $why) {
+                $refused[$why->reason] = ($refused[$why->reason] ?? 0) + 1;
+                continue;
+            }
+            if ($this->pokes()->takeKnock($made, $door, $address, $now)) {
+                $kept[] = $made['id'];
+            }
+        }
+        $shown = [];
+        foreach ($kept as $postId) {
+            $record = $this->pokes()->record($postId);
+            if ($record !== null) {
+                $shown[] = $this->pokes()->shown($record);
+            }
+        }
+        $said = ['heard' => count($knocks), 'pokes' => $shown, 'refused' => (object) $refused, 'bound' => $result['bound'] ?? null, 'seconds' => $result['seconds'] ?? null];
+        if (is_array($result['cards'] ?? null) && $result['cards'] !== []) {
+            $said['cards'] = $result['cards'];
+        }
+        $said['note'] = $shown !== []
+            ? count($shown) . ' new poke' . (count($shown) === 1 ? '' : 's') . ' kept, each checked here: its signature, the card it knocks on and its time. aamio poke show ID shows one, '
+                . 'and aamio poke answer ID --text TEXT answers it once, over the local network.'
+            : "No new poke for this home was heard. Whoever knocks sends to this machine's address on port " . $arguments['port'] . ' with aamio poke send --card --over lan.';
+
+        return $said;
+    }
+
+    /**
+     * The mark of a first answer on the local network, written to effects.json: before the answer goes, and again with how
+     * it went. One that cannot be written stops the answer, which then never went.
+     *
+     * @param array<string, mixed> $mark
+     */
+    private function lanMark(string $action, array $mark): void
+    {
+        $had = array_key_exists($action, $this->effects);
+        $before = $this->effects[$action] ?? null;
+        $this->effects[$action] = $mark;
+        try {
+            $this->saveEffects();
+        } catch (\Throwable $error) {
+            if ($had) {
+                $this->effects[$action] = $before;
+            } else {
+                unset($this->effects[$action]);
+            }
+            throw new CodedRuntime('not_saved', 'effects.json could not be written (' . $error->getMessage() . '), so the first answer was not sent: an answer whose mark is not kept could be made twice');
+        }
+    }
+
+    /** The contact of this poke and role taken out again: made for an answer that did not go. */
+    private function contactDrop(string $postId, string $role): void
+    {
+        $held = $this->contactsHeld();
+        $kept = array_values(array_filter($held, static fn (mixed $one): bool => !(is_array($one) && ($one['id'] ?? null) === $postId && ($one['role'] ?? null) === $role)));
+        if (count($kept) !== count($held)) {
+            $this->contacts = $kept;
+            $this->contactsWrite();
+        }
+    }
+
+    /**
+     * The one first answer to a poke heard on the local network, over aamio-lan to the place it came from, sealed by the
+     * carrier. The contact is held first, so the transport knows the key, and the mark of the one answer is written before
+     * anything is sent: the same words again give this answer, and other words are a conflict.
+     *
+     * The mark says attempted before the transport is called: once the bytes are in the carrier's outbox they go, also
+     * after a restart, so a home that stops while it sends knows only that the answer may have gone, and never makes it
+     * again. Only what the transport refused before anything went, as when the other machine does not answer on the local
+     * network, makes it never_sent: the contact is taken out again, and the same words try once more while the poke lives.
+     *
+     * @return array<string, mixed>
+     */
+    private function answerOverLan(string $postId, \stdClass $record, string $text, string $action, string $digest): array
+    {
+        $key = (string) $record->key;
+        $reach = Knock::reachOf($record->reach ?? null);
+        try {
+            $this->keys->seal($key, '');
+        } catch (\Throwable $error) {
+            throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' carries a key that nothing can be sealed to (' . $error->getMessage() . '), so it cannot be answered, and nothing was sent');
+        }
+        $service = $this->transportService();
+        if ($service->lanTransport() === null) {
+            throw new CodedRuntime('lan_not_here', 'poke ' . $postId . ' came on the local network, and this home has no transport there, so it cannot be answered there, and nothing was sent. aamio addon enable lan');
+        }
+        $now = time();
+        // No longer than the one who knocked holds its contact: an hour from its knock, which is when the poke came here.
+        $left = max(0, (int) ($record->came ?? $now) + Contact::CONTACT_TTL - $now);
+        [$held, $full] = $this->contactHold($postId, 'answerer', 'An answer on the local network goes to a contact, so nothing was sent.', ['key' => $key, 'lan' => $reach, 'ttl' => $left]);
+        if ($held === null) {
+            throw new CodedRuntime('contacts_full', (string) $full);
+        }
+        $mark = ['action_kind' => 'contact_reply', 'action_key' => $action, 'post_id' => $postId, 'message_id' => null, 'request_text_sha256' => $digest,
+            'action_fingerprint' => Contact::fingerprint($record, $text), 'contact_reply_to' => null, 'contact_reply_expires_at' => null, 'w' => null,
+            'created_at' => $now, 'outcome' => 'attempted', 'at' => $now, 'over' => 'lan', 'reach' => $reach];
+        try {
+            $this->lanMark($action, $mark);
+        } catch (CodedRuntime $error) {
+            $this->contactDrop($postId, 'answerer');
+            throw $error;
+        }
+        $body = ['post' => $postId, 'from' => $this->keys->hashPrefix];
+        $body += $this->conversation($key);
+        $body['text'] = $text;
+        // As a message to a partner over a transport waits: a work budget holds it, and without one it waits as long as
+        // the medium needs.
+        $budget = $this->client->workBudget;
+        $wait = $budget === null ? Transports::$waitDefault : max(1, min(Transports::$waitDefault, (int) $budget));
+        try {
+            $result = $service->send(Codec::unb64url($key), Codec::json($body), $wait, $budget === null);
+        } catch (Coded $error) {
+            // Each of these is raised before the bytes are in the carrier's outbox: nothing went.
+            $this->contactDrop($postId, 'answerer');
+            $mark = ['outcome' => 'never_sent', 'at' => time(), 'error' => $error->errorCode()] + $mark;
+            try {
+                $this->lanMark($action, $mark);
+            } catch (CodedRuntime $kept) {
+                // The mark stays attempted, so the answer is never made again: whether it went stays unknown.
+                $this->logged('contacts: ' . $kept->getMessage());
+            }
+            throw new CodedRuntime($error->errorCode(), rtrim($error->getMessage()) . ' The first answer to poke ' . $postId . ' did not go, and no contact is held for it.');
+        }
+        $mark = ['message_id' => $result['mark'], 'outcome' => ($result['status'] ?? null) === 'confirmed' ? 'delivered' : 'unknown', 'at' => time()] + $mark;
+        try {
+            $this->lanMark($action, $mark);
+        } catch (CodedRuntime $kept) {
+            // It went: the mark kept says attempted, which never makes it again, and the outcome is said as it is.
+            $this->logged('contacts: ' . $kept->getMessage());
+        }
+        $archiveError = $this->archiveDone('board', ['kind' => 'answered', 'at' => time(), 'post' => $postId, 'over' => 'lan', 'reach' => $reach, 'status' => $result['status'] ?? null,
+            'message_id' => $result['mark'], 'outcome' => $mark['outcome'], 'body' => $body, 'contact' => $action], 'the answer ' . $result['mark']);
+        $answer = $this->contactOutcome($mark, false);
+        if ($archiveError !== null) {
+            $answer['archive_error'] = $archiveError;
+        }
+
+        return $answer;
+    }
+
+    /**
+     * Where a contact is reached on the local network, lan:IP:PORT, or null: where the two met there, or, while a poke
+     * sent there waits for its answer, where it went. Never what a card only said of its owner: a card used on the board
+     * opens no way in on the local network (a review of 12 December 2026).
+     */
+    private static function lanRouteOf(mixed $record): ?string
+    {
+        if (!is_array($record)) {
+            return null;
+        }
+        $met = Knock::reachOf($record['lan'] ?? null);
+        if ($met !== null) {
+            return $met;
+        }
+        if (($record['role'] ?? null) === 'knocker' && Contact::replyAddress($record['w'] ?? null) === null) {
+            return Knock::reachOf($record['pending_lan'] ?? null);
+        }
+
+        return null;
+    }
+
+    /** @return array<string, array{address: string, record: array<string, mixed>}> */
+    private function lanRoutesFrom(array $records): array
+    {
+        $routes = [];
+        foreach ($records as $record) {
+            $key = is_array($record) ? ($record['key'] ?? null) : null;
+            $address = self::lanRouteOf($record);
+            if (is_string($key) && Codec::isKey($key) && $address !== null && $key !== $this->keys->public) {
+                // A copy of the record, so its time is told again each time the route is asked for.
+                $routes[$key] = ['address' => $address, 'record' => $record];
+            }
+        }
+
+        return $routes;
+    }
+
+    /** Where each contact is reached on the local network, as the transport that carries lan takes it: kept beside the contacts. */
+    private function lanRoutesHeld(): void
+    {
+        $this->lanRoutes = $this->lanRoutesFrom($this->contacts ?? []);
+    }
+
+    /**
+     * key => where a live contact is reached on the local network, lan:IP:PORT: what the contacts last held said, and each
+     * only while its contact has time left, told now. Never a partner's binding: what a contact is reached by ends with
+     * it, and nothing of it is written for the transports (step 4 of first contact).
+     *
+     * Asked before this process has read its contacts, it reads contacts.json as it is, and writes nothing: a home started
+     * again before the answer to its poke came knew none of them, and the transport turned the answer away (a review of 12
+     * December 2026).
+     *
+     * @return array<string, string>
+     */
+    public function lanRoutesNow(): array
+    {
+        if ($this->lanRoutes === null) {
+            $listed = [];
+            try {
+                $kept = $this->loadJson('contacts.json', null);
+                if (is_array($kept) && is_array($kept['contacts'] ?? null) && array_is_list($kept['contacts'])) {
+                    $listed = $kept['contacts'];
+                }
+            } catch (\Throwable) {
+                $listed = [];
+            }
+            $this->lanRoutes = $this->lanRoutesFrom($listed);
+        }
+        [$wall, $steady, $boot] = $this->clocks();
+        $out = [];
+        foreach ($this->lanRoutes as $key => $one) {
+            if (Contact::contactLeft($one['record'], $wall, $steady, $boot) > 0) {
+                $out[(string) $key] = $one['address'];
+            }
+        }
+
+        return $out;
     }
 
     // ---------------------------------------------------------------------------------------------- contacts
@@ -3065,6 +3537,7 @@ final class Runtime
             // No file the home is kept by: one that cannot be read is read as not there, and written over.
             $kept = $this->loadJson('contacts.json', null);
             $this->contacts = is_array($kept) && is_array($kept['contacts'] ?? null) && array_is_list($kept['contacts']) ? $kept['contacts'] : [];
+            $this->lanRoutesHeld();
         }
         [$wall, $steady, $boot] = $this->clocks();
         $live = array_values(array_filter($this->contacts, static fn (mixed $one): bool => Contact::contactLeft($one, $wall, $steady, $boot) > 0));
@@ -3080,6 +3553,7 @@ final class Runtime
     private function contactsKeep(): void
     {
         $this->saveJson('contacts.json', ['version' => 1, 'contacts' => array_values($this->contacts ?? [])]);
+        $this->lanRoutesHeld();
     }
 
     /**
@@ -3102,6 +3576,7 @@ final class Runtime
      */
     private function contactsWrite(): void
     {
+        $this->lanRoutesHeld();
         try {
             $this->saveJson('contacts.json', ['version' => 1, 'contacts' => array_values($this->contacts ?? [])]);
         } catch (\Throwable $error) {
@@ -3199,7 +3674,7 @@ final class Runtime
      *
      * @param array<string, mixed> $entry
      */
-    private function contactAnswerCame(Channel $channel, array $entry, string $from): void
+    private function contactAnswerCame(object $channel, array $entry, string $from): void
     {
         $postId = $entry['body']['post'] ?? null;
         if (!is_string($postId) || ($entry['encrypted'] ?? null) !== true) {
@@ -3223,13 +3698,20 @@ final class Runtime
             return;
         }
         $w = Contact::replyAddress($entry['body']['reply_to'] ?? null);
-        if (($record['key'] ?? null) === $from && (($record['w'] ?? null) !== null || $w === null)) {
+        // An answer over the transport that carries lan, to a poke sent on the local network: the place it went is where
+        // the contact is reached from now on, as a reply address is over the service.
+        $lan = isset($entry['mark']) ? Knock::reachOf($record['pending_lan'] ?? null) : null;
+        if (($record['key'] ?? null) === $from && (($record['w'] ?? null) !== null || $w === null) && (($record['lan'] ?? null) !== null || $lan === null)) {
             return;
         }
         $before = $this->contacts[$at];
         $record['key'] = $from;
         if (($record['w'] ?? null) === null && $w !== null) {
             $record['w'] = $w;
+        }
+        if (($record['lan'] ?? null) === null && $lan !== null) {
+            $record['lan'] = $lan;
+            $record['pending_lan'] = null;
         }
         $this->contacts[$at] = $record;
         try {
@@ -3241,7 +3723,7 @@ final class Runtime
         [$wall, $steady, $boot] = $this->clocks();
         $shown = Contact::contactSummary($record, Contact::contactLeft($record, $wall, $steady, $boot));
         $this->noteTrouble('contact ' . $postId, 'contact_open', 'Poke ' . $postId . ' was answered by the key with prefix ' . $shown['hash_prefix'] . (($record['card'] ?? null) === true ? ', the key its card named' : '')
-            . '. You are in contact for ' . $shown['ends_in'] . ' more seconds' . ($shown['w'] !== null ? ', at the reply address ' . $shown['w'] : '') . '.', $channel->w);
+            . '. You are in contact for ' . $shown['ends_in'] . ' more seconds' . ($shown['w'] !== null ? ', at the reply address ' . $shown['w'] : ($shown['lan'] !== null ? ', on the local network at ' . $shown['lan'] : '')) . '.', $channel->w);
     }
 
     // --------------------------------------------------------------------------------------------- pairing --
@@ -3307,7 +3789,7 @@ final class Runtime
      *
      * @param array<string, mixed> $entry
      */
-    private function contactSafely(Channel $channel, array &$entry, string $from): bool
+    private function contactSafely(object $channel, array &$entry, string $from): bool
     {
         try {
             $this->contactAnswerCame($channel, $entry, $from);
@@ -3330,7 +3812,7 @@ final class Runtime
     }
 
     /** @param array<string, mixed> $entry */
-    private function contactNotKept(Channel $channel, array $entry, \Throwable $error): bool
+    private function contactNotKept(object $channel, array $entry, \Throwable $error): bool
     {
         $cause = $error->getPrevious() ?? $error;
         [$reason, $advice] = $this->writeFailure((string) (error_get_last()['message'] ?? $cause->getMessage()));
@@ -3832,7 +4314,7 @@ final class Runtime
      *
      * @param array<string, mixed> $entry
      */
-    private function pairCame(Channel $channel, array &$entry, string $from): void
+    private function pairCame(object $channel, array &$entry, string $from): void
     {
         $data = $entry['body']['data'] ?? null;
         if (!is_array($data) || !array_key_exists('aamio_pair', $data)) {
@@ -4182,11 +4664,22 @@ final class Runtime
             if (($earlier['request_text_sha256'] ?? null) !== $digest) {
                 throw new CodedInvalidArgument('contact_conflict', 'poke ' . $postId . ' has its first answer already, message ' . ($earlier['id'] ?? $earlier['message_id'] ?? '') . ', with other words, so nothing more was sent. Go on with an ordinary message to the reply address that answer gave');
             }
+            if (($earlier['over'] ?? null) === 'lan' && ($earlier['outcome'] ?? null) === 'never_sent') {
+                // Nothing went on the local network: the same words try once more while the poke lives.
+                $again = $this->pokes()->record($postId);
+                if ($again !== null && Knock::reachOf($again->reach ?? null) !== null) {
+                    return $this->answerOverLan($postId, $again, $text, $action, $digest);
+                }
+            }
 
             return $this->contactOutcome($earlier, true);
         }
         $record = $this->pokes()->record($postId);
         $trouble = null;
+        if ($record !== null && Contact::replyAddress($record->w ?? null) === null && Knock::reachOf($record->reach ?? null) !== null) {
+            // Heard on the local network: answered there, over aamio-lan, and never through the board.
+            return $this->answerOverLan($postId, $record, $text, $action, $digest);
+        }
         if ($record !== null && Contact::replyAddress($record->w ?? null) === null) {
             // A poke an earlier version kept has no reply address, and gets it when the board is read again from 0,
             // once after the upgrade: an answer asked for first reads it too.
@@ -4296,6 +4789,14 @@ final class Runtime
         if (!empty($entry['contact_reply_expires_at'])) {
             // How long the conversation can go on at reply_to before a new address is needed.
             $answer['reply_to_expires_at'] = $entry['contact_reply_expires_at'];
+        }
+        if (($entry['over'] ?? null) === 'lan') {
+            // A first answer on the local network: its mark is all there is, and the carrier kept its bytes.
+            $answer['over'] = 'lan';
+            $answer['reach'] = $entry['reach'] ?? null;
+            $answer['note'] = self::LAN_ANSWER_NOTES[$outcome] ?? '';
+
+            return $answer;
         }
         if (!$held && in_array($outcome, ['unknown', 'attempted', 'never_sent'], true)) {
             // A mark: its entry was forgotten, so outbox retry has nothing to send again.
@@ -7419,21 +7920,43 @@ final class Runtime
         }
     }
 
-    /** What may be handed over: a message from a key that has left the address book is not, and that is said. */
+    /**
+     * What may be handed over: a message from a key that has left the address book is not, and that is said. One from a
+     * live contact on the local network is, and opens the contact or moves its pairing as one over the service does; one
+     * whose contact could not be written down waits for the next read.
+     */
     private function carriedReady(array $entries): array
     {
         $ready = [];
         foreach ($entries as $entry) {
-            if ($this->partnerByKey($entry['from_key']) === null) {
+            if ($this->partnerByKey($entry['from_key']) !== null) {
+                $ready[] = $entry;
+            } elseif (array_key_exists($entry['from_key'], $this->lanRoutesNow())) {
+                if ($this->carriedContact($entry)) {
+                    $ready[] = $entry;
+                }
+            } else {
                 // The key of a scope in it comes out before it goes to the archive, and nothing is kept from it.
                 $this->carriedScope($entry);
                 $this->carriedWithheld($entry);
-            } else {
-                $ready[] = $entry;
             }
         }
 
         return $ready;
+    }
+
+    /**
+     * A message from a live contact that came over the transport that carries lan: looked at as one over the service is,
+     * for the contact it opens and the pairing it moves. false when contacts.json could not be written, and the message
+     * waits.
+     */
+    private function carriedContact(array $entry): bool
+    {
+        if (!is_array($entry['body'] ?? null)) {
+            return true;
+        }
+
+        return $this->contactSafely((object) ['label' => $entry['channel'] ?? 'lan', 'w' => null], $entry, (string) $entry['from_key']);
     }
 
     private function carriedWithheld(array $entry): void

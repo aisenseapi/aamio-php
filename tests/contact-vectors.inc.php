@@ -121,7 +121,7 @@ echo "the contact: the shared vectors\n";
             return json_encode($shown);
         }
 
-        return array_keys($shown) === ['id', 'role', 'state', 'hash_prefix', 'key', 'w', 'via', 'card', 'ends_in'] && is_int($shown['ends_in']) && $shown['ends_in'] >= 1 ? null : 'its fields or their kinds';
+        return array_keys($shown) === ['id', 'role', 'state', 'hash_prefix', 'key', 'w', 'lan', 'via', 'card', 'ends_in'] && is_int($shown['ends_in']) && $shown['ends_in'] >= 1 ? null : 'its fields or their kinds';
     });
 
     $section('what a poke sent with a card goes by, or why the card is not knocked on', $vectors['knock'], 41, static function (array $case): ?string {

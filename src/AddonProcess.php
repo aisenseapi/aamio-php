@@ -411,8 +411,8 @@ final class AddonProcess
 
     // ------------------------------------------------------------------ process
 
-    /** A place for one call of this add-on, or the reason there is none. */
-    private static function take(string $name): ?string
+    /** A place for one call of this add-on, or the reason there is none: the core's own calls take one as well. */
+    public static function take(string $name): ?string
     {
         $now = microtime(true);
         $limits = self::$limits[$name] ?? ['at_once' => 0, 'started' => []];
@@ -434,7 +434,7 @@ final class AddonProcess
         return null;
     }
 
-    private static function giveBack(string $name): void
+    public static function giveBack(string $name): void
     {
         if (isset(self::$limits[$name])) {
             self::$limits[$name]['at_once'] = max(0, self::$limits[$name]['at_once'] - 1);

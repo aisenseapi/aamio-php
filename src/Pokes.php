@@ -414,6 +414,37 @@ final class Pokes
     }
 
     /**
+     * A poke heard on the local network, its signature, card and time checked by the caller (aamio poke hear): kept as
+     * one from the board is, through the door its card is for, with where its sender is reached there and no reply
+     * inbox, and told of once. true when it is one not kept before.
+     *
+     * @param array{id: string, key: string, reach: string, title: string, text: string, expire_at: int} $read
+     */
+    public function takeKnock(array $read, string $door, string $address, int $now, ?callable $onPoke = null): bool
+    {
+        $state = $this->state();
+        if (property_exists($state->pokes, $read['id']) || $read['expire_at'] <= $now) {
+            return false;
+        }
+        $state->pokes->{$read['id']} = (object) [
+            'id' => $read['id'], 'key' => $read['key'], 'places' => [$door], 'origins' => [(object) ['kind' => 'lan', 'name' => $door, 'address' => $address]], 'w' => null,
+            'reach' => $read['reach'], 'expire_at' => $read['expire_at'], 'title' => $read['title'], 'text' => $read['text'], 'tags' => [], 'came' => $now,
+        ];
+        $this->save($state, $now);
+        if ($onPoke !== null) {
+            $onPoke($this->shown($state->pokes->{$read['id']}));
+        }
+
+        return true;
+    }
+
+    /** @return list<string> the doors of this home: the scopes every need in which is a poke for it */
+    public function doors(): array
+    {
+        return $this->state()->doors;
+    }
+
+    /**
      * The kept poke itself, live, or null: what an answer is built from, never a view of it. With live false, one kept
      * past its end as well, for what it came through.
      */

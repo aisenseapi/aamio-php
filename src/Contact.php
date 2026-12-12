@@ -38,6 +38,9 @@ final class Contact
     public const VERSION = 1;
     /** The kinds of place a poke comes from, told by the place's address and never by its local name. */
     public const KINDS = ['open', 'scope', 'door'];
+    // The places a wake may handle are the kinds above; a poke heard on the local network came through lan as well, which
+    // no wake handles (step 4 of first contact), and is said as such.
+    public const ORIGIN_KINDS = ['open', 'scope', 'door', 'lan'];
     /** Said when the client posts a poke without words: the board asks for a title and a text. */
     public const DEFAULT_TITLE = 'Contact request';
     public const DEFAULT_TEXT = 'I would like to get in touch.';
@@ -216,7 +219,7 @@ final class Contact
         }
         $kinds = [];
         foreach ($origins as $one) {
-            if ($one instanceof \stdClass && in_array($one->kind ?? null, self::KINDS, true) && !in_array($one->kind, $kinds, true)) {
+            if ($one instanceof \stdClass && in_array($one->kind ?? null, self::ORIGIN_KINDS, true) && !in_array($one->kind, $kinds, true)) {
                 $kinds[] = $one->kind;
             }
         }
@@ -257,9 +260,11 @@ final class Contact
         $tags = self::isList($record->tags ?? null) ? $record->tags : [];
         $doorOnly = $origins !== [] && !in_array('poke.' . $ownPrefix, $tags, true);
         foreach ($origins as $one) {
-            $doorOnly = $doorOnly && ($one->kind ?? null) === 'door';
+            // A poke heard on the local network came through a door as well: the card it knocked on was made for one.
+            $doorOnly = $doorOnly && in_array($one->kind ?? null, ['door', 'lan'], true);
         }
         $w = self::replyAddress($record->w ?? null);
+        $reach = $w === null ? Knock::reachOf($record->reach ?? null) : null;
         $known = self::named($partner);
         $sender = ['hash_prefix' => self::prefixOf($record->key ?? null), 'relationship' => $known ? 'partner' : 'stranger'];
         if ($known) {
@@ -269,9 +274,11 @@ final class Contact
         if ($full) {
             $sender['key'] = $record->key ?? null;
         }
-        $reply = $w !== null ? ['available' => true] : ['available' => false, 'reason' => 'contact_metadata_missing'];
+        $reply = $w !== null ? ['available' => true] : ($reach !== null ? ['available' => true, 'over' => 'lan'] : ['available' => false, 'reason' => 'contact_metadata_missing']);
         if ($full && $w !== null) {
             $reply += ['w' => $w, 'seal_to' => $record->key ?? null];
+        } elseif ($full && $reach !== null) {
+            $reply += ['reach' => $reach, 'seal_to' => $record->key ?? null];
         }
         $shown = [];
         foreach ($origins as $one) {
@@ -404,7 +411,7 @@ final class Contact
     // before the record is taken to be from another start of the machine or from before the clock was set.
     public const CONTACT_SLACK = 60;
     public const CONTACT_ROLES = ['knocker', 'answerer'];
-    public const CONTACT_FIELDS = ['id', 'role', 'key', 'expect', 'w', 'via', 'name', 'card', 'made_at', 'steady', 'boot', 'ttl'];
+    public const CONTACT_FIELDS = ['id', 'role', 'key', 'expect', 'w', 'lan', 'pending_lan', 'via', 'name', 'card', 'made_at', 'steady', 'boot', 'ttl'];
     public const CARD_REFUSALS = [
         'invalid_card' => ['invalid_card', 'that is no card this version reads, so nothing was posted. A card is the line that starts aamio:scope/, as aamio scope card makes it and aamio-earshot and aamio-qrcast give it'],
         'unverified' => ['card_unverified', 'a card is knocked on with its proof beside it, the line that starts aamio:card-proof/1/, which says that the key on the card made the card; without it nothing was posted. With a write address alone: aamio scope add NAME --address ADDRESS, then aamio poke send --door NAME'],
@@ -423,16 +430,19 @@ final class Contact
      * $postId is the poke the two met over, and the contact's name in both homes. key is the other one's public key,
      * or null while the one who knocked does not know it yet; expect is who may answer then: ['key' => K] when a card
      * or the address book named the key, ['prefix' => P] when the poke was for a prefix, null through a door without a
-     * card. w is the other one's reply address at the service. via is what a card said of how its owner is reached.
+     * card. w is the other one's reply address at the service, and lan where the other one is reached on the local
+     * network, lan:IP:PORT, when the two met there (step 4 of first contact). pending_lan is where a poke sent on the
+     * local network went, the place its answer comes from, while the one who knocked waits for it: it becomes lan when
+     * the answer comes. via is what a card said of how its owner is reached, and is never a route by itself.
      *
-     * @param array{key?: ?string, expect?: ?array, w?: ?string, via?: ?array, name?: ?string, card?: bool, ttl?: int|float} $who
+     * @param array{key?: ?string, expect?: ?array, w?: ?string, lan?: ?string, pending_lan?: ?string, via?: ?array, name?: ?string, card?: bool, ttl?: int|float} $who
      * @return array<string, mixed>
      */
     public static function contactRecord(string $postId, string $role, int|float $wall, int|float $steady, ?string $boot, array $who = []): array
     {
         return [
             'id' => $postId, 'role' => $role, 'key' => $who['key'] ?? null, 'expect' => $who['expect'] ?? null, 'w' => $who['w'] ?? null,
-            'via' => array_values($who['via'] ?? []), 'name' => $who['name'] ?? null, 'card' => (bool) ($who['card'] ?? false),
+            'lan' => $who['lan'] ?? null, 'pending_lan' => $who['pending_lan'] ?? null, 'via' => array_values($who['via'] ?? []), 'name' => $who['name'] ?? null, 'card' => (bool) ($who['card'] ?? false),
             // The steady clock as it was read, to its last digit: rounded to a thousandth it was rounded up half of the
             // time, which put the record half a millisecond ahead of the clock that made it, and a contact asked for in
             // that instant had no time left.
@@ -511,10 +521,12 @@ final class Contact
             $prefix = $expect['prefix'];
         }
         $w = self::replyAddress($record['w'] ?? null);
+        // Reached on the local network, where the two met there: a contact with a key is open with either.
+        $lan = Knock::reachOf($record['lan'] ?? null);
 
         $shown = [
-            'id' => $record['id'] ?? null, 'role' => $record['role'] ?? null, 'state' => $key !== null && $w !== null ? 'open' : 'waiting', 'hash_prefix' => $prefix,
-            'key' => $key, 'w' => $w, 'via' => array_values(array_filter(is_array($record['via'] ?? null) ? $record['via'] : [], 'is_string')),
+            'id' => $record['id'] ?? null, 'role' => $record['role'] ?? null, 'state' => $key !== null && ($w !== null || $lan !== null) ? 'open' : 'waiting', 'hash_prefix' => $prefix,
+            'key' => $key, 'w' => $w, 'lan' => $lan, 'via' => array_values(array_filter(is_array($record['via'] ?? null) ? $record['via'] : [], 'is_string')),
             'card' => ($record['card'] ?? null) === true, 'ends_in' => (int) ceil($left),
         ];
         // A pairing begun with the contact, as Pair shows one: there only when one was begun.

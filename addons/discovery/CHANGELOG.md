@@ -15,3 +15,9 @@ Every entry says what changed for somebody using it.
   the one the prefix gives. PHP lets a second listener share a UDP port whatever it is asked, so each listener on one
   machine needs a port of its own. The card is the one aamio-earshot and aamio-qrcast carry, held to the same vectors,
   and the datagrams are the ones aamio-python's and the Node runtime's aamio-discovery send and hear.
+- `knock` sends a poke for the local network, as `aamio poke send --over lan` makes and signs it, to one machine, on the
+  command line only, and `listen` gives the pokes it hears under `knocks`, as text, for `aamio poke hear` to check and
+  take in. It needs the aamio-php that knocks on the local network, aamio 0.7.10 of the same day, or later.
+- A send that stops partway says how many datagrams went (`partial_send`, or `not_sent` when none did), datagrams that
+  would still wait their turn when the call's time is up are refused before the first one goes (`too_long`), and a card
+  heard after its end is shown without a way to knock on it.

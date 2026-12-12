@@ -1,0 +1,259 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * A first contact on the local network, with no service between (step 4 of first contact), in aamio-php: a card with a
+ * place on the local network, a poke sent there as one signed datagram, heard and checked by the home that made the
+ * card, answered once over aamio-lan, and read by whoever knocked, whose contact opens with it. aamio-lan and
+ * aamio-discovery from this repository, named in AAMIO_ADDONS, on 127.0.0.1 with no broadcast and no peer named: a
+ * frame reaches the other home only at the address of a contact. PHP does one thing at a time, so the one who knocks and
+ * the one who reads the answer are processes of their own, as two machines run them. The same as aamio-python's
+ * tests/test_poke_lan.py.
+ *
+ * Included by tests/runtime.php, with $root, $check and $childPhp in scope.
+ */
+
+use Aamio\AddonProcess;
+use Aamio\Addons;
+use Aamio\Codec;
+use Aamio\CodedRuntime;
+use Aamio\Http;
+use Aamio\Keys;
+use Aamio\Knock;
+use Aamio\Runtime;
+use Aamio\Transports;
+
+echo "a poke on the local network\n";
+
+(static function () use ($root, $check, $childPhp): void {
+    $addonsDir = dirname(__DIR__) . DIRECTORY_SEPARATOR . 'addons';
+    $nowhere = 'http://127.0.0.1:9';
+    $pRoot = $root . DIRECTORY_SEPARATOR . 'poke-lan';
+    mkdir($pRoot, 0700, true);
+    $stateDir = $pRoot . DIRECTORY_SEPARATOR . 'state';
+    $saved = [];
+    foreach (['AAMIO_ADDONS', 'LOCALAPPDATA', 'XDG_STATE_HOME', 'AAMIO_DISCOVERY_PORT'] as $name) {
+        $saved[$name] = getenv($name);
+    }
+    $savedOverride = Http::$override;
+    Http::$override = null;
+    $holders = [];
+    $ports = [];
+    for ($i = 0; $i < 3; $i++) {
+        $holder = stream_socket_server('udp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND);
+        $holders[] = $holder;
+        $ports[] = (int) substr((string) strrchr((string) stream_socket_get_name($holder, false), ':'), 1);
+    }
+    foreach ($holders as $holder) {
+        fclose($holder);
+    }
+    [$portA, $portB, $portPoke] = $ports;
+    $addons = $addonsDir . DIRECTORY_SEPARATOR . 'lan,' . $addonsDir . DIRECTORY_SEPARATOR . 'discovery';
+    putenv('AAMIO_ADDONS=' . $addons);
+    putenv('LOCALAPPDATA=' . $stateDir);
+    putenv('XDG_STATE_HOME=' . $stateDir);
+    putenv('AAMIO_DISCOVERY_PORT=' . $portPoke);
+    Addons::reset();
+    AddonProcess::resetLimits();
+    $lan = static fn (int $port): array => ['AAMIO_LAN_PORT' => (string) $port, 'AAMIO_LAN_BIND' => '127.0.0.1', 'AAMIO_LAN_BROADCAST' => 'none', 'AAMIO_LAN_PEERS' => ''];
+    $quietly = static function (string $line): void {
+    };
+    $open = static function (string $name, int $port) use ($pRoot, $nowhere, $quietly, $lan): Runtime {
+        $runtime = new Runtime($pRoot . DIRECTORY_SEPARATOR . $name, $nowhere, null, true, $quietly);
+        $runtime->transportService()->environ = array_merge(getenv(), $lan($port));
+
+        return $runtime;
+    };
+    // A command of this repository's command line as a process of its own, started and not waited for.
+    $start = static function (array $words, string $home, int $port) use ($childPhp, $nowhere, $addons, $stateDir, $portPoke, $lan): array {
+        $env = [];
+        foreach (['PATH', 'SYSTEMROOT', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'PHPRC', 'PHP_INI_SCAN_DIR'] as $name) {
+            if (getenv($name) !== false) {
+                $env[$name] = (string) getenv($name);
+            }
+        }
+        $env += ['AAMIO_ADDONS' => $addons, 'LOCALAPPDATA' => $stateDir, 'XDG_STATE_HOME' => $stateDir, 'AAMIO_DISCOVERY_PORT' => (string) $portPoke, 'AAMIO_HOST' => $nowhere,
+            'AAMIO_BOARD' => $nowhere] + $lan($port);
+        $errFile = (string) tempnam(sys_get_temp_dir(), 'aamio-poke-lan-');
+        $process = proc_open(array_merge($childPhp, [dirname(__DIR__) . '/bin/aamio', '--home', $home, '--host', $nowhere], $words), [1 => ['pipe', 'w'], 2 => ['file', $errFile, 'w']], $pipes, null, $env);
+
+        return [$process, $pipes, $errFile];
+    };
+    $finish = static function (array $started): array {
+        [$process, $pipes, $errFile] = $started;
+        $out = (string) stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        $code = proc_close($process);
+        $err = (string) @file_get_contents($errFile);
+        @unlink($errFile);
+
+        return [$code, json_decode($out, true), $out . $err];
+    };
+    $opened = [];
+    try {
+        // ------------------------------------------------------------------ two homes meet, as two machines run them
+        $a = $opened[] = $open('a', $portA);
+        $b = $opened[] = $open('b', $portB);
+        $b->scopeNew('hall');
+        $b->pokeDoor('hall', true);
+        $card = $b->scopeCard('hall', null, null, ['lan']);
+        $aHome = $a->home;
+        $aKey = $a->keys->public;
+        $a->close();
+        $knocking = $start(['poke', 'send', '--card', $card['card'], '--proof', $card['proof'], '--over', 'lan', '--text', 'Hei, er du der?'], $aHome, $portA);
+        $heard = $b->pokeHear('127.0.0.1', null, '8');
+        [$code, $sent, $said] = $finish($knocking);
+        $postId = $sent['post']['id'] ?? null;
+        $check($code === 0 && str_contains($card['card'], 'v=lan:127.0.0.1:' . $portB) && ($sent['post']['over'] ?? null) === 'lan' && ($sent['poke']['reach'] ?? null) === 'lan:127.0.0.1:' . $portA
+            && ($sent['contact']['state'] ?? null) === 'waiting' && array_key_exists('lan', $sent['contact'] ?? []) && $sent['contact']['lan'] === null
+            && array_map(static fn (\stdClass $one): ?string => $one->id ?? null, $heard['pokes']) === [$postId] && (array) $heard['refused'] === [] && $heard['heard'] === 1,
+            'a poke sent on the local network is heard once, by the home that made the card', $said . ' ' . json_encode($heard));
+        $shown = $b->pokeShow((string) $postId);
+        $reply = (array) $shown->contact->reply;
+        $check($reply === ['available' => true, 'over' => 'lan', 'reach' => 'lan:127.0.0.1:' . $portA, 'seal_to' => $aKey] && ((array) $shown->contact->recipient) === ['mode' => 'door'],
+            'a poke heard on the local network is answered there, sealed to its key', json_encode($shown));
+
+        $reading = $start(['read', '--wait', '25'], $aHome, $portA);
+        $answer = $b->pokeAnswer((string) $postId, 'Ja, her er jeg.');
+        [$code, $read, $said] = $finish($reading);
+        $texts = array_map(static fn (array $one): mixed => $one['body']['text'] ?? null, $read['messages'] ?? []);
+        $check(($answer['over'] ?? null) === 'lan' && ($answer['outcome'] ?? null) === 'delivered' && ($answer['reused'] ?? null) === false && $texts === ['Ja, her er jeg.']
+            && ($read['messages'][0]['encrypted'] ?? null) === true, 'the one first answer goes over aamio-lan and is read by a home started again since it knocked', json_encode($answer) . ' ' . $said);
+        $theirs = $b->contactList()[0] ?? [];
+        $a = $opened[] = $open('a', $portA);
+        $ours = $a->contactList()[0] ?? [];
+        $check(($theirs['role'] ?? null) === 'answerer' && ($theirs['state'] ?? null) === 'open' && ($theirs['lan'] ?? null) === 'lan:127.0.0.1:' . $portA && array_key_exists('w', $theirs) && $theirs['w'] === null
+            && ($ours['state'] ?? null) === 'open' && ($ours['lan'] ?? null) === 'lan:127.0.0.1:' . $portB && ($ours['key'] ?? null) === $b->keys->public
+            && $a->partnerList() === [] && $b->partnerList() === [] && $a->transportService()->config->bindings() === [] && $a->transportService()->config->addresses() === [],
+            'both are in contact on the local network, and nobody became a partner or was written down for the transports', json_encode([$theirs, $ours]));
+        $again = $b->pokeAnswer((string) $postId, 'Ja, her er jeg.');
+        try {
+            $b->pokeAnswer((string) $postId, 'Noe helt annet.');
+            $conflict = null;
+        } catch (\Throwable $error) {
+            $conflict = $error instanceof \Aamio\Coded ? $error->errorCode() : get_class($error);
+        }
+        $check(($again['reused'] ?? null) === true && $conflict === 'contact_conflict', 'one first answer: the same words again are the same answer, and other words are refused');
+        $a->close();
+
+        // ----------------------------------------------------------------- what hear takes in, the add-on in a test's hands
+        $c = $opened[] = $open('c', $portA);
+        $d = $opened[] = $open('d', $portB);
+        $d->scopeNew('hall');
+        $d->pokeDoor('hall', true);
+        $dCard = $d->scopeCard('hall', null, null, ['lan']);
+        $d->scopeNew('kitchen');
+        $other = $d->scopeCard('kitchen', null, null, ['lan'])['card'];
+        $c->scopeNew('porch');
+        $notOurs = $c->scopeCard('porch')['card'];
+        $stranger = Keys::fromSeedHex(str_repeat('40', 32));
+        $now = time();
+        $made = static fn (Keys $keys, string $on, int $madeAt): string => Knock::make($keys, $on, 'lan:127.0.0.1:' . $portA, 'Hei', 'Hallo', $madeAt, 1800);
+        $texts = [$made($c->keys, $dCard['card'], $now), $made($c->keys, $dCard['card'], $now), $made($c->keys, $other, $now), $made($c->keys, $dCard['card'], $now - 4000),
+            $made($c->keys, $dCard['card'], $now + 3600), str_replace('Hallo', "Hall\u{e5}", $made($c->keys, $dCard['card'], $now)), $made($d->keys, $dCard['card'], $now),
+            "AK1\nnot json\n" . str_repeat('s', 86), $made($stranger, $notOurs, $now), $made($stranger, $dCard['card'], $now)];
+        $d->discoveryRun = static fn (mixed $manifest, string $name, array $arguments): array => ['result' => ['status' => 'heard', 'cards' => [],
+            'knocks' => array_map(static fn (string $text): array => ['knock' => $text, 'heard_from' => ['127.0.0.1:1']], $texts), 'bound' => ['127.0.0.1:1'], 'seconds' => 1],
+            'exit_code' => 0, 'is_error' => false];
+        $said = $d->pokeHear('127.0.0.1');
+        $prefixes = array_map(static fn (\stdClass $one): ?string => $one->sender->hash_prefix ?? null, array_map(static fn (\stdClass $one): \stdClass => $one->contact ?? $one, $said['pokes']));
+        sort($prefixes);
+        $wanted = [$c->keys->hashPrefix, $stranger->hashPrefix];
+        sort($wanted);
+        $refused = (array) $said['refused'];
+        ksort($refused);
+        $again = $d->pokeHear('127.0.0.1');
+        $check($said['heard'] === count($texts) && count($said['pokes']) === 2 && $refused === ['bad_signature' => 1, 'invalid_knock' => 1, 'knock_ahead' => 1, 'knock_expired' => 1,
+            'not_a_door' => 1, 'not_our_card' => 1, 'own_knock' => 1] && $again['pokes'] === [], 'hear takes in only what it checked here, and a poke heard twice once', json_encode($said));
+
+        // ------------------------------------------------------------------------- an answer that goes nowhere, and one kept
+        $poke = $said['pokes'][0]->id;
+        $d->client->workBudget = 3;
+        try {
+            $d->pokeAnswer($poke, 'Hallo?');
+            $nowhereCode = null;
+        } catch (\Throwable $error) {
+            $nowhereCode = $error instanceof \Aamio\Coded ? $error->errorCode() : get_class($error);
+        }
+        $effects = json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'effects.json'), true);
+        $mark = array_values(array_filter($effects, static fn (mixed $one): bool => is_array($one) && ($one['post_id'] ?? null) === $poke))[0] ?? [];
+        $check($nowhereCode === 'carry_not_sent' && $d->contactList() === [] && ($mark['outcome'] ?? null) === 'never_sent' && ($mark['over'] ?? null) === 'lan' && array_key_exists('message_id', $mark)
+            && $mark['message_id'] === null, 'an answer the other machine does not take goes nowhere and holds no contact', json_encode($mark));
+        // As a home that stopped while its answer was being sent leaves it: the mark says attempted, and nothing more is made.
+        foreach ($effects as $action => $one) {
+            if (is_array($one) && ($one['post_id'] ?? null) === $poke) {
+                $effects[$action]['outcome'] = 'attempted';
+            }
+        }
+        $dHome = $d->home;
+        $d->close();
+        file_put_contents($dHome . DIRECTORY_SEPARATOR . 'effects.json', json_encode($effects));
+        $d = $opened[] = $open('d', $portB);
+        $d->client->workBudget = 3;
+        $began = hrtime(true) / 1e9;
+        $kept = $d->pokeAnswer($poke, 'Hallo?');
+        $took = hrtime(true) / 1e9 - $began;
+        $check(($kept['outcome'] ?? null) === 'attempted' && ($kept['reused'] ?? null) === true && ($kept['over'] ?? null) === 'lan' && str_contains((string) ($kept['note'] ?? ''), 'whether it went is unknown')
+            && $took < 2.5, 'an answer whose home stopped while it was sent is never made again', json_encode($kept));
+
+        // -------------------------------------------------------------------------- only a poke sent there opens a way in
+        $routeOf = new \ReflectionMethod(Runtime::class, 'lanRouteOf');
+        $place = 'lan:127.0.0.1:' . $portB;
+        $check($routeOf->invoke(null, ['role' => 'knocker', 'w' => null, 'lan' => null, 'pending_lan' => null, 'via' => [$place]]) === null
+            && $routeOf->invoke(null, ['role' => 'knocker', 'w' => 'w7sender2inbox3addr4', 'lan' => null, 'pending_lan' => $place]) === null
+            && $routeOf->invoke(null, ['role' => 'knocker', 'w' => null, 'lan' => null, 'pending_lan' => $place]) === $place
+            && $routeOf->invoke(null, ['role' => 'answerer', 'w' => null, 'lan' => $place, 'pending_lan' => null]) === $place, 'only a poke sent on the local network opens a way in there');
+
+        // ----------------------------------------------------------------------- a knock that may have gone keeps the way back
+        // What the add-on's process answers decides whether the knock surely went nowhere: only an answer that says so itself.
+        $answers = [
+            [['result' => ['status' => 'unreachable', 'reason' => 'addon_failed', 'fix' => 'the add-on stopped before it answered', 'addon' => 'discovery'], 'exit_code' => 5, 'is_error' => true], 'addon_failed', true],
+            [['result' => ['status' => 'unreachable', 'reason' => 'partial_send', 'fix' => '2 of the datagrams went', 'datagrams' => 2], 'exit_code' => 5, 'is_error' => true], 'partial_send', true],
+            [['result' => ['status' => 'unreachable', 'reason' => 'not_sent', 'fix' => 'no datagram left this machine'], 'exit_code' => 5, 'is_error' => true], 'not_sent', true],
+            [['raw' => 'no json', 'exit_code' => 1, 'is_error' => true], 'discovery_failed', true],
+            [['result' => ['status' => 'unreachable', 'reason' => 'not_sent', 'fix' => 'no datagram left this machine', 'datagrams' => 0], 'exit_code' => 5, 'is_error' => true], 'not_sent', false],
+            [['result' => ['status' => 'invalid', 'reason' => 'invalid_to', 'fix' => 'to is ...'], 'exit_code' => 2, 'is_error' => true], 'invalid_to', false],
+        ];
+        $wrongs = [];
+        foreach ($answers as $index => [$answer, $code, $keeps]) {
+            $c->discoveryRun = static fn (mixed $manifest, string $name, array $arguments): array => $answer;
+            $before = count($c->contactList());
+            try {
+                $c->pokeSend(null, null, null, null, 'Forsøk ' . $index, 3600, null, $dCard['card'], $dCard['proof'], 'lan');
+                $got = null;
+            } catch (CodedRuntime $error) {
+                $got = $error->errorCode();
+            }
+            if ($got !== $code || count($c->contactList()) !== $before + ($keeps ? 1 : 0)) {
+                $wrongs[] = $code . ' ' . var_export($got, true) . ' ' . count($c->contactList());
+            }
+        }
+        $check($wrongs === [] && count($c->contactList()) === 4 && $c->lanRoutesNow() === [$d->keys->public => 'lan:127.0.0.1:' . $portB],
+            'a poke that may have gone keeps the way back, and one the add-on says went nowhere does not', implode('; ', $wrongs) . ' ' . json_encode($c->contactList()));
+
+        // ----------------------------------------------------------------------------------------- always sealed to a contact
+        $service = $d->transportService();
+        $service->config->addProfile(Transports::profileRecord('sealed', 'readable'));
+        (new \ReflectionMethod(Runtime::class, 'contactHold'))->invoke($d, str_repeat('s', 32), 'answerer', '', ['key' => $c->keys->public, 'lan' => 'lan:127.0.0.1:' . $portA]);
+        $pk = Codec::unb64url($c->keys->public);
+        $check(($service->routeOf($pk)['contact'] ?? null) === true && $service->profileFor($pk)['mode'] === 'sealed', 'a contact is sealed whatever a profile here of that name says');
+        $c->close();
+        $d->close();
+
+        // ---------------------------------------------------------------------------------------------- the command line
+        [$code, $said] = $finish($start(['poke', 'hear'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
+        [$sendCode, $sendSaid] = $finish($start(['poke', 'send', '--to', 'a1b2c3d4', '--over', 'lan'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
+        $check($code === 2 && $sendCode === 1 && ($sendSaid['error_code'] ?? null) === 'invalid_poke', 'on the command line: poke hear takes --bind, and --over lan goes with a card', json_encode($sendSaid));
+    } finally {
+        foreach ($opened as $runtime) {
+            $runtime->close();
+        }
+        foreach ($saved as $name => $value) {
+            $value === false ? putenv($name) : putenv($name . '=' . $value);
+        }
+        Http::$override = $savedOverride;
+        Addons::reset();
+        AddonProcess::resetLimits();
+    }
+})();

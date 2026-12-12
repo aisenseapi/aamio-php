@@ -167,6 +167,76 @@ echo "discovery: the process\n";
     $said = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $network([], new \RuntimeException('Address already in use')));
     $check($said['exit_code'] === 5 && $said['result']['reason'] === 'cannot_listen' && str_contains($said['result']['fix'], 'another program holds the port'), 'a port that cannot be listened on is said as unreachable');
 
+    // A poke on the local network (step 4b): made and signed by the core, carried here as it is.
+    $knock = "AK1\n{\"v\":1}\n" . str_repeat('s', 86);
+    $net = $network();
+    $said = $run($request('command', 'knock', ['knock' => $knock, 'to' => '192.168.1.31', 'repeat' => '3']), $net);
+    $wrongs = [];
+    foreach ([[['knock' => "AC1\nnot a knock", 'to' => '192.168.1.31'], 'invalid_knock'], [['knock' => $knock . str_repeat('x', 2048), 'to' => '192.168.1.31'], 'invalid_knock'],
+        [['knock' => $knock], 'invalid_to'], [['knock' => $knock, 'to' => '8.8.8.8'], 'invalid_to'], [['knock' => $knock, 'to' => '192.168.1.31', 'port' => '0'], 'invalid_port']] as [$arguments, $reason]) {
+        $refusedNet = $network();
+        $refused = $run($request('command', 'knock', $arguments), $refusedNet);
+        if ($refused['exit_code'] !== 2 || ($refused['result']['reason'] ?? null) !== $reason || $refusedNet->sent !== []) {
+            $wrongs[] = $reason . ' ' . json_encode($refused['result']);
+        }
+    }
+    $tool = $run($request('tool', 'aamio_addon_discovery_knock', ['knock' => $knock, 'to' => '192.168.1.31']), $network());
+    $check($said['exit_code'] === 0 && $said['result']['status'] === 'sent' && $said['result']['to'] === '192.168.1.31:47475' && $said['result']['datagrams'] === 3
+        && str_contains($said['result']['note'], 'aamio poke hear')
+        && $net->sent === [['data' => $knock, 'host' => '192.168.1.31', 'port' => 47475, 'source' => null, 'broadcast' => false, 'repeat' => 3, 'interval' => 1]]
+        && $wrongs === [] && ($tool['result']['reason'] ?? null) === 'unknown_call', 'a knock the core made goes as it is to one machine, and only on the command line', implode('; ', $wrongs));
+
+    $heard = [['192.168.1.31:51000', $knock], ['192.168.1.31:51000', $knock], ['192.168.1.40:52000', $knock], ['192.168.1.41:53000', "AK1\n" . str_repeat("\xff", 10)],
+        ['192.168.1.42:54000', "AK1\n" . str_repeat('x', 2048)]];
+    $result = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $network($heard))['result'];
+    $plain = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $network([['192.168.1.31:51000', $datagram()]]))['result'];
+    $check($result['status'] === 'heard' && $result['cards'] === [] && ($result['knocks'] ?? null) === [['knock' => $knock, 'heard_from' => ['192.168.1.31:51000', '192.168.1.40:52000']]]
+        && str_contains($result['knocks_note'] ?? '', 'aamio poke hear') && $result['ignored_reasons'] === ['not_a_card' => 2] && !isset($plain['knocks']) && !isset($plain['knocks_note']),
+        'knocks heard come back as text for the core, and count as heard', json_encode($result));
+
+    $cardNet = $network([['192.168.1.31:51000', $datagram()]]);
+    $before = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $knocks), $cardNet, $expires - 1)['result']['cards'][0];
+    $wrongs = [];
+    foreach ([$expires, $expires + 1, $expires + 120] as $at) {
+        $item = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $knocks), $cardNet, $at)['result']['cards'][0];
+        if ($item['signature'] !== 'verified' || isset($item['knock']) || !str_contains($item['note'], 'It has ended') || str_contains($item['note'], 'good until')) {
+            $wrongs[] = (string) $at;
+        }
+    }
+    $check(isset($before['knock']) && str_contains($before['note'], 'It is good until') && !str_contains($before['note'], 'ended') && $wrongs === [],
+        'a card heard after its end is shown without a way to knock on it', implode(', ', $wrongs));
+
+    $wrongs = [];
+    foreach ([['announce', ['card' => $signed['card'], 'proof' => $signed['proof'], 'to' => '192.168.1.31']], ['knock', ['knock' => $knock, 'to' => '192.168.1.31']]] as [$call, $arguments]) {
+        foreach ([[0, 'not_sent'], [2, 'partial_send']] as [$went, $reason]) {
+            $stopped = $run($request('command', $call, ['repeat' => '3'] + $arguments), $network([], new \Aamio\Discovery\NotAllSent('Network is unreachable', $went)));
+            if ($stopped['exit_code'] !== 5 || ($stopped['result']['reason'] ?? null) !== $reason || ($stopped['result']['datagrams'] ?? null) !== $went
+                || str_contains($stopped['result']['fix'], 'may have been heard') !== ($went > 0)) {
+                $wrongs[] = $call . ' ' . $reason . ' ' . json_encode($stopped['result']);
+            }
+        }
+        $fitNet = $network();
+        $fits = $run($request('command', $call, ['repeat' => '10', 'interval' => '9'] + $arguments), $fitNet);
+        $longNet = $network();
+        $long = $run($request('command', $call, ['repeat' => '10', 'interval' => '10'] + $arguments), $longNet);
+        $asked = $request('command', $call, ['repeat' => '4', 'interval' => '10'] + $arguments);
+        $asked['deadline_seconds'] = 30;
+        $ownNet = $network();
+        $own = $run($asked, $ownNet);
+        if ($fits['exit_code'] !== 0 || count($fitNet->sent) !== 1 || ($long['result']['reason'] ?? null) !== 'too_long' || $longNet->sent !== []
+            || ($own['result']['reason'] ?? null) !== 'too_long' || $ownNet->sent !== []) {
+            $wrongs[] = $call . ' time ' . json_encode([$fits['result'], $long['result'], $own['result']]);
+        }
+    }
+    $check($wrongs === [], 'a send that stopped says whether anything went, and datagrams that would outlast the call are not begun', implode('; ', $wrongs));
+    try {
+        Datagrams::send(str_repeat('x', 70000), '127.0.0.1', 9, null, false, 2, 0);
+        $turnedDown = null;
+    } catch (\Aamio\Discovery\NotAllSent $stop) {
+        $turnedDown = $stop->sent;
+    }
+    $check($turnedDown === 0, 'the system turning a datagram down is said with how many went', var_export($turnedDown, true));
+
     // Real sockets on the loopback: a port nothing holds now, as a probe bound to port 0 is given.
     $probe = stream_socket_server('udp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND);
     $port = (int) substr((string) stream_socket_get_name($probe, false), strlen('127.0.0.1:'));
@@ -203,7 +273,9 @@ echo "discovery: the process\n";
     foreach (Addons::tools(McpServer::coreTools()) as $tool) {
         $tools[$tool['name']] = $tool;
     }
-    $check($code === 0 && ($row['name'] ?? null) === 'discovery' && ($row['version'] ?? null) === Process::VERSION && ($row['commands'] ?? null) === ['announce', 'listen']
+    $commands = (array) ($row['commands'] ?? []);
+    sort($commands);
+    $check($code === 0 && ($row['name'] ?? null) === 'discovery' && ($row['version'] ?? null) === Process::VERSION && $commands === ['announce', 'knock', 'listen']
         && ($row['mcp_tools'] ?? null) === ['aamio_addon_discovery_announce', 'aamio_addon_discovery_listen'] && ($tools['aamio_addon_discovery_listen']['annotations']['readOnlyHint'] ?? null) === true
         && ($tools['aamio_addon_discovery_announce']['annotations']['readOnlyHint'] ?? null) === false, 'the core lists discovery from its manifest and offers its two tools', $out);
     $probe = stream_socket_server('udp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND);

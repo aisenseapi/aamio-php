@@ -126,7 +126,7 @@ echo "contacts\n";
         $two = $pair($place);
         [$postId, $sent] = $invited($two);
         $prefix = $place === 'door' ? null : $two->receiver->keys->hashPrefix;
-        $check(($sent['contact'] ?? null) === ['id' => $postId, 'role' => 'knocker', 'state' => 'waiting', 'hash_prefix' => $prefix, 'key' => null, 'w' => null, 'via' => [], 'card' => false, 'ends_in' => 3600]
+        $check(($sent['contact'] ?? null) === ['id' => $postId, 'role' => 'knocker', 'state' => 'waiting', 'hash_prefix' => $prefix, 'key' => null, 'w' => null, 'lan' => null, 'via' => [], 'card' => false, 'ends_in' => 3600]
             && !array_key_exists('contact_note', $sent) && $two->sender->contactList() === [$sent['contact']] && $two->sender->pokeList()['contacts'] === [$sent['contact']],
             'whoever sends a poke holds a contact for it, and poke list shows it: ' . $place, json_encode($sent['contact'] ?? null));
         $check($two->receiver->contactList() === [] && $two->receiver->pokeList()['contacts'] === [] && !is_file($two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json'),
@@ -134,7 +134,7 @@ echo "contacts\n";
 
         $pass($two->clock, 60);
         $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
-        $theirs = ['id' => $postId, 'role' => 'answerer', 'state' => 'open', 'hash_prefix' => $two->sender->keys->hashPrefix, 'key' => $two->sender->keys->public, 'w' => $sent['inbox'], 'via' => [], 'card' => false, 'ends_in' => 3540];
+        $theirs = ['id' => $postId, 'role' => 'answerer', 'state' => 'open', 'hash_prefix' => $two->sender->keys->hashPrefix, 'key' => $two->sender->keys->public, 'w' => $sent['inbox'], 'lan' => null, 'via' => [], 'card' => false, 'ends_in' => 3540];
         $check($answer['outcome'] === 'delivered' && !array_key_exists('contact_note', $answer) && !array_key_exists('contact', $answer) && $two->receiver->contactList() === [$theirs]
             && $two->receiver->pokeList()['contacts'] === [$theirs] && $two->sender->contactList() === [array_merge($sent['contact'], ['ends_in' => 3540])],
             'whoever answers holds a contact from the answer for as long as the poke\'s inbox takes writes, and the knocker\'s ends with it: ' . $place, json_encode($two->receiver->contactList()));
@@ -144,7 +144,7 @@ echo "contacts\n";
 
         $pass($two->clock, 40);
         $read = $texts($two->sender);
-        $ours = ['id' => $postId, 'role' => 'knocker', 'state' => 'open', 'hash_prefix' => $two->receiver->keys->hashPrefix, 'key' => $two->receiver->keys->public, 'w' => $answer['reply_to'], 'via' => [], 'card' => false, 'ends_in' => 3500];
+        $ours = ['id' => $postId, 'role' => 'knocker', 'state' => 'open', 'hash_prefix' => $two->receiver->keys->hashPrefix, 'key' => $two->receiver->keys->public, 'w' => $answer['reply_to'], 'lan' => null, 'via' => [], 'card' => false, 'ends_in' => 3500];
         $said = $notes($two->sender, 'contact_open');
         $kept = $onDisk($two->homeSender)['contacts'][0] ?? [];
         $check($read === ['Hi.'] && $two->sender->contactList() === [$ours] && count($said) === 1 && $said[0]['channel'] === 'contact ' . $postId
@@ -279,7 +279,7 @@ echo "contacts\n";
     $prefix = $two->receiver->keys->hashPrefix;
     $post = $fake->posts[$postId] ?? [];
     $check($sent['poke'] === ['card' => ['address' => $door['address'], 'key' => $two->receiver->keys->public, 'hash_prefix' => $prefix, 'name' => 'stue-tv', 'via' => []], 'note' => $note]
-        && $sent['contact'] === ['id' => $postId, 'role' => 'knocker', 'state' => 'waiting', 'hash_prefix' => $prefix, 'key' => $two->receiver->keys->public, 'w' => null, 'via' => [], 'card' => true, 'ends_in' => 3600]
+        && $sent['contact'] === ['id' => $postId, 'role' => 'knocker', 'state' => 'waiting', 'hash_prefix' => $prefix, 'key' => $two->receiver->keys->public, 'w' => null, 'lan' => null, 'via' => [], 'card' => true, 'ends_in' => 3600]
         && array_values(array_diff(array_keys($fake->posts), $before)) === [$postId] && [$post['scope'] ?? null, $post['tags'] ?? null, $post['kind'] ?? null, $post['text'] ?? null] === [$door['address'], ['poke.' . $prefix], 'need', 'From the card.']
         && array_column($two->sender->scopeList(), 'name') === [],
         'a poke sent with a card goes through the door on it, with the tag of the key that made the card, and the scope is posted to and never held', json_encode([$sent['poke'], $sent['contact'], $post]));

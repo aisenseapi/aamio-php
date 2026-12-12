@@ -80,7 +80,10 @@ final class TransportService
         return $this->state ??= new CarryState($this->runtime->keys, $this->config->statePath());
     }
 
-    /** Whether some partner in the address book is bound to a transport; transport_config_unreadable when that cannot be known. */
+    /**
+     * Whether some partner in the address book is bound to a transport, or a live contact is reached on the local
+     * network; transport_config_unreadable when that cannot be known.
+     */
     public function bound(): bool
     {
         foreach (array_keys($this->config->bindings()) as $key) {
@@ -89,7 +92,30 @@ final class TransportService
             }
         }
 
-        return false;
+        return $this->contactRoutes() !== [] && $this->lanTransport() !== null;
+    }
+
+    /**
+     * @return array<string, string> b64url key => lan:IP:PORT for each live contact reached on the local network, as the
+     * runtime last held its contacts: never a binding, and each only while its contact lives (step 4 of first contact)
+     */
+    public function contactRoutes(): array
+    {
+        return $this->runtime->lanRoutesNow();
+    }
+
+    /** The enabled transport whose medium is lan, the one a contact on the local network is reached over, or null. */
+    public function lanTransport(): ?string
+    {
+        $manifests = $this->manifests();
+        ksort($manifests, SORT_STRING);
+        foreach ($manifests as $name => $manifest) {
+            if ($manifest->medium === 'lan') {
+                return (string) $name;
+            }
+        }
+
+        return null;
     }
 
     /** Whether something came over a transport and waits for a read, whatever is bound now: an unbind leaves it to be read. */
@@ -112,31 +138,62 @@ final class TransportService
                 }
             }
         }
+        $lan = $this->contactRoutes() !== [] ? $this->lanTransport() : null;
+        if ($lan !== null && !in_array($lan, $names, true)) {
+            $names[] = $lan;
+        }
 
         return $names;
     }
 
-    /** @return list<string> the keys a transport takes messages from: partners in the address book bound to it, and no one who has left the book */
+    /**
+     * @return list<string> the keys a transport takes messages from: partners in the address book bound to it, and no
+     * one who has left the book; and for the one that carries lan, the live contacts reached on the local network, while
+     * they live
+     */
     public function knownFor(string $transport): array
     {
         $keys = [];
         foreach ($this->config->bindings() as $key => $routes) {
             if ($this->runtime->partnerByKey((string) $key) !== null && array_filter($routes, static fn (array $route): bool => $route['transport'] === $transport) !== []) {
-                $keys[] = Codec::unb64url((string) $key);
+                $keys[] = (string) $key;
+            }
+        }
+        if ($transport === $this->lanTransport()) {
+            foreach (array_keys($this->contactRoutes()) as $key) {
+                if (!in_array((string) $key, $keys, true)) {
+                    $keys[] = (string) $key;
+                }
             }
         }
 
-        return $keys;
+        return array_map(static fn (string $key): string => Codec::unb64url($key), $keys);
     }
 
     public function routeOf(string $pk): ?array
     {
-        return $this->config->routes(Codec::b64url($pk))[0] ?? null;
+        $routes = $this->config->routes(Codec::b64url($pk));
+        if ($routes !== []) {
+            return $routes[0];
+        }
+        if (array_key_exists(Codec::b64url($pk), $this->contactRoutes())) {
+            $lan = $this->lanTransport();
+            if ($lan !== null) {
+                return ['transport' => $lan, 'profile' => Transports::DEFAULT_PROFILE, 'contact' => true];
+            }
+        }
+
+        return null;
     }
 
     public function profileFor(string $pk): array
     {
         $route = $this->routeOf($pk);
+        if ($route !== null && ($route['contact'] ?? null) === true) {
+            // A contact's messages go sealed to its key, as the built-in profile seals them, whatever a profile kept here
+            // under that name says: a first answer is sealed to the key that knocked, never readable on the way.
+            return Transports::checked(Transports::profileRecord(Transports::DEFAULT_PROFILE));
+        }
 
         return Transports::checked($this->config->profile($route['profile'] ?? Transports::DEFAULT_PROFILE));
     }
@@ -234,21 +291,41 @@ final class TransportService
      */
     private function addressesFor(string $name, ?array $addresses = null): array
     {
-        // Only for the partners bound to it: a hint left behind for one no longer bound, or no longer in the address book, is never used.
-        $bound = array_flip(array_map(static fn (string $pk): string => Codec::b64url($pk), $this->knownFor($name)));
+        // Only for the partners bound to it: a hint left behind for one no longer bound, or no longer in the address book, is
+        // never used, nor one for a key that is now only a contact, which took the place of where the contact is reached
+        // (a review of 12 December 2026).
+        $bound = [];
+        foreach ($this->config->bindings() as $key => $routes) {
+            if ($this->runtime->partnerByKey((string) $key) !== null && array_filter($routes, static fn (array $route): bool => $route['transport'] === $name) !== []) {
+                $bound[(string) $key] = true;
+            }
+        }
         $found = [];
         foreach ($addresses ?? $this->config->addresses() as $key => $by) {
             if (isset($by[$name]) && isset($bound[(string) $key])) {
                 $found[bin2hex(Codec::unb64url((string) $key))] = $by[$name]['address'];
             }
         }
+        if ($name === $this->lanTransport()) {
+            // Where a live contact is reached, from the poke it came over or the answer to it: the place of this
+            // conversation, also for a partner, whose older hint it goes before while the contact lives.
+            foreach ($this->contactRoutes() as $key => $address) {
+                $found[bin2hex(Codec::unb64url((string) $key))] = $address;
+            }
+        }
 
         return $found;
     }
 
-    /** A fresh envelope from the partner came from $address: kept, so the next owner of the home asks there first. */
+    /**
+     * A fresh envelope from the partner came from $address: kept, so the next owner of the home asks there first. Never
+     * for a contact that is no partner: when it is over, nothing is left of it, its address neither.
+     */
     private function heardFrom(string $name, string $pk, string $address): void
     {
+        if ($this->runtime->partnerByKey(Codec::b64url($pk)) === null) {
+            return;
+        }
         try {
             $this->config->setAddress(Codec::b64url($pk), $name, $address, 'heard', time());
         } catch (\RuntimeException $error) {

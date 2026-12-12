@@ -141,6 +141,21 @@ final class Datagrams
         return self::CARD_MAGIC . $card . "\n" . $proof;
     }
 
+    public const KNOCK_MAGIC = "AK1\n";
+    // A knock is a poke on the local network, made and signed by the core (aamio poke send --over lan): this add-on
+    // carries it as it is and checks nothing in it but its start, its size and that it is text.
+    public const KNOCK_MOST = 2048;
+
+    /** A datagram that carries a knock, as text, or null for one that does not. */
+    public static function knockOf(string $data): ?string
+    {
+        if (!str_starts_with($data, self::KNOCK_MAGIC) || strlen($data) > self::KNOCK_MOST || preg_match('//u', $data) !== 1) {
+            return null;
+        }
+
+        return $data;
+    }
+
     /**
      * [card, proof] from a datagram that carries a card, or null for one that does not.
      *
@@ -162,7 +177,8 @@ final class Datagrams
 
     /**
      * $data to $host:$port, $repeat times with $interval seconds between: how many went. From $source when it is given,
-     * an address of this machine. Sent without a receipt: a RuntimeException when the system would not send one whole.
+     * an address of this machine. Sent without a receipt: NotAllSent when the system would not send one whole, with how
+     * many went before it, since one that went may be heard.
      */
     public static function send(string $data, string $host, int $port, ?string $source = null, bool $broadcast = false, int $repeat = 1, int $interval = 1, ?callable $sleep = null): int
     {
@@ -177,7 +193,7 @@ final class Datagrams
         $errstr = '';
         $socket = @stream_socket_client('udp://' . $host . ':' . $port, $errno, $errstr, 5, STREAM_CLIENT_CONNECT, stream_context_create(['socket' => $options]));
         if ($socket === false) {
-            throw new \RuntimeException($errstr !== '' ? $errstr : 'error ' . $errno);
+            throw new NotAllSent($errstr !== '' ? $errstr : 'error ' . $errno, 0);
         }
         $sent = 0;
         try {
@@ -187,7 +203,7 @@ final class Datagrams
                 }
                 $written = @fwrite($socket, $data);
                 if ($written !== strlen($data)) {
-                    throw new \RuntimeException('the whole datagram was not sent');
+                    throw new NotAllSent('the whole datagram was not sent', $sent);
                 }
                 $sent++;
             }
