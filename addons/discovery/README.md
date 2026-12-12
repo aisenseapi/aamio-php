@@ -50,9 +50,9 @@ and `--proof`, to a core that knocks on a signed card.
 
 Only numeric private, loopback and link-local IPv4 addresses are used: never a name to resolve, `0.0.0.0`, a multicast
 or a public address. A listening is bound to one address of this machine and its port, 47475 unless `--port` says
-otherwise, and never shared with another program, so two listeners on one machine cannot divide what comes. PHP on
-Windows is the exception: it lets a second listener share the port whatever it is asked, so there give each listener
-on one machine a port of its own with `--port`.
+otherwise. aamio-python's and the Node runtime's add-on keep the port to themselves, so two listeners on one machine
+cannot divide what comes. PHP cannot: it binds a UDP socket so that another one can share its port whatever it is
+asked, as seen on Windows and in WSL. Give each listener on one machine a port of its own with `--port`.
 
 `--broadcast` is this machine's address on the network with the network's prefix, as `192.168.1.20/24`. The datagram
 goes to that network's broadcast address, and a listening hears what is sent there as well. The broadcast address is

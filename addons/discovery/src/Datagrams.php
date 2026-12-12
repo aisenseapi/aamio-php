@@ -14,7 +14,9 @@ namespace Aamio\Discovery;
  *
  * Only private, loopback and link-local IPv4 addresses are used, given as numbers: never a name to resolve, the
  * wildcard, a multicast or a public address. A listening socket is bound to one address and its port, never to all of
- * them, and PHP is asked not to share it with another program. Where the system hands a broadcast only to a socket
+ * them. PHP is asked not to share it with another program, and shares it all the same: so_reuseaddr false changed
+ * nothing on Windows with PHP 8.5, nor in WSL with PHP 8.1, so each listener on one machine needs a port of its own,
+ * as the README says. Where the system hands a broadcast only to a socket
  * bound to the broadcast address, as Linux and macOS do, a second socket is bound there; Windows hands it to the one
  * bound to the machine's own address, and refuses a bind to a broadcast address. PHP's own stream sockets do it all,
  * with no extension beyond the ones aamio needs.

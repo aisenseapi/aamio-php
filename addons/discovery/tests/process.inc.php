@@ -171,16 +171,10 @@ echo "discovery: the process\n";
     $probe = stream_socket_server('udp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND);
     $port = (int) substr((string) stream_socket_get_name($probe, false), strlen('127.0.0.1:'));
     fclose($probe);
-    // A second listener cannot share the port: one bound here holds it while the process asks for it. PHP on Windows sets
-    // SO_REUSEADDR on a UDP socket whatever it is asked, so there two can share a port, and the README says so.
-    if (PHP_OS_FAMILY === 'Windows') {
-        echo "  skip  one listener alone on a port: PHP on Windows lets a second one share it\n";
-    } else {
-        $holder = stream_socket_server('udp://127.0.0.1:' . $port, $errno, $errstr, STREAM_SERVER_BIND, stream_context_create(['socket' => ['so_reuseaddr' => false]]));
-        $second = Process::handle($request('command', 'listen', ['bind' => '127.0.0.1', 'port' => (string) $port, 'seconds' => '1']), ['clock' => static fn (): int => $now]);
-        fclose($holder);
-        $check($second['exit_code'] === 5 && $second['result']['reason'] === 'cannot_listen', 'the port is held by one listener alone', json_encode($second['result']));
-    }
+    // A second listener cannot share the port in aamio-python and the Node runtime. PHP binds a UDP socket so that a second
+    // one can share its port whatever it is asked: so_reuseaddr false changed nothing on Windows with PHP 8.5, nor in WSL
+    // with PHP 8.1 (12 December 2026). The README says to give each listener on one machine a port of its own.
+    echo "  skip  one listener alone on a port: PHP lets a second one share it\n";
     // A child sends a datagram that is too large and the card half a second after it starts, while this process listens.
     $sender = $root . DIRECTORY_SEPARATOR . 'discovery-sender.php';
     file_put_contents($sender, '<?php require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . '; usleep(500000); '

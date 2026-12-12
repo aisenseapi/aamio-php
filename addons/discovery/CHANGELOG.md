@@ -11,6 +11,7 @@ Every entry says what changed for somebody using it.
   address with the network's prefix), and `listen` hears the cards others send for 10 seconds, or 1 to 60, each with
   what its proof says of it and, to a core that knocks on a signed card, how whoever made it is knocked on. On contract
   2 of aamio's add-ons, with the MCP tools `aamio_addon_discovery_announce` and `aamio_addon_discovery_listen`. Only
-  numeric private, loopback and link-local IPv4, a listening bound to one address and never shared, and the broadcast
-  address always the one the prefix gives. The card is the one aamio-earshot and aamio-qrcast carry, held to the same
-  vectors, and the datagrams are the ones aamio-python's and the Node runtime's aamio-discovery send and hear.
+  numeric private, loopback and link-local IPv4, a listening bound to one address, and the broadcast address always
+  the one the prefix gives. PHP lets a second listener share a UDP port whatever it is asked, so each listener on one
+  machine needs a port of its own. The card is the one aamio-earshot and aamio-qrcast carry, held to the same vectors,
+  and the datagrams are the ones aamio-python's and the Node runtime's aamio-discovery send and hear.
