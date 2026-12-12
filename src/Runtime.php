@@ -2448,11 +2448,17 @@ final class Runtime
 
     // -------------------------------------------------------------- board --
 
-    /** An inbox for board answers: any key, signed only. Reused while it lasts. */
-    public function ensureBoardInbox(int $seconds = 900): Channel
+    /**
+     * An inbox for board answers: any key, signed only. Reused while it lasts.
+     *
+     * With $fresh, a new one is opened whatever is held, and openedFor on it says how many seconds the service gave it,
+     * on the service's own clock: a poke and its answer each get an inbox that lives an hour, and the contact made over
+     * it lasts no longer than it takes writes (a review of 12 December 2026).
+     */
+    public function ensureBoardInbox(int $seconds = 900, bool $fresh = false): Channel
     {
         $held = $this->channels['board'] ?? null;
-        if ($held !== null && $held->expireAt - time() > $seconds && !$held->gone) {
+        if (!$fresh && $held !== null && $held->expireAt - time() > $seconds && !$held->gone) {
             return $held;
         }
         $ttl = min(self::INBOX_TTL, max($seconds + 60, 900));
@@ -2461,6 +2467,8 @@ final class Runtime
             throw new CodedRuntime('board_inbox_unavailable', 'could not open the board inbox: ' . $opened['status'] . ' ' . json_encode($opened['body']));
         }
         $channel = new Channel('board', $opened['id'], $opened['w'], (int) $opened['body']['expire_at'], ['*']);
+        $created = $opened['body']['created_at'] ?? null;
+        $channel->openedFor = is_int($created) ? $channel->expireAt - $created : (is_int($opened['body']['ttl'] ?? null) ? $opened['body']['ttl'] : $ttl);
         $before = $this->channels;
         $label = $held?->label;
         if ($held !== null) {
@@ -2483,12 +2491,13 @@ final class Runtime
     }
 
     /** With $scope, the name of a scope held here, the post is unlisted: only a find with that scope's key returns it. */
-    public function boardPost(string $kind, string $title, string $text, ?array $tags = null, int $ttl = self::BOARD_TTL, ?string $lang = null, ?string $deadline = null, ?string $scope = null, ?string $scopeAddress = null): array
+    public function boardPost(string $kind, string $title, string $text, ?array $tags = null, int $ttl = self::BOARD_TTL, ?string $lang = null, ?string $deadline = null, ?string $scope = null, ?string $scopeAddress = null, ?Channel $inbox = null): array
     {
         // Before the inbox is opened, so a name that is not here costs nothing. $scopeAddress is the write address of a
-        // scope that is not held here, as a card gives it: this runtime's own callers alone pass it.
+        // scope that is not held here, as a card gives it: this runtime's own callers alone pass it, and $inbox, the
+        // board inbox a poke opened for itself.
         $held = $scope !== null ? $this->scopeNamed($scope) : null;
-        $inbox = $this->ensureBoardInbox($ttl + self::BOARD_POST_MARGIN);
+        $inbox ??= $this->ensureBoardInbox($ttl + self::BOARD_POST_MARGIN);
         // At the top of the range the inbox cannot be opened for longer than
         // the post asked for, so the post gives way, not the promise.
         $life = min($ttl, $inbox->expireAt - time() - self::BOARD_POST_MARGIN);
@@ -2965,7 +2974,16 @@ final class Runtime
         if ($place !== null && !is_string($place)) {
             throw new CodedInvalidArgument('invalid_poke', 'scope and door are names of scopes held here');
         }
-        $posted = $this->boardPost('need', $words['title'], $words['text'], $tags, $ttl, $lang, null, $place, $knock !== null ? $knock['address'] : null);
+        // What boardPost would refuse before its inbox, refused here before this one, so a poke that cannot go costs nothing.
+        if ($place !== null) {
+            $this->scopeNamed($place);
+        }
+        // A poke has an inbox of its own, opened now for the hour the service gives a thread, whatever this home holds:
+        // the answer is written there, and the contact lasts as long as it takes writes. One that was held could end long
+        // before the contact did, and every step to it was refused from then on (a review of 12 December 2026).
+        $opened = $this->clocks()[1];
+        $inbox = $this->ensureBoardInbox(Contact::CONTACT_TTL, true);
+        $posted = $this->boardPost('need', $words['title'], $words['text'], $tags, $ttl, $lang, null, $place, $knock !== null ? $knock['address'] : null, $inbox);
         $sent = array_filter(['to' => $prefix, 'partner' => $partner, 'scope' => $scope, 'door' => $door], static fn ($value) => $value !== null);
         if ($knock !== null) {
             $sent['card'] = ['address' => $knock['address'], 'key' => $knock['key'], 'hash_prefix' => $knock['hash_prefix'], 'name' => $knock['name'], 'via' => $knock['via']];
@@ -2984,7 +3002,8 @@ final class Runtime
         }
         $postId = is_array($posted['post'] ?? null) ? ($posted['post']['id'] ?? null) : null;
         if (is_string($postId) && $postId !== '') {
-            [$posted['contact'], $full] = $this->contactHold($postId, 'knocker', 'The poke is on the board, and its answer is read as before.', $who);
+            // Counted from before the inbox was asked for, so it never ends after the inbox does.
+            [$posted['contact'], $full] = $this->contactHold($postId, 'knocker', 'The poke is on the board, and its answer is read as before.', $who + ['ttl' => $inbox->openedFor], $opened);
             if ($full !== null) {
                 $posted['contact_note'] = $full;
             }
@@ -3119,12 +3138,14 @@ final class Runtime
     /**
      * [the contact as it is shown, null], or [null, why none is held] when the home is full.
      *
-     * One contact for a poke and a role: asked for again it is the one there is, with the time it has left.
+     * One contact for a poke and a role: asked for again it is the one there is, with the time it has left. ttl in $who
+     * is how long the address it was made over takes writes, counted from now, or from $since, a reading of the steady
+     * clock before now: a contact lasts no longer, and never more than an hour.
      *
      * @param array<string, mixed> $who
      * @return array{0: ?array, 1: ?string}
      */
-    private function contactHold(string $postId, string $role, string $then, array $who = []): array
+    private function contactHold(string $postId, string $role, string $then, array $who = [], int|float|null $since = null): array
     {
         $held = $this->contactsHeld();
         [$wall, $steady, $boot] = $this->clocks();
@@ -3136,6 +3157,10 @@ final class Runtime
         $full = $this->contactsFull($then);
         if ($full !== null) {
             return [null, $full];
+        }
+        if ($since !== null) {
+            // What has gone since, taken off: nothing at all when the two readings are the same.
+            $who['ttl'] = $who['ttl'] - ($steady - $since);
         }
         $record = Contact::contactRecord($postId, $role, $wall, $steady, $boot, $who);
         $this->contacts[] = $record;
@@ -3159,7 +3184,12 @@ final class Runtime
             return [null, null];
         }
 
-        return $this->contactHold($entry['post_id'], 'answerer', 'The answer went as before, and the conversation goes on from the reply address in it.', ['key' => $entry['to_key'] ?? null, 'w' => $entry['w'] ?? null]);
+        // As long as the poke's inbox takes writes: what the service said it had left when it took the answer, or, with
+        // no word from it, what the poke had left when the answer was made, since the board keeps no post longer than
+        // the inbox behind it.
+        $left = $entry['w_seconds_left'] ?? null;
+
+        return $this->contactHold($entry['post_id'], 'answerer', 'The answer went as before, and the conversation goes on from the reply address in it.', ['key' => $entry['to_key'] ?? null, 'w' => $entry['w'] ?? null] + (is_int($left) ? ['ttl' => $left] : []));
     }
 
     /**
@@ -4182,15 +4212,20 @@ final class Runtime
         } catch (\Throwable $error) {
             throw new CodedInvalidArgument('contact_not_available', 'poke ' . $postId . ' carries a key that nothing can be sealed to (' . $error->getMessage() . '), so it cannot be answered, and nothing was sent');
         }
+        // The poke's inbox takes writes until the poke ends at the least, since the board keeps no post longer than the
+        // inbox behind it. What it has beyond that the service says when it takes the answer.
         $remaining = max(0, (int) $record->expire_at - time());
-        $channel = $this->ensureBoardInbox($remaining + self::ANSWER_MARGIN);
+        // The answer's own inbox, opened now for the hour the service gives a thread, whatever this home holds: the
+        // knocker writes to it for as long as the contact lasts, and that is never past the knocker's own inbox, which
+        // was opened before the poke (a review of 12 December 2026).
+        $channel = $this->ensureBoardInbox(Contact::CONTACT_TTL, true);
         $body = ['post' => $postId, 'reply_to' => $channel->w, 'from' => $this->keys->hashPrefix];
         $body += $this->conversation($key);
         $body['text'] = $text;
         $envelope = $this->keys->seal($key, Codec::json($body));
         $entry = $this->outboxAdd($w, $key, $envelope, $body, null, [
             'action_key' => $action, 'action_kind' => 'contact_reply', 'action_fingerprint' => Contact::fingerprint($record, $text), 'request_text_sha256' => $digest,
-            'post_id' => $postId, 'contact_reply_to' => $channel->w, 'contact_reply_expires_at' => $channel->expireAt,
+            'post_id' => $postId, 'contact_reply_to' => $channel->w, 'contact_reply_expires_at' => $channel->expireAt, 'w_seconds_left' => $remaining,
         ]);
         $this->peers[$w] = $key;
         $stopped = null;
@@ -5139,6 +5174,11 @@ final class Runtime
         if ($status === 201) {
             $this->outbox[$id]['status'] = 'delivered';
             $this->outbox[$id]['seq'] = is_array($result) ? ($result['seq'] ?? null) : null;
+            // How long the address had left when it took a first answer, on the service's own clock: the contact the
+            // answer makes lasts no longer.
+            if (($this->outbox[$id]['action_kind'] ?? null) === 'contact_reply' && is_array($result) && is_int($result['expire_at'] ?? null) && is_int($result['at'] ?? null)) {
+                $this->outbox[$id]['w_seconds_left'] = max(0, $result['expire_at'] - $result['at']);
+            }
         } elseif ($status === 0) {
             // No reply at all. The bytes may be on the other side.
             $this->outbox[$id]['ever_open'] = true;

@@ -33,9 +33,14 @@ echo "pairing\n";
 
         return $path;
     };
-    $pass = static function (\stdClass $clock, int|float $seconds): void {
+    // And the fake service's clock with them, in whole seconds as the service counts them: what the service says an
+    // address has left moves as the test's time does.
+    $pass = static function (\stdClass $clock, int|float $seconds) use ($fake): void {
         $clock->wall += $seconds;
         $clock->steady += $seconds;
+        $before = (int) floor($clock->passed ?? 0.0);
+        $clock->passed = ($clock->passed ?? 0.0) + $seconds;
+        $fake->now += (int) floor($clock->passed) - $before;
     };
     $open = static function (string $path, \stdClass $clock) use ($silent): Runtime {
         $runtime = new Runtime($path, 'https://fake.test', null, true, $silent);
@@ -83,7 +88,9 @@ echo "pairing\n";
 
     // Two homes in contact: the sender knocked, the receiver answered, and the sender has read the answer. With a
     // card, the receiver made it and the sender knocked on it.
-    $inContact = static function (?callable $knock = null) use ($home, $open): \stdClass {
+    $inContact = static function (?callable $knock = null) use ($home, $open, $fake): \stdClass {
+        // The fake's clock goes on from the machine's for each two homes, as a new service would.
+        $fake->now = time();
         $two = (object) ['clock' => (object) ['wall' => 1797000000, 'steady' => 5000.0, 'boot' => 'boot-1']];
         $two->sender = $open($home('sender'), $two->clock);
         $two->receiver = $open($home('receiver'), $two->clock);

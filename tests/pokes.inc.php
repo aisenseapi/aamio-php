@@ -182,7 +182,10 @@ echo "pokes\n";
     }
     $noText = $refusal(static fn () => $sender->pokeSend($prefix, null, null, null, 5));
     $check($wrong === [] && $code($noText) === 'invalid_poke' && count($fake->posts) === $before, 'a poke that names nobody, two ways at once or no words posts nothing and says what to give', implode('; ', $wrong));
-    $check($code($refusal(static fn () => $sender->pokeSend($prefix, 'nowhere'))) === 'unknown_scope' && $sender->pokeSend('00000000')['poke'] === ['to' => '00000000', 'note' => $note], 'a scope that is not held is said, and a prefix nobody here is known by is poked all the same');
+    $threads = count($fake->threads);
+    $nowhere = [$code($refusal(static fn () => $sender->pokeSend($prefix, 'nowhere'))), $code($refusal(static fn () => $sender->pokeSend(null, null, 'nowhere')))];
+    $check($nowhere === ['unknown_scope', 'unknown_scope'] && count($fake->threads) === $threads, 'a scope or a door that is not held is said, before an inbox is opened for it', json_encode($nowhere));
+    $check($sender->pokeSend('00000000')['poke'] === ['to' => '00000000', 'note' => $note], 'a prefix nobody here is known by is poked all the same');
 
     // ------------------------------------------------------------------------------- the one first answer, by place
     foreach (['open', 'scope', 'door'] as $place) {

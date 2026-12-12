@@ -38,10 +38,15 @@ echo "contacts\n";
     };
     // The three clocks a contact is held to, in the test's hands: the calendar clock, the steady clock and the name of
     // this start of the machine.
-    $newClock = static fn (?string $boot = 'boot-1'): \stdClass => (object) ['wall' => 1797000000, 'steady' => 5000.0, 'boot' => $boot];
-    $pass = static function (\stdClass $clock, int|float $seconds): void {
+    $newClock = static fn (?string $boot = 'boot-1'): \stdClass => (object) ['wall' => 1797000000, 'steady' => 5000.0, 'boot' => $boot, 'passed' => 0.0];
+    // And the fake service's clock with them, in whole seconds as the service counts them: what the service says an
+    // address has left moves as the test's time does.
+    $pass = static function (\stdClass $clock, int|float $seconds) use ($fake): void {
         $clock->wall += $seconds;
         $clock->steady += $seconds;
+        $before = (int) floor($clock->passed);
+        $clock->passed += $seconds;
+        $fake->now += (int) floor($clock->passed) - $before;
     };
     $open = static function (string $path, \stdClass $clock) use (&$opened, $silent): Runtime {
         $runtime = new Runtime($path, 'https://fake.test', null, true, $silent);
@@ -74,7 +79,9 @@ echo "contacts\n";
     };
 
     // Two homes, a sender and a receiver, with the clocks in the test's hands, and where the poke goes.
-    $pair = static function (string $place = 'open', ?string $boot = 'boot-1', bool $partners = false) use ($home, $open, $newClock): \stdClass {
+    $pair = static function (string $place = 'open', ?string $boot = 'boot-1', bool $partners = false) use ($home, $open, $newClock, $fake): \stdClass {
+        // The fake's clock goes on from the machine's for each two homes, as a new service would.
+        $fake->now = time();
         $two = (object) ['clock' => $newClock($boot), 'homeSender' => $home('sender'), 'homeReceiver' => $home('receiver')];
         $two->sender = $open($two->homeSender, $two->clock);
         $two->receiver = $open($two->homeReceiver, $two->clock);
@@ -127,10 +134,13 @@ echo "contacts\n";
 
         $pass($two->clock, 60);
         $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
-        $theirs = ['id' => $postId, 'role' => 'answerer', 'state' => 'open', 'hash_prefix' => $two->sender->keys->hashPrefix, 'key' => $two->sender->keys->public, 'w' => $sent['inbox'], 'via' => [], 'card' => false, 'ends_in' => 3600];
+        $theirs = ['id' => $postId, 'role' => 'answerer', 'state' => 'open', 'hash_prefix' => $two->sender->keys->hashPrefix, 'key' => $two->sender->keys->public, 'w' => $sent['inbox'], 'via' => [], 'card' => false, 'ends_in' => 3540];
         $check($answer['outcome'] === 'delivered' && !array_key_exists('contact_note', $answer) && !array_key_exists('contact', $answer) && $two->receiver->contactList() === [$theirs]
             && $two->receiver->pokeList()['contacts'] === [$theirs] && $two->sender->contactList() === [array_merge($sent['contact'], ['ends_in' => 3540])],
-            'whoever answers holds a contact from the answer, its hour counted from then, and the knocker\'s from the poke: ' . $place, json_encode($two->receiver->contactList()));
+            'whoever answers holds a contact from the answer for as long as the poke\'s inbox takes writes, and the knocker\'s ends with it: ' . $place, json_encode($two->receiver->contactList()));
+        // Each was opened for the hour a thread can have: the poke's inbox with the poke, and the answer's with the answer.
+        $check($fake->threads[$sent['inbox']]['expire_at'] - $fake->threads[$sent['inbox']]['created_at'] === 3600 && $fake->threads[$answer['reply_to']]['expire_at'] === $fake->now + 3600,
+            'the poke and the answer each have an inbox opened for the hour: ' . $place);
 
         $pass($two->clock, 40);
         $read = $texts($two->sender);
@@ -152,11 +162,11 @@ echo "contacts\n";
             'another message from the same key opens nothing again, and the next process holds the contact as it was opened: ' . $place, json_encode([$more, $again, $after, $next]));
 
         $files = [];
-        foreach ([[$two->homeSender, 'knocker', $two->sender], [$two->homeReceiver, 'answerer', $two->receiver]] as [$path, $role, $runtime]) {
+        foreach ([[$two->homeSender, 'knocker', $two->sender, 3600], [$two->homeReceiver, 'answerer', $two->receiver, 3540]] as [$path, $role, $runtime, $ttl]) {
             $file = $onDisk($path);
             $one = $file['contacts'][0] ?? [];
             $files[] = array_keys($file) === ['version', 'contacts'] && $file['version'] === 1 && count($file['contacts']) === 1 && array_keys($one) === Contact::CONTACT_FIELDS
-                && [$one['id'], $one['role'], $one['boot'], $one['ttl']] === [$postId, $role, 'boot-1', 3600] && $runtime->partners === [] && !is_file($path . DIRECTORY_SEPARATOR . 'partners.json');
+                && [$one['id'], $one['role'], $one['boot'], $one['ttl']] === [$postId, $role, 'boot-1', $ttl] && $runtime->partners === [] && !is_file($path . DIRECTORY_SEPARATOR . 'partners.json');
         }
         $check($files === [true, true], 'each home writes its contact down in the fields and the order every runtime writes them, and no partner came of it: ' . $place);
     }
@@ -232,9 +242,13 @@ echo "contacts\n";
         $quiet = $quiet && !array_key_exists('contact_note', $two->receiver->pokeAnswer($postId, 'Hi.'));
     }
     $answer = $two->receiver->pokeAnswer($ninth, 'Hi.');
+    // Each answer is read from the inbox of its own poke.
     $posts = array_map(static fn (array $entry): mixed => $entry['body']['post'] ?? null, $two->sender->read());
-    $check($quiet && $answer['outcome'] === 'delivered' && ($answer['contact_note'] ?? null) === '8 contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in 3600 seconds. The answer went as before, and the conversation goes on from the reply address in it.'
-        && $ids($two->receiver->contactList()) === $all && $posts === array_merge($all, [$ninth]),
+    sort($posts);
+    $every = array_merge($all, [$ninth]);
+    sort($every);
+    $check($quiet && $answer['outcome'] === 'delivered' && ($answer['contact_note'] ?? null) === '8 contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in 3520 seconds. The answer went as before, and the conversation goes on from the reply address in it.'
+        && $ids($two->receiver->contactList()) === $all && $posts === $every,
         'whoever is knocked on answers all nine, as it always could: eight contacts, and the ninth answer says why it has none', json_encode($answer['contact_note'] ?? null));
     $two->receiver->scopeNew('door');
     $two->receiver->pokeDoor('door');
@@ -342,6 +356,64 @@ echo "contacts\n";
     $check($expect === ['prefix' => $two->receiver->keys->hashPrefix] && $read === 1 && count($said) === 1 && str_contains($said[0]['what'], 'it is signed by a key with another prefix than the one the poke was for')
         && $two->sender->contactList()[0]['state'] === 'waiting', 'a poke to a prefix expects a key with it: one with another prefix is handed over and is not the contact');
 
+    // ------------------------------------------------- a poke and its answer each have an inbox of their own for the hour
+    // A held board inbox with fifty minutes left was taken for the poke, and the contact outlived it by ten: every step
+    // to the knocker in those minutes was refused (a review of 12 December 2026).
+    $two = $pair();
+    $held = $two->sender->ensureBoardInbox(3000);
+    $heldFor = $fake->threads[$held->w]['expire_at'] - $fake->now;
+    $pass($two->clock, 60);
+    [$postId, $sent] = $invited($two);
+    $pass($two->clock, 10);
+    $other = $two->sender->pokeSend($two->receiver->keys->hashPrefix, null, null, null, 'And one more.');
+    $check($heldFor === 3060 && $sent['inbox'] !== $held->w && $fake->threads[$sent['inbox']]['expire_at'] === $fake->now - 10 + 3600 && $sent['contact']['ends_in'] === 3600
+        && $sent['inbox_expires_at'] === $fake->threads[$sent['inbox']]['expire_at'] && str_starts_with($held->label, 'board-')
+        && !in_array($other['inbox'], [$held->w, $sent['inbox']], true) && $other['contact']['ends_in'] === 3600,
+        'a poke has an inbox of its own for the hour, whatever the home holds, and the one held before is read until it ends', json_encode([$heldFor, $sent['contact']['ends_in'] ?? null, $other['contact']['ends_in'] ?? null]));
+
+    // Answered after 25 minutes, the contact of the one who answered had an hour from the answer, and its steps to the
+    // knocker were refused once the poke's inbox ended, half an hour before the contact did. And an inbox the answerer
+    // held was given as the reply address, which could end before the knocker's contact.
+    $two = $pair();
+    $held = $two->receiver->ensureBoardInbox(3000);
+    [$postId, $sent] = $invited($two);
+    $pass($two->clock, 1500);
+    $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
+    $theirs = $two->receiver->contactList();
+    $texts($two->sender);
+    $ours = $two->sender->contactList();
+    $entry = $two->receiver->outbox[$answer['message_id']] ?? [];
+    $now = $fake->now;
+    $replyEnds = $fake->threads[$answer['reply_to']]['expire_at'] ?? null;
+    $pokeEnds = $fake->threads[$sent['inbox']]['expire_at'];
+    $pass($two->clock, 2100);
+    $check($answer['outcome'] === 'delivered' && $answer['reply_to'] !== $held->w && $replyEnds === $now + 3600
+        && array_column($theirs, 'ends_in') === [2100] && $now + 2100 <= $pokeEnds
+        && array_column($ours, 'ends_in') === [2100] && ($ours[0]['state'] ?? null) === 'open' && ($ours[0]['w'] ?? null) === $answer['reply_to'] && $now + 2100 <= $replyEnds
+        && ($entry['w_seconds_left'] ?? null) === 2100 && $two->sender->contactList() === [] && $two->receiver->contactList() === [],
+        'whoever answers late is in contact only as long as the poke\'s inbox takes writes, the answer\'s inbox outlives the knocker\'s contact, and the two end together',
+        json_encode([$theirs, $ours, $entry['w_seconds_left'] ?? null]));
+
+    // A service that gives a thread less than the hour asked for is believed, and the contact is counted from what it
+    // said, from before the inbox was asked for.
+    $two = $pair();
+    $fake->mostTtl = 1800;
+    [$postId, $sent] = $invited($two);
+    $fake->mostTtl = null;
+    $inbox = $fake->threads[$sent['inbox']];
+    // Time that passes while the poke is posted is time the inbox has had.
+    $fake->beforeBoardPost = static function () use ($pass, $two): void {
+        $pass($two->clock, 5);
+    };
+    $slow = $two->sender->pokeSend($two->receiver->keys->hashPrefix, null, null, null, 'And one more.');
+    $fake->beforeBoardPost = null;
+    // A poke asked to live the hour goes with the one inbox it opened.
+    $threads = count($fake->threads);
+    $longest = $two->sender->pokeSend($two->receiver->keys->hashPrefix, null, null, null, 'The hour.', 3600);
+    $check($inbox['expire_at'] - $inbox['created_at'] === 1800 && $sent['contact']['ends_in'] === 1800 && $fake->posts[$postId]['expire_at'] <= $inbox['expire_at'] - 30
+        && $slow['contact']['ends_in'] === 3595 && count($fake->threads) === $threads + 1 && $longest['contact']['ends_in'] === 3600,
+        'a poke\'s contact lasts no longer than the inbox the service gave it, counted from before the inbox was asked for', json_encode([$sent['contact']['ends_in'], $slow['contact']['ends_in'], $longest['contact']['ends_in'], count($fake->threads) - $threads]));
+
     // ------------------------------------------------------------- the contact comes when the answer has left
     // An inbox that asks for more work than a tool call is given time for. The time is estimated from 17 bits.
     $two = $pair('scope');
@@ -356,8 +428,8 @@ echo "contacts\n";
     $retried = array_column($two->receiver->outboxRetry($stopped['message_id']), 'status');
     $held = array_map(static fn (array $one): array => [$one['id'], $one['role'], $one['key'], $one['w'], $one['ends_in']], $two->receiver->contactList());
     $check($stopped['outcome'] === 'never_sent' && !array_key_exists('contact_note', $stopped) && $none === [] && $file === false && $retried === ['delivered']
-        && $held === [[$postId, 'answerer', $two->sender->keys->public, $sent['inbox'], 3600]],
-        'an answer stopped at a gate is no contact, and the retry that sends it makes the contact the answer would have, counted from when it left', json_encode([$stopped['outcome'], $none, $retried, $held]));
+        && $held === [[$postId, 'answerer', $two->sender->keys->public, $sent['inbox'], 3480]],
+        'an answer stopped at a gate is no contact, and the retry that sends it makes the contact the answer would have, when it left, for as long as the poke\'s inbox takes writes then', json_encode([$stopped['outcome'], $none, $retried, $held]));
 
     $two = $pair();
     [$postId] = $invited($two);
@@ -374,8 +446,11 @@ echo "contacts\n";
     $first = array_column($two->receiver->contactList(), 'ends_in');
     $pass($two->clock, 100);
     $retried = array_column($two->receiver->outboxRetry($answer['message_id']), 'status');
-    $check($answer['outcome'] === 'unknown' && $first === [3600] && $retried === ['delivered'] && array_map(static fn (array $one): array => [$one['id'], $one['ends_in']], $two->receiver->contactList()) === [[$postId, 3500]]
-        && count($onDisk($two->homeReceiver)['contacts']) === 1, 'an answer whose own answer was lost may be with them, so they are in contact, and sent again it is the same contact and its hour does not begin again');
+    // With no word from the service on how long the poke's inbox has left, it has what the poke has at the least, as the
+    // machine's clock reads it: a second may have turned over since the poke.
+    $check($answer['outcome'] === 'unknown' && count($first) === 1 && in_array($first[0], [1799, 1800], true) && $retried === ['delivered']
+        && array_map(static fn (array $one): array => [$one['id'], $one['ends_in']], $two->receiver->contactList()) === [[$postId, $first[0] - 100]]
+        && count($onDisk($two->homeReceiver)['contacts']) === 1, 'an answer whose own answer was lost may be with them, so they are in contact for what the poke has left, and sent again it is the same contact and its time does not begin again', json_encode($first));
 
     // A first answer is sealed. What anyone could have written in the clear opens nothing, also through a door, where
     // whoever answers first is the contact.

@@ -78,6 +78,10 @@ final class FakeService
     /** What the next closes answer, one status each: 0 is no answer at all. Empty, a close deletes the thread. */
     public array $closing = [];
     public int $now;
+    /** The most seconds the fake gives a thread, as a service may give less than it is asked for: null for what is asked. */
+    public ?int $mostTtl = null;
+    /** Called before a board post is taken, as time that passes while a post is on its way. */
+    public ?\Closure $beforeBoardPost = null;
     private int $seq = 0;
 
     public function __construct()
@@ -134,7 +138,7 @@ final class FakeService
             $w = $m[1];
             $sub = $m[2] ?? '';
             if ($method === 'PUT') {
-                $this->threads[$w] = ['id' => $headers['X-Read'], 'created_at' => $this->now, 'expire_at' => $this->now + (int) ($headers['X-TTL'] ?? 600), 'allow' => isset($headers['X-Allow']) && $headers['X-Allow'] !== '' ? explode(',', $headers['X-Allow']) : [], 'messages' => [], 'gate' => $json['gate'] ?? []];
+                $this->threads[$w] = ['id' => $headers['X-Read'], 'created_at' => $this->now, 'expire_at' => $this->now + min((int) ($headers['X-TTL'] ?? 600), $this->mostTtl ?? PHP_INT_MAX), 'allow' => isset($headers['X-Allow']) && $headers['X-Allow'] !== '' ? explode(',', $headers['X-Allow']) : [], 'messages' => [], 'gate' => $json['gate'] ?? []];
                 // Each thread an instance of its own, as the service names it (aamio_thread_instance).
                 if (!$this->noInstance) {
                     $this->threads[$w]['instance'] = bin2hex(random_bytes(8));
@@ -179,7 +183,7 @@ final class FakeService
                     return [403, ['error' => 'not among the allowed keys', 'fix' => 'ask for the address the owner names you on'], []];
                 }
                 $seq = count($thread['messages']) + 1;
-                $message = ['seq' => $seq, 'at' => $this->now + $seq, 'type' => is_array($json) ? 'json' : 'text', 'body' => (string) $body, 'sha256' => hash('sha256', (string) $body), 'from' => $headers['X-Key'] ?? null, 'sig' => $headers['X-Sig'] ?? null, 'verified' => isset($headers['X-Key']), 'sealed' => Keys::isEnvelope((string) $body)];
+                $message = ['seq' => $seq, 'at' => $this->now, 'type' => is_array($json) ? 'json' : 'text', 'body' => (string) $body, 'sha256' => hash('sha256', (string) $body), 'from' => $headers['X-Key'] ?? null, 'sig' => $headers['X-Sig'] ?? null, 'verified' => isset($headers['X-Key']), 'sealed' => Keys::isEnvelope((string) $body)];
                 $this->threads[$w]['messages'][] = $message;
                 if ($this->lost) {
                     return [0, ['error' => 'no answer: the fake lost the answer', 'fix' => 'The request may have landed.'], []];
@@ -327,6 +331,9 @@ final class FakeService
             return [200, ['tags' => []], []];
         }
         if ($path === '/' && $method === 'POST') {
+            if ($this->beforeBoardPost !== null) {
+                ($this->beforeBoardPost)();
+            }
             if ($this->oldBoard && isset($json['scope'])) {
                 return [400, ['error' => 'Unknown field scope', 'fix' => 'Drop that field'], []];
             }

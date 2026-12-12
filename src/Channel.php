@@ -91,6 +91,9 @@ final class Channel
     /** Whether the last poll stopped at its byte budget, as messages are handed over, and left the rest at the service. */
     public bool $stoppedAtBudget = false;
 
+    /** How many seconds the service gave a board inbox opened by this process: null for any other. */
+    public ?int $openedFor = null;
+
     /**
      * $createdAt is which thread at this address the cursor and the hashes
      * belong to. A restart can take the thread and a write can open a new one
