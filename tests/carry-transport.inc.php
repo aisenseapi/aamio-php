@@ -926,9 +926,18 @@ foreach ([['readable', []], ['readable', ['AAMIO_SIM_LOSS' => '0.2', 'AAMIO_SIM_
     try {
         foreach ([[$portA, $portB], [$portB, $portA]] as [$own, $peer]) {
             $env = TransportProcess::environment([], $baseEnv) + ['PYTHONPATH' => $pythonRepo . '/addons/sim-radio/src', 'AAMIO_SIM_PORT' => (string) $own, 'AAMIO_SIM_PEERS' => (string) $peer] + $medium;
-            $radio = new TransportProcess('sim-radio', '0.1.0', [...$python, '-u', '-m', 'aamio_sim_radio.transport'], sys_get_temp_dir(), $env);
-            $radio->start('0.0.0-test', 'php', sys_get_temp_dir());
+            // A folder of its own, as a home gives each transport. Started with -m, Python puts the folder it starts in
+            // first where it looks for modules, and the system's temporary folder holds a hundred thousand names that
+            // other processes change all the time: each import read it again, and the radio often missed its ten
+            // seconds to describe itself. A random.py left there would also have been run (12 December 2026).
+            $folder = $simRoot . DIRECTORY_SEPARATOR . "radio-$mode-$own";
+            if (!is_dir($folder)) {
+                mkdir($folder, 0700, true);
+            }
+            $radio = new TransportProcess('sim-radio', '0.1.0', [...$python, '-u', '-m', 'aamio_sim_radio.transport'], $folder, $env);
+            // Stopped below also when its start fails: its process would go on in the folder that is taken away.
             $radios[] = $radio;
+            $radio->start('0.0.0-test', 'php', $folder);
         }
         $profile = CarryState::profile($mode);
         $atA = new Carrier(new CarryState($carryA, $simRoot . "/$mode-$portA/a/carry.json"), $radios[0], $profile, [$carryB->publicRaw()], null, null, 1.0, 3.0);
