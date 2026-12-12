@@ -202,6 +202,16 @@ echo "contacts\n";
         $check($before === 1 && $restarted($two, 'sender')->contactList() === [], 'clocks that do not fit the record end the contact: ' . $what);
     }
 
+    // A machine's steady clock reads no whole thousandths of a second. Kept rounded, the record was ahead of the clock
+    // half of the time, and the contact that had just been made had no time left.
+    $two = $pair();
+    $two->clock->steady = 439304.19961;
+    [$postId, $sent] = $invited($two);
+    $ours = [$sent['contact']['ends_in'] ?? null, array_column($two->sender->contactList(), 'ends_in'), $onDisk($two->homeSender)['contacts'][0]['steady'] ?? null];
+    $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
+    $theirs = [array_key_exists('contact_note', $answer), array_column($two->receiver->contactList(), 'ends_in'), $onDisk($two->homeReceiver)['contacts'][0]['steady'] ?? null];
+    $check($ours === [3600, [3600], 439304.19961] && $theirs === [false, [3600], 439304.19961], 'a contact just made has its whole hour, whatever the steady clock reads', json_encode([$ours, $theirs]));
+
     // ------------------------------------------------------------------------------------- eight, and no more
     $two = $pair();
     $all = [];
@@ -378,6 +388,21 @@ echo "contacts\n";
     $two->sender->read();
     $check([$entry['verified'] ?? null, $entry['encrypted'] ?? null, $entry['body']['post'] ?? null] === [true, false, $postId] && $still && $two->sender->contactList()[0]['state'] === 'open'
         && count($notes($two->sender, 'contact_open')) === 1, 'a readable message that names the poke is not the contact\'s answer, and the sealed one that follows is');
+
+    // Whatever goes wrong where the contacts are kept costs the contact, never the message.
+    $two = $pair();
+    [$postId, $sent] = $invited($two);
+    $two->receiver->pokeAnswer($postId, 'Hi.');
+    $two->sender->contactClock = static function (): array {
+        throw new \RuntimeException('the clock could not be read');
+    };
+    $read = $texts($two->sender);
+    $said = $notes($two->sender, 'contact_failed');
+    $clock = $two->clock;
+    $two->sender->contactClock = static fn (): array => [$clock->wall, $clock->steady, $clock->boot];
+    $check($read === ['Hi.'] && count($said) === 1 && $said[0]['channel'] === 'contacts'
+        && $said[0]['what'] === 'The contacts of this home could not be looked at for message 1 on board (RuntimeException). The message is handed over as it is, and no contact was opened by it.'
+        && $two->sender->contactList() === [$sent['contact']], 'a read never fails because a contact could not be looked at: the message is handed over, it is said, and the contact still waits', json_encode([$read, $said]));
 
     // ------------------------------------------------------------------------------ the file, when it is wrong
     $two = $pair();

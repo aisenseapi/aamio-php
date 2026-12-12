@@ -4909,7 +4909,13 @@ final class Runtime
                 foreach (['reply_to', 'channel'] as $field) {
                     $this->bindClaimedAddress($channel, $entry, $field, $body[$field] ?? null, $from);
                 }
-                $this->contactAnswerCame($channel, $entry, $from);
+                // A read never fails because a contact could not be looked at: whatever goes wrong there costs the
+                // contact, never the message, which is handed over as it is, and it is said in attention.
+                try {
+                    $this->contactAnswerCame($channel, $entry, $from);
+                } catch (\Throwable $error) {
+                    $this->noteTrouble('contacts', 'contact_failed', 'The contacts of this home could not be looked at for message ' . ($entry['seq'] ?? '') . ' on ' . $channel->label . ' (' . (new \ReflectionClass($error))->getShortName() . '). The message is handed over as it is, and no contact was opened by it.', $channel->w);
+                }
             }
             // And the trace: what came from this key, and what it says it read of
             // ours. Verified only, since an unsigned message can claim to be from

@@ -433,7 +433,10 @@ final class Contact
         return [
             'id' => $postId, 'role' => $role, 'key' => $who['key'] ?? null, 'expect' => $who['expect'] ?? null, 'w' => $who['w'] ?? null,
             'via' => array_values($who['via'] ?? []), 'name' => $who['name'] ?? null, 'card' => (bool) ($who['card'] ?? false),
-            'made_at' => (int) $wall, 'steady' => round((float) $steady, 3), 'boot' => is_string($boot) && $boot !== '' ? $boot : null,
+            // The steady clock as it was read, to its last digit: rounded to a thousandth it was rounded up half of the
+            // time, which put the record half a millisecond ahead of the clock that made it, and a contact asked for in
+            // that instant had no time left.
+            'made_at' => (int) $wall, 'steady' => (float) $steady, 'boot' => is_string($boot) && $boot !== '' ? $boot : null,
             'ttl' => max(1, min((int) ($who['ttl'] ?? self::CONTACT_TTL), self::CONTACT_TTL)),
         ];
     }
