@@ -385,4 +385,160 @@ final class Contact
             'text' => $text,
         ]));
     }
+
+    // -------------------------------------------------------------------------------------------- the contact
+    //
+    // Two keys that have knocked and answered, and how they reach each other, for at most an hour. It is held by the
+    // one who knocks from the moment the poke is sent, and by the one who is knocked on from the moment its owner's
+    // first answer has left. Receiving a poke, or listening for them, holds nothing. A contact is never a partner: it
+    // is not in the address book, and when its time is over nothing is left of it.
+    //
+    // The time is counted on the machine's steady clock, which no one sets, so a contact does not need the right date.
+    // It is written down in the home, since on the command line every command is a process of its own, and a record is
+    // held to the start of the machine it was made in: another start, or clocks that do not fit each other, and it is
+    // over. The same as aamio-python's aamio.contact, and held to tests/contact_vectors.json with it. A record is an
+    // array here, as contacts.json holds a list of them.
+    public const CONTACT_TTL = 3600;
+    public const CONTACTS_MOST = 8;
+    // How far the calendar clock and the steady clock may have gone apart since the record was made, in seconds,
+    // before the record is taken to be from another start of the machine or from before the clock was set.
+    public const CONTACT_SLACK = 60;
+    public const CONTACT_ROLES = ['knocker', 'answerer'];
+    public const CONTACT_FIELDS = ['id', 'role', 'key', 'expect', 'w', 'via', 'name', 'card', 'made_at', 'steady', 'boot', 'ttl'];
+    public const CARD_REFUSALS = [
+        'invalid_card' => ['invalid_card', 'that is no card this version reads, so nothing was posted. A card is the line that starts aamio:scope/, as aamio scope card makes it and aamio-earshot and aamio-qrcast give it'],
+        'unverified' => ['card_unverified', 'a card is knocked on with its proof beside it, the line that starts aamio:card-proof/1/, which says that the key on the card made the card; without it nothing was posted. With a write address alone: aamio scope add NAME --address ADDRESS, then aamio poke send --door NAME'],
+        'invalid_proof' => ['card_invalid_proof', "the proof does not fit the card, so nothing was posted: the card was changed on the way, or the proof is another card's"],
+        'expired' => ['card_expired', 'the card is no longer good, so nothing was posted: a card has an end, since anyone can show a copy of it until then. Ask for a new one'],
+    ];
+
+    private static function isNumber(mixed $value): bool
+    {
+        return (is_int($value) || is_float($value)) && is_finite((float) $value);
+    }
+
+    /**
+     * The record of a contact as it is written down, its fields in the order every runtime writes them.
+     *
+     * $postId is the poke the two met over, and the contact's name in both homes. key is the other one's public key,
+     * or null while the one who knocked does not know it yet; expect is who may answer then: ['key' => K] when a card
+     * or the address book named the key, ['prefix' => P] when the poke was for a prefix, null through a door without a
+     * card. w is the other one's reply address at the service. via is what a card said of how its owner is reached.
+     *
+     * @param array{key?: ?string, expect?: ?array, w?: ?string, via?: ?array, name?: ?string, card?: bool, ttl?: int|float} $who
+     * @return array<string, mixed>
+     */
+    public static function contactRecord(string $postId, string $role, int|float $wall, int|float $steady, ?string $boot, array $who = []): array
+    {
+        return [
+            'id' => $postId, 'role' => $role, 'key' => $who['key'] ?? null, 'expect' => $who['expect'] ?? null, 'w' => $who['w'] ?? null,
+            'via' => array_values($who['via'] ?? []), 'name' => $who['name'] ?? null, 'card' => (bool) ($who['card'] ?? false),
+            'made_at' => (int) $wall, 'steady' => round((float) $steady, 3), 'boot' => is_string($boot) && $boot !== '' ? $boot : null,
+            'ttl' => max(1, min((int) ($who['ttl'] ?? self::CONTACT_TTL), self::CONTACT_TTL)),
+        ];
+    }
+
+    /**
+     * The seconds a contact has left, or 0 when it is over or cannot be told: in doubt it is over.
+     *
+     * $wall, $steady and $boot are the calendar clock, the steady clock and the name of this start of the machine as
+     * the reader has them now; $boot is null where the machine gives none.
+     */
+    public static function contactLeft(mixed $record, mixed $wall, mixed $steady, mixed $boot): int|float
+    {
+        if (!is_array($record) || !is_string($record['id'] ?? null) || $record['id'] === '' || !in_array($record['role'] ?? null, self::CONTACT_ROLES, true)) {
+            return 0;
+        }
+        $made = $record['made_at'] ?? null;
+        $then = $record['steady'] ?? null;
+        $ttl = $record['ttl'] ?? null;
+        if (!is_int($made) || !self::isNumber($then) || !is_int($ttl) || $ttl < 1 || $ttl > self::CONTACT_TTL || !self::isNumber($wall) || !self::isNumber($steady)) {
+            return 0;
+        }
+        if (is_string($record['boot'] ?? null) && is_string($boot) && $record['boot'] !== $boot) {
+            return 0;
+        }
+        $age = $steady - $then;
+        if (!($age >= 0 && $age < $ttl)) {
+            return 0;
+        }
+        if (abs(($wall - $made) - $age) > self::CONTACT_SLACK) {
+            return 0;
+        }
+
+        return $ttl - $age;
+    }
+
+    /** null when an answer signed by $key is the answer this knocker's contact waits for or has, else why it is not. */
+    public static function contactFits(mixed $record, mixed $key): ?string
+    {
+        if (!is_array($record) || ($record['role'] ?? null) !== 'knocker') {
+            return 'no contact of a poke sent from here';
+        }
+        $held = $record['key'] ?? null;
+        $expect = is_array($record['expect'] ?? null) ? $record['expect'] : null;
+        if (is_string($held) && $held !== '') {
+            return $key === $held ? null : 'it is signed by another key than the one this contact is with';
+        }
+        if ($expect === null) {
+            return null;
+        }
+        if (is_string($expect['key'] ?? null)) {
+            return $key === $expect['key'] ? null : 'it is signed by another key than the one the poke was for';
+        }
+        if (is_string($expect['prefix'] ?? null)) {
+            return self::prefixOf($key) === $expect['prefix'] ? null : 'it is signed by a key with another prefix than the one the poke was for';
+        }
+
+        return 'what the poke was for was not kept';
+    }
+
+    /**
+     * A contact as its owner is shown it: who, how they are reached, and how many seconds are left.
+     *
+     * @param array<string, mixed> $record
+     * @return array<string, mixed>
+     */
+    public static function contactSummary(array $record, int|float $left): array
+    {
+        $key = is_string($record['key'] ?? null) && $record['key'] !== '' ? $record['key'] : null;
+        $expect = is_array($record['expect'] ?? null) ? $record['expect'] : [];
+        $prefix = $key !== null ? self::prefixOf($key) : null;
+        if ($prefix === null && is_string($expect['prefix'] ?? null)) {
+            $prefix = $expect['prefix'];
+        }
+        $w = self::replyAddress($record['w'] ?? null);
+
+        return [
+            'id' => $record['id'] ?? null, 'role' => $record['role'] ?? null, 'state' => $key !== null && $w !== null ? 'open' : 'waiting', 'hash_prefix' => $prefix,
+            'key' => $key, 'w' => $w, 'via' => array_values(array_filter(is_array($record['via'] ?? null) ? $record['via'] : [], 'is_string')),
+            'card' => ($record['card'] ?? null) === true, 'ends_in' => (int) ceil($left),
+        ];
+    }
+
+    /**
+     * What a poke sent with a card goes by: the door's write address, the key that made the card, the tag the poke
+     * carries for that key, and how the card says its owner is reached.
+     *
+     * Only a signed card that fits its proof and has not ended is knocked on, so the key the answer must come from is
+     * known before anything is posted. A CodedInvalidArgument says why not: invalid_card, card_unverified,
+     * card_invalid_proof, card_expired, or invalid_poke for this home's own card.
+     *
+     * @return array{address: string, key: string, hash_prefix: string, tag: string, via: list<string>, name: ?string, expires_at: ?int}
+     */
+    public static function cardKnock(mixed $card, mixed $proof, int|float $now, string $ownKey): array
+    {
+        $status = Cards::check($card, $proof, $now);
+        if ($status !== 'verified') {
+            throw new CodedInvalidArgument(...self::CARD_REFUSALS[$status]);
+        }
+        $held = Cards::read($card);
+        $key = $held['key'];
+        if ($key === $ownKey) {
+            throw new CodedInvalidArgument('invalid_poke', "that is this home's own card, so nothing was posted");
+        }
+        $prefix = Keys::hashPrefixOf($key);
+
+        return ['address' => $held['address'], 'key' => $key, 'hash_prefix' => $prefix, 'tag' => 'poke.' . $prefix, 'via' => $held['via'] ?? [], 'name' => $held['name'], 'expires_at' => $held['expires_at']];
+    }
 }

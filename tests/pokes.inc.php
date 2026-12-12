@@ -98,7 +98,7 @@ echo "pokes\n";
     $sender->boardPost('need', 'A child of the tag', 'poke.<prefix>.x is not a poke for <prefix>', [Pokes::tag($prefix) . '.x'], 1200);
     $threads = count($fake->threads);
     $list = $receiver->pokeList();
-    $check(array_keys($list) === ['pokes', 'count', 'listening', 'places', 'doors'] && $list['count'] === 1 && $list['listening'] === true && $list['places'] === ['open'] && $list['doors'] === [],
+    $check(array_keys($list) === ['pokes', 'count', 'listening', 'places', 'doors', 'contacts'] && $list['contacts'] === [] && $list['count'] === 1 && $list['listening'] === true && $list['places'] === ['open'] && $list['doors'] === [],
         'the pokes for this key are listed: the one need with its exact tag, and not an offer, another prefix or a child of the tag', json_encode($list));
     $shown = (array) ($list['pokes'][0] ?? []);
     $check(array_keys($shown) === ['id', 'from', 'hash_prefix', 'places', 'expire_at', 'note', 'contact'] && $shown['id'] === $posted['post']['id'] && $shown['from'] === 'stranger' && $shown['hash_prefix'] === $sender->keys->hashPrefix
@@ -153,7 +153,8 @@ echo "pokes\n";
 
     // -------------------------------------------------------------------------------------------- sending a poke
     $plain = $sender->pokeSend($prefix);
-    $check(array_keys($plain) === ['post', 'inbox', 'inbox_expires_at', 'answers_arrive_on', 'read_them_with', 'poke'] && $plain['post']['kind'] === 'need' && $plain['post']['tags'] === [Pokes::tag($prefix)]
+    $check(array_keys($plain) === ['post', 'inbox', 'inbox_expires_at', 'answers_arrive_on', 'read_them_with', 'poke', 'contact'] && [$plain['contact']['id'], $plain['contact']['role'], $plain['contact']['state'], $plain['contact']['hash_prefix']] === [$plain['post']['id'], 'knocker', 'waiting', $prefix]
+        && $plain['post']['kind'] === 'need' && $plain['post']['tags'] === [Pokes::tag($prefix)]
         && $plain['post']['title'] === 'Contact request' && $plain['post']['text'] === 'I would like to get in touch.' && $plain['poke'] === ['to' => $prefix, 'note' => $note] && $plain['post']['w'] === $sender->channels['board']->w,
         'a poke is a need with the tag of its recipient and the reply inbox of its sender, with a short default for its words');
     $sender->partnerAdd('alice', $receiver->keys->public);
@@ -545,7 +546,7 @@ echo "pokes\n";
         && $tools['aamio_pokes']['annotations'] === ['readOnlyHint' => true, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => true]
         && $tools['aamio_poke_send']['annotations'] === ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => false, 'openWorldHint' => true]
         && $tools['aamio_poke_answer']['annotations'] === ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => true]
-        && array_keys($tools['aamio_poke_send']['inputSchema']['properties']) === ['to', 'scope', 'door', 'title', 'text', 'ttl', 'lang'] && $tools['aamio_poke_answer']['inputSchema']['required'] === ['id', 'text']
+        && array_keys($tools['aamio_poke_send']['inputSchema']['properties']) === ['to', 'scope', 'door', 'card', 'proof', 'title', 'text', 'ttl', 'lang'] && $tools['aamio_poke_answer']['inputSchema']['required'] === ['id', 'text']
         && str_contains($tools['aamio_pokes']['description'], 'Nothing runs in the background in this server'), 'the three tools are listed where aamio-python has them, and aamio_pokes says how this server comes by the pokes');
     $list = $call('aamio_pokes', []);
     $one = $call('aamio_pokes', ['id' => $posted['post']['id']]);

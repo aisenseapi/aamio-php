@@ -774,7 +774,8 @@ final class McpServer
                     return self::resultOf($id !== null && $id !== '' ? get_object_vars($r->pokeShow($id)) : $r->pokeList());
                 case 'aamio_poke_send':
                     // Without ttl the invitation lives as long as a post does by default, as aamio-python's server gives it.
-                    return self::resultOf($r->pokeSend($a['to'] ?? null, $a['scope'] ?? null, $a['door'] ?? null, $a['title'] ?? null, $a['text'] ?? null, isset($a['ttl']) ? self::number($a, 'ttl') : Runtime::BOARD_TTL, self::text($a, 'lang')));
+                    return self::resultOf($r->pokeSend($a['to'] ?? null, $a['scope'] ?? null, $a['door'] ?? null, $a['title'] ?? null, $a['text'] ?? null, isset($a['ttl']) ? self::number($a, 'ttl') : Runtime::BOARD_TTL, self::text($a, 'lang'),
+                        $a['card'] ?? null, $a['proof'] ?? null));
                 case 'aamio_poke_answer':
                     // The answer is the outcome, whatever it is: a send left open is said in it, with the id to settle it by.
                     return self::resultOf($r->pokeAnswer($a['id'] ?? null, $a['text'] ?? null));

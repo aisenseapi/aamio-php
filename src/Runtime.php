@@ -2420,9 +2420,10 @@ final class Runtime
     }
 
     /** With $scope, the name of a scope held here, the post is unlisted: only a find with that scope's key returns it. */
-    public function boardPost(string $kind, string $title, string $text, ?array $tags = null, int $ttl = self::BOARD_TTL, ?string $lang = null, ?string $deadline = null, ?string $scope = null): array
+    public function boardPost(string $kind, string $title, string $text, ?array $tags = null, int $ttl = self::BOARD_TTL, ?string $lang = null, ?string $deadline = null, ?string $scope = null, ?string $scopeAddress = null): array
     {
-        // Before the inbox is opened, so a name that is not here costs nothing.
+        // Before the inbox is opened, so a name that is not here costs nothing. $scopeAddress is the write address of a
+        // scope that is not held here, as a card gives it: this runtime's own callers alone pass it.
         $held = $scope !== null ? $this->scopeNamed($scope) : null;
         $inbox = $this->ensureBoardInbox($ttl + self::BOARD_POST_MARGIN);
         // At the top of the range the inbox cannot be opened for longer than
@@ -2435,9 +2436,9 @@ final class Runtime
         if ($deadline !== null) {
             $post['deadline'] = $deadline;
         }
-        if ($held !== null) {
+        if ($held !== null || $scopeAddress !== null) {
             // Inside the signed body, so nobody can post the same bytes without it.
-            $post['scope'] = $held['address'];
+            $post['scope'] = $held !== null ? $held['address'] : $scopeAddress;
         }
         $bytes = Codec::json($post);
         $headers = ['Content-Type' => 'application/json', 'X-Key' => $this->keys->public, 'X-Sig' => $this->keys->sign(Keys::boardSigningInput($this->keys->public, $bytes))];
@@ -2758,7 +2759,8 @@ final class Runtime
         $state = $this->pokes()->state();
         $places = $this->pokes()->places($state);
         $found = $this->pokes()->live();
-        $answer = ['pokes' => $found, 'count' => count($found), 'listening' => $state->listen, 'places' => array_map(static fn ($one) => $one->place, $places['where']), 'doors' => $state->doors];
+        $answer = ['pokes' => $found, 'count' => count($found), 'listening' => $state->listen, 'places' => array_map(static fn ($one) => $one->place, $places['where']), 'doors' => $state->doors,
+            'contacts' => $this->contactList()];
         if ($places['leftOut'] !== []) {
             $answer['left_out'] = $places['leftOut'];
             $answer['left_out_note'] = 'a stream takes at most ' . count($places['where']) . ' places, so these scopes are not listened to for pokes';
@@ -2839,11 +2841,29 @@ final class Runtime
      * client says a short default, since the board asks for a title and a text. Words given are kept as they are, a
      * question or a task included, and nothing is read out of them.
      */
-    public function pokeSend(mixed $to = null, mixed $scope = null, mixed $door = null, mixed $title = null, mixed $text = null, int $ttl = self::BOARD_TTL, ?string $lang = null): array
+    public function pokeSend(mixed $to = null, mixed $scope = null, mixed $door = null, mixed $title = null, mixed $text = null, int $ttl = self::BOARD_TTL, ?string $lang = null, mixed $card = null, mixed $proof = null): array
     {
         $partner = null;
         $prefix = null;
-        if ($door !== null) {
+        // $card is a signed card and $proof the proof beside it, as scope card makes them and aamio-earshot and
+        // aamio-qrcast give them: the poke goes through the door on the card, with the tag of the key that made the
+        // card, and only an answer signed by that key is the contact's. A card that does not fit its proof, or has
+        // ended, posts nothing.
+        $knock = null;
+        if ($card !== null) {
+            if ($to !== null || $scope !== null || $door !== null) {
+                throw new CodedInvalidArgument('invalid_poke', 'a poke sent with a card goes through the door on the card: give card and proof alone, with no to, scope or door');
+            }
+            $knock = Contact::cardKnock($card, $proof, time(), $this->keys->public);
+            $full = $this->contactsFull('Nothing was posted: a poke sent with a card is sent to be in contact.');
+            if ($full !== null) {
+                throw new CodedRuntime('contacts_full', $full);
+            }
+            $tags = [$knock['tag']];
+            $place = null;
+        } elseif ($proof !== null) {
+            throw new CodedInvalidArgument('invalid_poke', 'a proof goes beside the card it is the proof of: give card as well');
+        } elseif ($door !== null) {
             if ($to !== null || $scope !== null) {
                 throw new CodedInvalidArgument('invalid_poke', 'a poke goes through a door, or to a recipient on the open board or in a scope: give door alone, or to with an optional scope');
             }
@@ -2863,12 +2883,230 @@ final class Runtime
         if ($place !== null && !is_string($place)) {
             throw new CodedInvalidArgument('invalid_poke', 'scope and door are names of scopes held here');
         }
-        $posted = $this->boardPost('need', $words['title'], $words['text'], $tags, $ttl, $lang, null, $place);
+        $posted = $this->boardPost('need', $words['title'], $words['text'], $tags, $ttl, $lang, null, $place, $knock !== null ? $knock['address'] : null);
         $sent = array_filter(['to' => $prefix, 'partner' => $partner, 'scope' => $scope, 'door' => $door], static fn ($value) => $value !== null);
+        if ($knock !== null) {
+            $sent['card'] = ['address' => $knock['address'], 'key' => $knock['key'], 'hash_prefix' => $knock['hash_prefix'], 'name' => $knock['name'], 'via' => $knock['via']];
+        }
         $sent['note'] = 'A contact invitation. An answer comes to your board inbox, which read shows, and the conversation goes on from the reply address it gives.';
         $posted['poke'] = $sent;
+        // The contact of the one who knocks, from the moment the poke is on the board. Who may answer it is what the
+        // poke was for: the key on the card or in the address book, a key with the prefix, or whoever reads the door.
+        if ($knock !== null) {
+            $who = ['key' => $knock['key'], 'expect' => ['key' => $knock['key']], 'via' => $knock['via'], 'name' => $knock['name'], 'card' => true];
+        } elseif ($door !== null) {
+            $who = ['expect' => null];
+        } else {
+            $named = $partner !== null ? $this->partnerByName($partner) : null;
+            $who = $named !== null ? ['key' => $named['key'], 'expect' => ['key' => $named['key']]] : ['expect' => ['prefix' => $prefix]];
+        }
+        $postId = is_array($posted['post'] ?? null) ? ($posted['post']['id'] ?? null) : null;
+        if (is_string($postId) && $postId !== '') {
+            [$posted['contact'], $full] = $this->contactHold($postId, 'knocker', 'The poke is on the board, and its answer is read as before.', $who);
+            if ($full !== null) {
+                $posted['contact_note'] = $full;
+            }
+        }
 
         return $posted;
+    }
+
+    // ---------------------------------------------------------------------------------------------- contacts
+    //
+    // Two keys that have knocked and answered, and how they reach each other, for at most an hour: Contact says what
+    // one is. Here they are held: in contacts.json in the home, since on the command line every command is a process
+    // of its own, at most Contact::CONTACTS_MOST at a time, and each for as long as the machine's steady clock says.
+
+    /** The three clocks a contact is held to, for a test to put its own in the place of the machine's: [calendar, steady, start]. */
+    public ?\Closure $contactClock = null;
+
+    /** The live contacts, read from contacts.json when they are first asked for. */
+    private ?array $contacts = null;
+
+    private static ?string $boot = null;
+
+    private static bool $bootAsked = false;
+
+    /**
+     * The name the machine gives this start of itself, where it gives one, as Linux does, and null elsewhere.
+     *
+     * A contact is held to the start of the machine it was made in. The steady clock begins again at a start, and on a
+     * machine with no clock of its own the calendar clock goes on from where it was saved, so the two alone could take
+     * an old contact for a live one.
+     */
+    public static function bootId(): ?string
+    {
+        if (!self::$bootAsked) {
+            self::$bootAsked = true;
+            $said = @file_get_contents('/proc/sys/kernel/random/boot_id', false, null, 0, 128);
+            $said = is_string($said) ? trim($said) : '';
+            self::$boot = preg_match('/^[0-9a-f-]{8,64}$/D', $said) === 1 ? $said : null;
+        }
+
+        return self::$boot;
+    }
+
+    /** The calendar clock, the steady clock and the name of this start of the machine, as a contact is held to them. */
+    private function clocks(): array
+    {
+        return $this->contactClock !== null ? ($this->contactClock)() : [time(), hrtime(true) / 1e9, self::bootId()];
+    }
+
+    /**
+     * The live contacts, oldest first, read from the home once. One that is over is taken out, and out of the file
+     * with it. What is no record in the file has no time left, and goes out with the ones that are over.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function contactsHeld(): array
+    {
+        if ($this->contacts === null) {
+            try {
+                $kept = $this->loadJson('contacts.json', null);
+            } catch (\Throwable) {
+                $kept = null;
+            }
+            $this->contacts = is_array($kept) && is_array($kept['contacts'] ?? null) && array_is_list($kept['contacts']) ? $kept['contacts'] : [];
+        }
+        [$wall, $steady, $boot] = $this->clocks();
+        $live = array_values(array_filter($this->contacts, static fn (mixed $one): bool => Contact::contactLeft($one, $wall, $steady, $boot) > 0));
+        if (count($live) !== count($this->contacts)) {
+            $this->contacts = $live;
+            $this->contactsWrite();
+        }
+
+        return $this->contacts;
+    }
+
+    /**
+     * contacts.json, written whole. One that cannot be written costs the contacts their life past this process, and
+     * never the poke or the answer that made them.
+     */
+    private function contactsWrite(): void
+    {
+        try {
+            $this->saveJson('contacts.json', ['version' => 1, 'contacts' => array_values($this->contacts ?? [])]);
+        } catch (\Throwable $error) {
+            $this->logged('contacts.json could not be written (' . $error->getMessage() . '), so the contacts of this home are held by this process alone');
+        }
+    }
+
+    /**
+     * The live contacts of this home, oldest first: who, how they are reached, and the seconds each has left.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function contactList(): array
+    {
+        $held = $this->contactsHeld();
+        [$wall, $steady, $boot] = $this->clocks();
+
+        return array_map(static fn (array $one): array => Contact::contactSummary($one, Contact::contactLeft($one, $wall, $steady, $boot)), $held);
+    }
+
+    /** null while this home has room for one more contact, else the words that say it has none. */
+    private function contactsFull(string $then): ?string
+    {
+        $held = $this->contactsHeld();
+        if (count($held) < Contact::CONTACTS_MOST) {
+            return null;
+        }
+        [$wall, $steady, $boot] = $this->clocks();
+        $soonest = (int) ceil(min(array_map(static fn (array $one): int|float => Contact::contactLeft($one, $wall, $steady, $boot), $held)));
+
+        return Contact::CONTACTS_MOST . ' contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in ' . $soonest . ' seconds. ' . $then;
+    }
+
+    /**
+     * [the contact as it is shown, null], or [null, why none is held] when the home is full.
+     *
+     * One contact for a poke and a role: asked for again it is the one there is, with the time it has left.
+     *
+     * @param array<string, mixed> $who
+     * @return array{0: ?array, 1: ?string}
+     */
+    private function contactHold(string $postId, string $role, string $then, array $who = []): array
+    {
+        $held = $this->contactsHeld();
+        [$wall, $steady, $boot] = $this->clocks();
+        foreach ($held as $one) {
+            if (($one['id'] ?? null) === $postId && ($one['role'] ?? null) === $role) {
+                return [Contact::contactSummary($one, Contact::contactLeft($one, $wall, $steady, $boot)), null];
+            }
+        }
+        $full = $this->contactsFull($then);
+        if ($full !== null) {
+            return [null, $full];
+        }
+        $record = Contact::contactRecord($postId, $role, $wall, $steady, $boot, $who);
+        $this->contacts[] = $record;
+        $this->contactsWrite();
+
+        return [Contact::contactSummary($record, Contact::contactLeft($record, $wall, $steady, $boot)), null];
+    }
+
+    /**
+     * The contact of the one who is knocked on, from the moment its first answer has left this machine: made from the
+     * outbox entry alone, so a retry that sends the answer makes it as the answer itself does.
+     *
+     * @return array{0: ?array, 1: ?string}
+     */
+    private function contactAnswered(?array $entry): array
+    {
+        if ($entry === null || ($entry['action_kind'] ?? null) !== 'contact_reply' || !in_array(self::outboxOutcome($entry), ['delivered', 'unknown', 'attempted'], true)) {
+            return [null, null];
+        }
+        if (!is_string($entry['post_id'] ?? null) || $entry['post_id'] === '') {
+            return [null, null];
+        }
+
+        return $this->contactHold($entry['post_id'], 'answerer', 'The answer went as before, and the conversation goes on from the reply address in it.', ['key' => $entry['to_key'] ?? null, 'w' => $entry['w'] ?? null]);
+    }
+
+    /**
+     * A verified, sealed message that names a poke sent from here. The first one from a key the poke was for opens the
+     * contact: its key and its reply address are held from then on. One from another key is handed over as any message
+     * is, and is said not to be the contact's.
+     *
+     * @param array<string, mixed> $entry
+     */
+    private function contactAnswerCame(Channel $channel, array $entry, string $from): void
+    {
+        $postId = $entry['body']['post'] ?? null;
+        if (!is_string($postId) || ($entry['encrypted'] ?? null) !== true) {
+            return;
+        }
+        $at = null;
+        foreach ($this->contactsHeld() as $index => $one) {
+            if (($one['id'] ?? null) === $postId && ($one['role'] ?? null) === 'knocker') {
+                $at = $index;
+                break;
+            }
+        }
+        if ($at === null) {
+            return;
+        }
+        $record = $this->contacts[$at];
+        $why = Contact::contactFits($record, $from);
+        if ($why !== null) {
+            $this->noteTrouble('contact ' . $postId, 'contact_mismatch', 'A message on ' . $channel->label . ' names poke ' . $postId . ', and ' . $why . '. It is handed over as any message from that key is, and it is not the answer the contact waits for.', $channel->w);
+
+            return;
+        }
+        $w = Contact::replyAddress($entry['body']['reply_to'] ?? null);
+        if (($record['key'] ?? null) === $from && (($record['w'] ?? null) !== null || $w === null)) {
+            return;
+        }
+        $record['key'] = $from;
+        if (($record['w'] ?? null) === null && $w !== null) {
+            $record['w'] = $w;
+        }
+        $this->contacts[$at] = $record;
+        $this->contactsWrite();
+        [$wall, $steady, $boot] = $this->clocks();
+        $shown = Contact::contactSummary($record, Contact::contactLeft($record, $wall, $steady, $boot));
+        $this->noteTrouble('contact ' . $postId, 'contact_open', 'Poke ' . $postId . ' was answered by the key with prefix ' . $shown['hash_prefix'] . (($record['card'] ?? null) === true ? ', the key its card named' : '')
+            . '. You are in contact for ' . $shown['ends_in'] . ' more seconds' . ($shown['w'] !== null ? ', at the reply address ' . $shown['w'] : '') . '.', $channel->w);
     }
 
     /**
@@ -2999,6 +3237,12 @@ final class Runtime
         $answer = $this->contactOutcome($entry, false);
         if ($stopped !== null) {
             $answer['stopped'] = $stopped;
+        }
+        // From the moment the answer has left, the two are in contact. A home that holds eight says so beside the
+        // outcome, and the answer stands as it went.
+        $full = $this->contactAnswered($entry)[1];
+        if ($full !== null) {
+            $answer['contact_note'] = $full;
         }
         // Beside the outcome, never instead of it: a delivery whose trace or archive could not be written is delivered.
         if (($entry['trace_error'] ?? null) !== null) {
@@ -3985,6 +4229,11 @@ final class Runtime
             if (($this->outbox[$id]['trace_error'] ?? null) !== null) {
                 $row['trace_error'] = $this->outbox[$id]['trace_error'];
             }
+            // A first answer that left with this retry makes the contact its answer would have made.
+            $full = $this->contactAnswered($this->outbox[$id])[1];
+            if ($full !== null) {
+                $row['contact_note'] = $full;
+            }
             $out[] = $row;
         }
 
@@ -4663,6 +4912,7 @@ final class Runtime
                 foreach (['reply_to', 'channel'] as $field) {
                     $this->bindClaimedAddress($channel, $entry, $field, $body[$field] ?? null, $from);
                 }
+                $this->contactAnswerCame($channel, $entry, $from);
             }
             // And the trace: what came from this key, and what it says it read of
             // ours. Verified only, since an unsigned message can claim to be from

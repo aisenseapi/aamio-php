@@ -1032,6 +1032,7 @@ require __DIR__ . '/readable.inc.php';
 require __DIR__ . '/scope-card.inc.php';
 require __DIR__ . '/replace-held.inc.php';
 require __DIR__ . '/pokes.inc.php';
+require __DIR__ . '/contacts.inc.php';
 $a->close();
 $b->close();
 Http::$override = null;

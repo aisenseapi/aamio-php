@@ -1,0 +1,431 @@
+<?php
+
+declare(strict_types=1);
+
+// Included by runtime.php, sharing its fake service and its checks.
+//
+// The contact: two keys that have knocked and answered, held in each home for at most an hour. Whoever sends a poke
+// holds a contact for it from then on, and whoever is knocked on holds one from the moment its owner's first answer has
+// left. Receiving a poke holds nothing. A contact is written down in the home, since on the command line every command
+// is a process of its own, it is counted on the machine's steady clock and held to the start of the machine it was made
+// in, a home holds eight of them, and when one is over nothing is left of it: it was never a partner. A poke sent with
+// a card goes through the door on the card, and only the key that made the card is its contact.
+//
+// The record, its time, which answer fits and how it is shown are held by contact_vectors.json; here it is the runtime
+// that makes, keeps and ends them. The checks follow the tests aamio-python and the Node runtime have for the same
+// thing, since a home is shared.
+use Aamio\Cards;
+use Aamio\Codec;
+use Aamio\Coded;
+use Aamio\Contact;
+use Aamio\McpServer;
+use Aamio\Runtime;
+
+echo "contacts\n";
+
+(static function () use ($check, $fake, $root): void {
+    $silent = static function (string $line): void {
+    };
+    // The fake keeps the time it was made at, and the runtime reads the machine's clock: here they are the same again.
+    $fake->now = time();
+    $made = 0;
+    $opened = [];
+    $home = static function (string $name) use ($root, &$made): string {
+        $path = $root . DIRECTORY_SEPARATOR . 'contact-' . (++$made) . '-' . $name;
+        mkdir($path, 0700, true);
+
+        return $path;
+    };
+    // The three clocks a contact is held to, in the test's hands: the calendar clock, the steady clock and the name of
+    // this start of the machine.
+    $newClock = static fn (?string $boot = 'boot-1'): \stdClass => (object) ['wall' => 1797000000, 'steady' => 5000.0, 'boot' => $boot];
+    $pass = static function (\stdClass $clock, int|float $seconds): void {
+        $clock->wall += $seconds;
+        $clock->steady += $seconds;
+    };
+    $open = static function (string $path, \stdClass $clock) use (&$opened, $silent): Runtime {
+        $runtime = new Runtime($path, 'https://fake.test', null, true, $silent);
+        $runtime->contactClock = static fn (): array => [$clock->wall, $clock->steady, $clock->boot];
+        $opened[] = $runtime;
+
+        return $runtime;
+    };
+    $bodies = static fn (string $w): array => array_column($fake->threads[$w]['messages'] ?? [], 'body');
+    $onDisk = static fn (string $path): array => json_decode((string) file_get_contents($path . DIRECTORY_SEPARATOR . 'contacts.json'), true, 512, JSON_THROW_ON_ERROR);
+    $refusal = static function (callable $act): ?\Throwable {
+        try {
+            $act();
+        } catch (\Throwable $error) {
+            return $error;
+        }
+
+        return null;
+    };
+    $code = static fn (?\Throwable $error): ?string => $error instanceof Coded ? $error->errorCode() : ($error === null ? null : get_class($error));
+    $notes = static fn (Runtime $runtime, string $state): array => array_values(array_filter($runtime->attentionTaken(), static fn (array $one): bool => ($one['state'] ?? null) === $state));
+    $texts = static fn (Runtime $runtime): array => array_map(static fn (array $entry): mixed => $entry['body']['text'] ?? null, $runtime->read());
+    $ids = static fn (array $contacts): array => array_column($contacts, 'id');
+    $note = 'A contact invitation. An answer comes to your board inbox, which read shows, and the conversation goes on from the reply address it gives.';
+    // A signed, sealed message written straight at an inbox, the way any client could write it.
+    $direct = static function (Runtime $from, string $w, array $body, ?string $sealTo) {
+        $text = Codec::json($body);
+
+        return $from->client->send($w, $sealTo !== null ? $from->keys->seal($sealTo, $text) : $text, true, null);
+    };
+
+    // Two homes, a sender and a receiver, with the clocks in the test's hands, and where the poke goes.
+    $pair = static function (string $place = 'open', ?string $boot = 'boot-1', bool $partners = false) use ($home, $open, $newClock): \stdClass {
+        $two = (object) ['clock' => $newClock($boot), 'homeSender' => $home('sender'), 'homeReceiver' => $home('receiver')];
+        $two->sender = $open($two->homeSender, $two->clock);
+        $two->receiver = $open($two->homeReceiver, $two->clock);
+        if ($partners) {
+            $two->sender->partnerAdd('receiver', $two->receiver->keys->public);
+            $two->receiver->partnerAdd('sender', $two->sender->keys->public);
+        }
+        $two->asked = ['to' => $two->receiver->keys->hashPrefix, 'scope' => null, 'door' => null];
+        if ($place === 'scope') {
+            $two->receiver->scopeNew('team');
+            $two->sender->scopeAdd('team', $two->receiver->scopeKey('team')['key']);
+            $two->asked['scope'] = 'team';
+        } elseif ($place === 'door') {
+            $door = $two->receiver->scopeNew('support');
+            $two->receiver->pokeDoor('support');
+            $two->sender->scopeAdd('support', null, $door['address']);
+            $two->asked = ['to' => null, 'scope' => null, 'door' => 'support'];
+        }
+
+        return $two;
+    };
+    // A poke sent and kept by the receiver: [post id, what poke send answered].
+    $invited = static function (\stdClass $two, ?string $text = null): array {
+        $sent = $two->sender->pokeSend($two->asked['to'], $two->asked['scope'], $two->asked['door'], null, $text);
+        [$status] = $two->receiver->pokes()->readOnce(0);
+        if ($status !== 200) {
+            throw new \RuntimeException('the fake board answered ' . $status);
+        }
+
+        return [$sent['post']['id'], $sent];
+    };
+    // The same home after its process stopped and started again, on the clocks given.
+    $restarted = static function (\stdClass $two, string $side, ?\stdClass $clock = null) use ($open): Runtime {
+        $two->$side->close();
+        $two->$side = $open($side === 'sender' ? $two->homeSender : $two->homeReceiver, $clock ?? $two->clock);
+
+        return $two->$side;
+    };
+
+    // ------------------------------------------------------- whoever knocks, and whoever answers, holds a contact
+    foreach (['open', 'scope', 'door'] as $place) {
+        $two = $pair($place);
+        [$postId, $sent] = $invited($two);
+        $prefix = $place === 'door' ? null : $two->receiver->keys->hashPrefix;
+        $check(($sent['contact'] ?? null) === ['id' => $postId, 'role' => 'knocker', 'state' => 'waiting', 'hash_prefix' => $prefix, 'key' => null, 'w' => null, 'via' => [], 'card' => false, 'ends_in' => 3600]
+            && !array_key_exists('contact_note', $sent) && $two->sender->contactList() === [$sent['contact']] && $two->sender->pokeList()['contacts'] === [$sent['contact']],
+            'whoever sends a poke holds a contact for it, and poke list shows it: ' . $place, json_encode($sent['contact'] ?? null));
+        $check($two->receiver->contactList() === [] && $two->receiver->pokeList()['contacts'] === [] && !is_file($two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json'),
+            'receiving a poke, and listing it, holds nothing: ' . $place);
+
+        $pass($two->clock, 60);
+        $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
+        $theirs = ['id' => $postId, 'role' => 'answerer', 'state' => 'open', 'hash_prefix' => $two->sender->keys->hashPrefix, 'key' => $two->sender->keys->public, 'w' => $sent['inbox'], 'via' => [], 'card' => false, 'ends_in' => 3600];
+        $check($answer['outcome'] === 'delivered' && !array_key_exists('contact_note', $answer) && !array_key_exists('contact', $answer) && $two->receiver->contactList() === [$theirs]
+            && $two->receiver->pokeList()['contacts'] === [$theirs] && $two->sender->contactList() === [array_merge($sent['contact'], ['ends_in' => 3540])],
+            'whoever answers holds a contact from the answer, its hour counted from then, and the knocker\'s from the poke: ' . $place, json_encode($two->receiver->contactList()));
+
+        $pass($two->clock, 40);
+        $read = $texts($two->sender);
+        $ours = ['id' => $postId, 'role' => 'knocker', 'state' => 'open', 'hash_prefix' => $two->receiver->keys->hashPrefix, 'key' => $two->receiver->keys->public, 'w' => $answer['reply_to'], 'via' => [], 'card' => false, 'ends_in' => 3500];
+        $said = $notes($two->sender, 'contact_open');
+        $kept = $onDisk($two->homeSender)['contacts'][0] ?? [];
+        $check($read === ['Hi.'] && $two->sender->contactList() === [$ours] && count($said) === 1 && $said[0]['channel'] === 'contact ' . $postId
+            && $said[0]['what'] === 'Poke ' . $postId . ' was answered by the key with prefix ' . $two->receiver->keys->hashPrefix . '. You are in contact for 3500 more seconds, at the reply address ' . $answer['reply_to'] . '.'
+            && [$kept['key'] ?? null, $kept['w'] ?? null] === [$two->receiver->keys->public, $answer['reply_to']],
+            'the answer that is read opens the knocker\'s contact, which is said once and written down: ' . $place, json_encode([$read, $said]));
+        // Another message from the same key that names the poke opens nothing a second time, and the hour does not begin again.
+        $pass($two->clock, 100);
+        $direct($two->receiver, $sent['inbox'], ['post' => $postId, 'reply_to' => $answer['reply_to'], 'text' => 'And one more thing.'], $two->sender->keys->public);
+        $more = $texts($two->sender);
+        $again = $notes($two->sender, 'contact_open');
+        $after = $two->sender->contactList();
+        $next = $restarted($two, 'sender')->contactList();
+        $check($more === ['And one more thing.'] && $again === [] && $after === [array_merge($ours, ['ends_in' => 3400])] && $next === $after,
+            'another message from the same key opens nothing again, and the next process holds the contact as it was opened: ' . $place, json_encode([$more, $again, $after, $next]));
+
+        $files = [];
+        foreach ([[$two->homeSender, 'knocker', $two->sender], [$two->homeReceiver, 'answerer', $two->receiver]] as [$path, $role, $runtime]) {
+            $file = $onDisk($path);
+            $one = $file['contacts'][0] ?? [];
+            $files[] = array_keys($file) === ['version', 'contacts'] && $file['version'] === 1 && count($file['contacts']) === 1 && array_keys($one) === Contact::CONTACT_FIELDS
+                && [$one['id'], $one['role'], $one['boot'], $one['ttl']] === [$postId, $role, 'boot-1', 3600] && $runtime->partners === [] && !is_file($path . DIRECTORY_SEPARATOR . 'partners.json');
+        }
+        $check($files === [true, true], 'each home writes its contact down in the fields and the order every runtime writes them, and no partner came of it: ' . $place);
+    }
+
+    // ---------------------------------------------------------------------- it ends, and nothing is left of it
+    $two = $pair();
+    [$postId] = $invited($two);
+    $two->receiver->pokeAnswer($postId, 'Hi.');
+    $pass($two->clock, 3599.5);
+    $last = array_column(array_merge($two->sender->contactList(), $two->receiver->contactList()), 'ends_in');
+    $pass($two->clock, 0.5);
+    $check($last === [1, 1] && $two->sender->contactList() === [] && $two->receiver->contactList() === [] && $two->sender->pokeList()['contacts'] === []
+        && $onDisk($two->homeSender) === ['version' => 1, 'contacts' => []] && $onDisk($two->homeReceiver) === ['version' => 1, 'contacts' => []]
+        && !str_contains((string) file_get_contents($two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json'), $two->sender->keys->public),
+        'a contact ends on the steady clock, and is out of the file as well, with the key and the address it held', json_encode($last));
+
+    $two = $pair();
+    [$postId] = $invited($two);
+    $two->receiver->pokeAnswer($postId, 'Hi.');
+    $pass($two->clock, 600);
+    $again = $restarted($two, 'receiver');
+    $held = array_map(static fn (array $one): array => [$one['id'], $one['role'], $one['state'], $one['ends_in']], $again->contactList());
+    $reused = $again->pokeAnswer($postId, 'Hi.');
+    $check($held === [[$postId, 'answerer', 'open', 3000]] && $reused['reused'] === true && array_column($again->contactList(), 'ends_in') === [3000],
+        'a contact is held by the next process, and the same words again are the same answer and the same contact', json_encode($held));
+    $other = $newClock('boot-2');
+    $other->wall = $two->clock->wall;
+    $other->steady = $two->clock->steady;
+    $fresh = $restarted($two, 'receiver', $other);
+    $check($fresh->contactList() === [] && $onDisk($two->homeReceiver) === ['version' => 1, 'contacts' => []], 'and never by another start of the machine, by the name the machine gives it');
+
+    foreach ([
+        'the steady clock began again' => [null, static function (\stdClass $clock): void { $clock->steady = 12.0; }],
+        'the calendar clock was set two hours forward' => [null, static function (\stdClass $clock): void { $clock->wall += 7200; }],
+        'the calendar clock was set two hours back' => [null, static function (\stdClass $clock): void { $clock->wall -= 7200; }],
+        'a machine with no clock of its own came up again a day later' => ['boot-1', static function (\stdClass $clock): void { $clock->steady += 30; $clock->boot = 'boot-2'; }],
+    ] as $what => [$boot, $change]) {
+        $two = $pair('open', $boot);
+        $invited($two);
+        $before = count($two->sender->contactList());
+        $pass($two->clock, 30);
+        $change($two->clock);
+        $check($before === 1 && $restarted($two, 'sender')->contactList() === [], 'clocks that do not fit the record end the contact: ' . $what);
+    }
+
+    // ------------------------------------------------------------------------------------- eight, and no more
+    $two = $pair();
+    $all = [];
+    $each = true;
+    for ($number = 0; $number < Contact::CONTACTS_MOST; $number++) {
+        $pass($two->clock, 10);
+        [$postId, $sent] = $invited($two, 'number ' . $number);
+        $all[] = $postId;
+        $each = $each && ($sent['contact']['id'] ?? null) === $postId;
+    }
+    $check($each && $ids($two->sender->contactList()) === $all, 'a home holds eight contacts, oldest first');
+    $pass($two->clock, 10);
+    [$ninth, $sent] = $invited($two, 'the ninth');
+    $check($sent['contact'] === null && $sent['contact_note'] === '8 contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in 3520 seconds. The poke is on the board, and its answer is read as before.'
+        && count($fake->posts) >= 9 && $ids($two->sender->contactList()) === $all, 'the ninth poke goes as a poke always went, with no contact held for it, and says so', json_encode($sent['contact_note'] ?? null));
+    $quiet = true;
+    foreach ($all as $postId) {
+        $quiet = $quiet && !array_key_exists('contact_note', $two->receiver->pokeAnswer($postId, 'Hi.'));
+    }
+    $answer = $two->receiver->pokeAnswer($ninth, 'Hi.');
+    $posts = array_map(static fn (array $entry): mixed => $entry['body']['post'] ?? null, $two->sender->read());
+    $check($quiet && $answer['outcome'] === 'delivered' && ($answer['contact_note'] ?? null) === '8 contacts are live in this home, which is the most it holds, so no contact is held for this one: what needs a contact waits until one of them ends, the first in 3600 seconds. The answer went as before, and the conversation goes on from the reply address in it.'
+        && $ids($two->receiver->contactList()) === $all && $posts === array_merge($all, [$ninth]),
+        'whoever is knocked on answers all nine, as it always could: eight contacts, and the ninth answer says why it has none', json_encode($answer['contact_note'] ?? null));
+    $two->receiver->scopeNew('door');
+    $two->receiver->pokeDoor('door');
+    $card = $two->receiver->scopeCard('door');
+    $before = count($fake->posts);
+    $full = $refusal(static fn () => $two->sender->pokeSend(null, null, null, null, null, Runtime::BOARD_TTL, null, $card['card'], $card['proof']));
+    $check($code($full) === 'contacts_full' && str_contains((string) $full?->getMessage(), 'Nothing was posted') && count($fake->posts) === $before,
+        'a poke sent with a card is sent to be in contact: with no room for one, nothing is posted', $code($full) . ' ' . $full?->getMessage());
+    $pass($two->clock, 3600 - 80);
+    $left = $ids($two->sender->contactList());
+    $knocked = $two->sender->pokeSend(null, null, null, null, null, Runtime::BOARD_TTL, null, $card['card'], $card['proof']);
+    $check($left === array_slice($all, 1) && ($knocked['contact']['card'] ?? null) === true && count($two->sender->contactList()) === Contact::CONTACTS_MOST, 'when the oldest is over there is room for one');
+
+    // ------------------------------------------------------------------------------------ a poke sent with a card
+    $two = $pair();
+    $door = $two->receiver->scopeNew('stue');
+    $two->receiver->pokeDoor('stue');
+    $card = $two->receiver->scopeCard('stue', 'stue-tv');
+    $before = array_keys($fake->posts);
+    $sent = $two->sender->pokeSend(null, null, null, null, 'From the card.', Runtime::BOARD_TTL, null, $card['card'], $card['proof']);
+    $postId = $sent['post']['id'];
+    $prefix = $two->receiver->keys->hashPrefix;
+    $post = $fake->posts[$postId] ?? [];
+    $check($sent['poke'] === ['card' => ['address' => $door['address'], 'key' => $two->receiver->keys->public, 'hash_prefix' => $prefix, 'name' => 'stue-tv', 'via' => []], 'note' => $note]
+        && $sent['contact'] === ['id' => $postId, 'role' => 'knocker', 'state' => 'waiting', 'hash_prefix' => $prefix, 'key' => $two->receiver->keys->public, 'w' => null, 'via' => [], 'card' => true, 'ends_in' => 3600]
+        && array_values(array_diff(array_keys($fake->posts), $before)) === [$postId] && [$post['scope'] ?? null, $post['tags'] ?? null, $post['kind'] ?? null, $post['text'] ?? null] === [$door['address'], ['poke.' . $prefix], 'need', 'From the card.']
+        && array_column($two->sender->scopeList(), 'name') === [],
+        'a poke sent with a card goes through the door on it, with the tag of the key that made the card, and the scope is posted to and never held', json_encode([$sent['poke'], $sent['contact'], $post]));
+    $two->receiver->pokes()->readOnce(0);
+    $poke = (array) ($two->receiver->pokeList()['pokes'][0] ?? []);
+    $check(($poke['id'] ?? null) === $postId && json_encode($poke['contact']->origins ?? null) === '[{"kind":"door","name":"stue"}]', 'its owner finds it as a poke through that door');
+    // Whoever read the poke could answer it. An answer signed by another key than the card's is handed over as any
+    // message is, and is not the contact.
+    $other = $open($home('other'), $two->clock);
+    $direct($other, $sent['inbox'], ['post' => $postId, 'reply_to' => str_repeat('a', 20), 'text' => 'I read the door too.'], $two->sender->keys->public);
+    $read = $texts($two->sender);
+    $mismatch = $notes($two->sender, 'contact_mismatch');
+    $check($read === ['I read the door too.'] && count($mismatch) === 1
+        && $mismatch[0]['what'] === 'A message on board names poke ' . $postId . ', and it is signed by another key than the one this contact is with. It is handed over as any message from that key is, and it is not the answer the contact waits for.'
+        && $two->sender->contactList() === [$sent['contact']], 'an answer signed by another key than the card\'s is handed over, said not to be the contact\'s, and the contact still waits', json_encode([$read, $mismatch]));
+    $answer = $two->receiver->pokeAnswer($postId, 'Hi from the living room.');
+    $read = $texts($two->sender);
+    $said = $notes($two->sender, 'contact_open');
+    $check($read === ['Hi from the living room.'] && $two->sender->contactList() === [array_merge($sent['contact'], ['state' => 'open', 'w' => $answer['reply_to']])] && count($said) === 1
+        && $said[0]['what'] === 'Poke ' . $postId . ' was answered by the key with prefix ' . $prefix . ', the key its card named. You are in contact for 3600 more seconds, at the reply address ' . $answer['reply_to'] . '.',
+        'the answer from the key on the card opens the contact, and is said to be from the key its card named', json_encode([$read, $said, $two->sender->contactList()]));
+
+    // A card for a scope that is no door: the poke carries the tag of the key on the card, so it is a poke all the same.
+    $two = $pair();
+    $two->receiver->scopeNew('team');
+    $card = $two->receiver->scopeCard('team');
+    $sent = $two->sender->pokeSend(null, null, null, null, null, Runtime::BOARD_TTL, null, $card['card'], $card['proof']);
+    $two->receiver->pokes()->readOnce(0);
+    $poke = (array) ($two->receiver->pokeList()['pokes'][0] ?? []);
+    $check(($poke['id'] ?? null) === $sent['post']['id'] && json_encode($poke['contact']->origins ?? null) === '[{"kind":"scope","name":"team"}]' && $two->receiver->pokeAnswer($sent['post']['id'], 'Hi.')['outcome'] === 'delivered',
+        'a card for a scope that is no door is knocked on as well');
+
+    // A card that is not good posts nothing.
+    foreach ([
+        'no proof' => 'card_unverified', 'the proof of another card' => 'card_invalid_proof', 'a card changed on the way' => 'card_invalid_proof', 'a card that has ended' => 'card_expired',
+        'text that is no card' => 'invalid_card', 'this home\'s own card' => 'invalid_poke', 'a card and a recipient' => 'invalid_poke', 'a card and a door' => 'invalid_poke', 'a proof and no card' => 'invalid_poke',
+    ] as $what => $expected) {
+        $two = $pair('door');
+        $door = $two->receiver->scopeNew('stue');
+        $good = $two->receiver->scopeCard('stue', 'door');
+        $another = $two->receiver->scopeCard('stue', 'other');
+        $ended = Cards::text($door['address'], $two->receiver->keys->public, time() - 1);
+        $two->sender->scopeNew('mine');
+        $own = $two->sender->scopeCard('mine');
+        $to = $two->receiver->keys->hashPrefix;
+        // [to, door, card, proof]
+        $given = [
+            'no proof' => [null, null, $good['card'], null],
+            'the proof of another card' => [null, null, $good['card'], $another['proof']],
+            'a card changed on the way' => [null, null, str_replace('n=door', 'n=dooq', $good['card']), $good['proof']],
+            'a card that has ended' => [null, null, $ended, Cards::proof($two->receiver->keys, $ended)],
+            'text that is no card' => [null, null, 'aamio:scope/short', $good['proof']],
+            'this home\'s own card' => [null, null, $own['card'], $own['proof']],
+            'a card and a recipient' => [$to, null, $good['card'], $good['proof']],
+            'a card and a door' => [null, 'support', $good['card'], $good['proof']],
+            'a proof and no card' => [$to, null, null, $good['proof']],
+        ][$what];
+        $posts = count($fake->posts);
+        $threads = count($fake->threads);
+        $refused = $refusal(static fn () => $two->sender->pokeSend($given[0], null, $given[1], null, null, Runtime::BOARD_TTL, null, $given[2], $given[3]));
+        $nothing = count($fake->posts) === $posts && count($fake->threads) === $threads && !isset($two->sender->channels['board']) && $two->sender->contactList() === [];
+        $knocked = $two->sender->pokeSend(null, null, null, null, null, Runtime::BOARD_TTL, null, $another['card'], $another['proof']);
+        $check($code($refused) === $expected && $nothing && ($knocked['contact']['key'] ?? null) === $two->receiver->keys->public,
+            'a card that is not good posts nothing, opens nothing and holds nothing, and the card as it was made is knocked on: ' . $what, $code($refused) . ' ' . $refused?->getMessage());
+    }
+
+    // ------------------------------------------------------------------------------------- who may answer
+    $two = $pair('open', 'boot-1', true);
+    $byName = $two->sender->pokeSend('receiver');
+    $record = $onDisk($two->homeSender)['contacts'][0] ?? [];
+    $check([$byName['contact']['hash_prefix'], $byName['contact']['key'], $byName['contact']['state']] === [$two->receiver->keys->hashPrefix, $two->receiver->keys->public, 'waiting']
+        && ($record['expect'] ?? null) === ['key' => $two->receiver->keys->public] && array_key_exists('w', $record) && $record['w'] === null, 'a poke to a partner expects the partner\'s key, and nobody has answered yet');
+    $two = $pair();
+    [$postId, $sent] = $invited($two);
+    $expect = $onDisk($two->homeSender)['contacts'][0]['expect'] ?? null;
+    $other = $open($home('other'), $two->clock);
+    $direct($other, $sent['inbox'], ['post' => $postId, 'reply_to' => str_repeat('b', 20), 'text' => 'Not the one.'], $two->sender->keys->public);
+    $read = count($two->sender->read());
+    $said = $notes($two->sender, 'contact_mismatch');
+    $check($expect === ['prefix' => $two->receiver->keys->hashPrefix] && $read === 1 && count($said) === 1 && str_contains($said[0]['what'], 'it is signed by a key with another prefix than the one the poke was for')
+        && $two->sender->contactList()[0]['state'] === 'waiting', 'a poke to a prefix expects a key with it: one with another prefix is handed over and is not the contact');
+
+    // ------------------------------------------------------------- the contact comes when the answer has left
+    // An inbox that asks for more work than a tool call is given time for. The time is estimated from 17 bits.
+    $two = $pair('scope');
+    [$postId, $sent] = $invited($two);
+    $fake->threads[$sent['inbox']]['gate'] = ['require' => ['pow' => ['bits' => 17, 'covers' => 1]]];
+    $two->receiver->client->workBudget = 0.000001;
+    $stopped = $two->receiver->pokeAnswer($postId, 'Hi.');
+    $none = $two->receiver->contactList();
+    $file = is_file($two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json');
+    $two->receiver->client->workBudget = null;
+    $pass($two->clock, 120);
+    $retried = array_column($two->receiver->outboxRetry($stopped['message_id']), 'status');
+    $held = array_map(static fn (array $one): array => [$one['id'], $one['role'], $one['key'], $one['w'], $one['ends_in']], $two->receiver->contactList());
+    $check($stopped['outcome'] === 'never_sent' && !array_key_exists('contact_note', $stopped) && $none === [] && $file === false && $retried === ['delivered']
+        && $held === [[$postId, 'answerer', $two->sender->keys->public, $sent['inbox'], 3600]],
+        'an answer stopped at a gate is no contact, and the retry that sends it makes the contact the answer would have, counted from when it left', json_encode([$stopped['outcome'], $none, $retried, $held]));
+
+    $two = $pair();
+    [$postId] = $invited($two);
+    $fake->refuse = true;
+    $refused = $two->receiver->pokeAnswer($postId, 'Hi.');
+    $fake->refuse = false;
+    $check($refused['outcome'] === 'refused' && $two->receiver->contactList() === [], 'an answer the inbox refused is no contact');
+
+    $two = $pair();
+    [$postId] = $invited($two);
+    $fake->lost = true;
+    $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
+    $fake->lost = false;
+    $first = array_column($two->receiver->contactList(), 'ends_in');
+    $pass($two->clock, 100);
+    $retried = array_column($two->receiver->outboxRetry($answer['message_id']), 'status');
+    $check($answer['outcome'] === 'unknown' && $first === [3600] && $retried === ['delivered'] && array_map(static fn (array $one): array => [$one['id'], $one['ends_in']], $two->receiver->contactList()) === [[$postId, 3500]]
+        && count($onDisk($two->homeReceiver)['contacts']) === 1, 'an answer whose own answer was lost may be with them, so they are in contact, and sent again it is the same contact and its hour does not begin again');
+
+    // A first answer is sealed. What anyone could have written in the clear opens nothing, also through a door, where
+    // whoever answers first is the contact.
+    $two = $pair('door');
+    [$postId, $sent] = $invited($two);
+    $direct($two->receiver, $sent['inbox'], ['post' => $postId, 'reply_to' => str_repeat('a', 20), 'text' => 'in the clear'], null);
+    $entry = $two->sender->read()[0] ?? [];
+    $still = $two->sender->contactList() === [$sent['contact']] && $notes($two->sender, 'contact_open') === [];
+    $two->receiver->pokeAnswer($postId, 'Hi.');
+    $two->sender->read();
+    $check([$entry['verified'] ?? null, $entry['encrypted'] ?? null, $entry['body']['post'] ?? null] === [true, false, $postId] && $still && $two->sender->contactList()[0]['state'] === 'open'
+        && count($notes($two->sender, 'contact_open')) === 1, 'a readable message that names the poke is not the contact\'s answer, and the sealed one that follows is');
+
+    // ------------------------------------------------------------------------------ the file, when it is wrong
+    $two = $pair();
+    $invited($two);
+    $path = $two->homeSender . DIRECTORY_SEPARATOR . 'contacts.json';
+    $empty = [];
+    foreach (['{not json', '[1, 2]', '{"version": 1, "contacts": {"a": 1}}', '{"version": 1, "contacts": [7, "x", null, {"id": 5}]}', "\xff\xfe"] as $broken) {
+        $two->sender->close();
+        file_put_contents($path, $broken);
+        $again = $restarted($two, 'sender');
+        $empty[] = $again->contactList() === [] && $again->pokeList()['contacts'] === [];
+    }
+    $again = $two->sender->pokeSend($two->receiver->keys->hashPrefix, null, null, null, 'once more');
+    $check($empty === [true, true, true, true, true] && $again['contact']['id'] === $again['post']['id'] && $ids($onDisk($two->homeSender)['contacts']) === [$again['post']['id']],
+        'contacts.json that cannot be read is no contacts, and stops nothing: the next contact is written over it', json_encode($empty));
+
+    $two = $pair();
+    // A folder where the file being written should be: nothing can be written there.
+    mkdir($two->homeSender . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    mkdir($two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    $posts = count($fake->posts);
+    [$postId, $sent] = $invited($two);
+    $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
+    $check(($sent['contact']['id'] ?? null) === $postId && count($fake->posts) === $posts + 1 && $answer['outcome'] === 'delivered' && count($two->receiver->contactList()) === 1,
+        'contacts.json that cannot be written costs no poke and no answer: the contacts are held by the process');
+    rmdir($two->homeSender . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    rmdir($two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+
+    // ------------------------------------------------------------------------------------------------ over MCP
+    $two = $pair();
+    $two->receiver->scopeNew('door');
+    $two->receiver->pokeDoor('door');
+    $card = $two->receiver->scopeCard('door');
+    $server = new McpServer($two->sender);
+    $sent = $server->dispatch('aamio_poke_send', ['card' => $card['card'], 'proof' => $card['proof']]);
+    $listed = $server->dispatch('aamio_pokes', []);
+    $refused = $server->dispatch('aamio_poke_send', ['card' => $card['card']]);
+    $send = array_values(array_filter(McpServer::coreTools(), static fn (array $tool): bool => $tool['name'] === 'aamio_poke_send'))[0] ?? [];
+    $properties = (array) ($send['inputSchema']['properties'] ?? []);
+    $plain = static fn (mixed $value): mixed => json_decode((string) json_encode($value), true);
+    $check(($sent['isError'] ?? null) === false && $plain($sent['structuredContent']['contact'] ?? null)['card'] === true && $plain($sent['structuredContent']['contact'])['key'] === $two->receiver->keys->public
+        && $plain($listed['structuredContent']['contacts'] ?? null) === [$plain($sent['structuredContent']['contact'])]
+        && ($refused['isError'] ?? null) === true && ($refused['structuredContent']['error_code'] ?? null) === 'card_unverified'
+        && array_keys($properties) === ['to', 'scope', 'door', 'card', 'proof', 'title', 'text', 'ttl', 'lang']
+        && $plain($properties['card']) === ['type' => 'string', 'maxLength' => 128, 'description' => 'a signed card, the line that starts aamio:scope/; alone with proof'] && $plain($properties['proof'])['maxLength'] === 105,
+        'over MCP a card is knocked on, the contacts are listed, and a card without its proof is the tool\'s refusal', json_encode([$sent['isError'] ?? null, $refused['structuredContent'] ?? null, array_keys($properties)]));
+
+    foreach ($opened as $runtime) {
+        $runtime->close();
+    }
+})();

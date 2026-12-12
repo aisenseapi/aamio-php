@@ -37,7 +37,7 @@ declare(strict_types=1);
  *   scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA]   (the signed card of a scope made here, and its proof)
  *   (scope card: --name is a name the readers may keep the scope under, --valid-for how many seconds the signed card is good, 60 to 86400, 3600 if left out, and --via the media you prefer answers over, alone and in order, separated by commas, as lan,internet: where you are reached on each comes from this machine's transports)
  *   poke list | poke show ID | poke watch | poke door SCOPE [--off] | poke listen on|off
- *   poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
+ *   poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--card CARD --proof PROOF] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
  *   poke answer ID --text TEXT
  *   (a poke is a contact invitation: a need on the board tagged poke.<the recipient's hash prefix>, or any need in a
  *   scope marked as a door. poke list reads the board first; poke show gives one in full, its words included, and
@@ -289,7 +289,7 @@ if ($command !== 'addon') {
         'poke watch' => [[], 0, [], []],
         'poke door' => [['scope'], 0, [], ['off']],
         'poke listen' => [['state'], 0, [], []],
-        'poke send' => [[], 0, ['to', 'scope', 'door', 'title', 'text', 'ttl', 'lang'], []],
+        'poke send' => [[], 0, ['to', 'scope', 'door', 'card', 'proof', 'title', 'text', 'ttl', 'lang'], []],
         'poke answer' => [['id'], 0, ['text'], []],
     ];
     $used = in_array($command, ['partner', 'outbox', 'board', 'scope', 'channel', 'transport', 'poke'], true) ? trim($command . ' ' . (string) ($args[1] ?? '')) : (string) $command;
@@ -769,7 +769,8 @@ try {
                     break;
                 case 'send':
                     // An hour unless less is asked for, as aamio-python's command line gives it.
-                    out($runtime->pokeSend($opts['to'] ?? null, $opts['scope'] ?? null, $opts['door'] ?? null, $opts['title'] ?? null, $opts['text'] ?? null, isset($opts['ttl']) ? (int) $opts['ttl'] : 3600, isset($opts['lang']) ? (string) $opts['lang'] : null));
+                    out($runtime->pokeSend($opts['to'] ?? null, $opts['scope'] ?? null, $opts['door'] ?? null, $opts['title'] ?? null, $opts['text'] ?? null, isset($opts['ttl']) ? (int) $opts['ttl'] : 3600, isset($opts['lang']) ? (string) $opts['lang'] : null,
+                        isset($opts['card']) ? (string) $opts['card'] : null, isset($opts['proof']) ? (string) $opts['proof'] : null));
                     break;
                 case 'answer':
                     // The answer is the outcome, whatever it is: delivered, or what was left open, with the id to settle it by.
