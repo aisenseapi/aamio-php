@@ -15,6 +15,7 @@ declare(strict_types=1);
  * Included by tests/run.php, with $check in scope.
  */
 
+require_once dirname(__DIR__) . '/addons/discovery/autoload.php';
 require_once dirname(__DIR__) . '/addons/earshot/autoload.php';
 require_once dirname(__DIR__) . '/addons/qrcast/autoload.php';
 
@@ -22,7 +23,9 @@ echo "the card: the shared vectors\n";
 
 (static function () use ($check): void {
     $vectors = json_decode((string) file_get_contents(__DIR__ . '/card_vectors.json'), true, 512, JSON_THROW_ON_ERROR);
+    // A card heard on the local network is the same card as well (aamio-discovery, from 0.4.0).
     $cards = [
+        'discovery' => [\Aamio\Discovery\Card::class, \Aamio\Discovery\Refused::class, \Aamio\Discovery\NotUnderstood::class],
         'earshot' => [\Aamio\Earshot\Card::class, \Aamio\Earshot\Refused::class, \Aamio\Earshot\NotUnderstood::class],
         'qrcast' => [\Aamio\Qrcast\Card::class, \Aamio\Qrcast\Refused::class, \Aamio\Qrcast\NotUnderstood::class],
     ];

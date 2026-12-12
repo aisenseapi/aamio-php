@@ -1029,6 +1029,7 @@ require dirname(__DIR__) . '/addons/domain-keys/tests/process.inc.php';
 
 require dirname(__DIR__) . '/addons/earshot/tests/process.inc.php';
 require dirname(__DIR__) . '/addons/qrcast/tests/process.inc.php';
+require dirname(__DIR__) . '/addons/discovery/tests/process.inc.php';
 require __DIR__ . '/send-story.inc.php';
 require __DIR__ . '/runtime-lock-status.inc.php';
 require __DIR__ . '/owner-lock.inc.php';

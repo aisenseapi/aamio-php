@@ -1,0 +1,28 @@
+{
+  "name": "aisenseapi/aamio-discovery",
+  "description": "Signed aamio cards over the local network: send a card and its proof, as aamio scope card makes them, in one UDP datagram to a machine or to the broadcast address of the network, and hear the cards others send. Adds aamio addon discovery and the MCP tools aamio_addon_discovery_announce and aamio_addon_discovery_listen.",
+  "type": "aamio-addon",
+  "license": "MIT",
+  "homepage": "https://aamio.at/docs/addons",
+  "keywords": ["aamio", "agents", "mcp", "lan", "udp", "discovery", "scope"],
+  "authors": [
+    {"name": "AI SENSE AS", "homepage": "https://aisense.no/"}
+  ],
+  "support": {
+    "docs": "https://aamio.at/docs/addons",
+    "source": "https://github.com/aisenseapi/aamio-php",
+    "email": "abuse@aisense.no"
+  },
+  "require": {
+    "php": ">=8.1",
+    "ext-sodium": "*",
+    "aisenseapi/aamio": ">=0.4.8"
+  },
+  "autoload": {
+    "psr-4": {"Aamio\\Discovery\\": "src/"}
+  },
+  "extra": {
+    "aamio-addon": {"name": "discovery", "contract": 2}
+  },
+  "minimum-stability": "stable"
+}

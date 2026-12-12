@@ -1,0 +1,226 @@
+<?php
+
+declare(strict_types=1);
+
+/*
+ * Discovery on contract 2: a signed card over the local network, sent in one datagram and heard for a while. The
+ * process is called as the core calls it, with the network and the clock in the test's hands, then with real sockets
+ * on this machine's loopback, and the real package through the core. Nothing here leaves the machine. The same checks
+ * as aamio-python's tests/test_discovery.py and the Node runtime's addons/discovery/test.
+ *
+ * Included by the core's tests/runtime.php, with $root, $check, $childPhp and $cliRun in scope.
+ */
+
+require_once dirname(__DIR__) . '/autoload.php';
+
+use Aamio\AddonProcess;
+use Aamio\Addons;
+use Aamio\Discovery\Card;
+use Aamio\Discovery\Datagrams;
+use Aamio\Discovery\Process;
+use Aamio\McpServer;
+
+echo "discovery: the process\n";
+
+(static function () use ($root, $check, $childPhp, $cliRun): void {
+    $proofs = json_decode((string) file_get_contents(dirname(__DIR__, 3) . '/tests/card_vectors.json'), true, 512, JSON_THROW_ON_ERROR)['proof'];
+    $signed = null;
+    $wrong = null;
+    foreach ($proofs['cases'] as $case) {
+        if ($case['id'] === 'valid') {
+            $signed = $case;
+        } elseif ($case['id'] === 'wrong_signer') {
+            $wrong = $case['proof'];
+        }
+    }
+    $now = $signed['now'];
+    $knocks = ['version' => '0.4.8', 'runtime' => 'php', 'contact' => 1];
+    $request = static fn (string $kind, string $call, array $arguments = [], ?array $core = null): array => ['aamio_addon' => 2, 'kind' => $kind, 'name' => $call, 'arguments' => $arguments,
+        'subject' => null, 'own_key' => null, 'state_dir' => null, 'deadline_seconds' => 90, 'aamio' => $core ?? ['version' => '0.4.8', 'runtime' => 'php']];
+    // The network as the process sees it: what was sent, and what a listening hears.
+    $network = static function (array $heard = [], ?\Throwable $error = null): \stdClass {
+        $net = (object) ['sent' => [], 'listened' => [], 'heard' => $heard, 'error' => $error];
+        $net->send = static function (string $data, string $host, int $port, ?string $source = null, bool $broadcast = false, int $repeat = 1, int $interval = 1) use ($net): int {
+            if ($net->error !== null) {
+                throw $net->error;
+            }
+            $net->sent[] = ['data' => $data, 'host' => $host, 'port' => $port, 'source' => $source, 'broadcast' => $broadcast, 'repeat' => $repeat, 'interval' => $interval];
+
+            return $repeat;
+        };
+        $net->listen = static function (string $bind, int $port, int $seconds, ?array $within = null) use ($net): array {
+            if ($net->error !== null) {
+                throw $net->error;
+            }
+            $net->listened[] = [$bind, $port, $seconds, $within === null ? null : $within['address'] . '/' . $within['prefix']];
+
+            return ['bound' => [$bind . ':' . $port], 'heard' => $net->heard, 'received' => count($net->heard), 'ignored' => 0, 'reasons' => []];
+        };
+
+        return $net;
+    };
+    $run = static fn (array $asked, \stdClass $net, int $at = 0): array => Process::handle($asked, ['send' => $net->send, 'receive' => $net->listen, 'clock' => static fn (): int => $at !== 0 ? $at : $now]);
+    $datagram = static fn (?string $text = null, ?string $proof = null): string => Datagrams::cardDatagram($text ?? $signed['card'], $proof ?? $signed['proof']);
+
+    $probe = $run(['aamio_addon' => 2, 'kind' => 'probe'], $network());
+    $other = $run(['aamio_addon' => 1, 'kind' => 'command', 'name' => 'listen'], $network());
+    $unknown = $run($request('command', 'scan'), $network());
+    $manifest = json_decode((string) file_get_contents(dirname(__DIR__) . '/aamio-addon.json'), true);
+    $check($probe === ['result' => ['ok' => true, 'name' => 'discovery', 'version' => Process::VERSION, 'aamio_addon' => 2], 'exit_code' => 0, 'is_error' => false]
+        && $other['result']['reason'] === 'not_contract_2' && $unknown['result']['reason'] === 'unknown_call' && ($manifest['version'] ?? null) === Process::VERSION,
+        'a probe names the add-on, and a request on another contract or for another call is refused');
+
+    foreach ([['command', 'announce'], ['tool', 'aamio_addon_discovery_announce']] as [$kind, $call]) {
+        $net = $network();
+        $said = $run($request($kind, $call, ['card' => $signed['card'], 'proof' => $signed['proof'], 'to' => '192.168.1.31', 'source' => '192.168.1.20', 'port' => '47500', 'repeat' => 3, 'interval' => '2']), $net);
+        $check($said['exit_code'] === 0 && $said['result']['status'] === 'sent' && $said['result']['to'] === '192.168.1.31:47500' && $said['result']['datagrams'] === 3
+            && $said['result']['bytes'] === strlen($datagram()) && $said['result']['card'] === Card::read($signed['card'])
+            && $net->sent === [['data' => "AC1\n" . $signed['card'] . "\n" . $signed['proof'], 'host' => '192.168.1.31', 'port' => 47500, 'source' => '192.168.1.20', 'broadcast' => false, 'repeat' => 3, 'interval' => 2]],
+            'a signed card goes in one datagram to one machine: ' . $kind, json_encode($said));
+    }
+
+    $wrongs = [];
+    foreach ([['192.168.1.20/24', '192.168.1.255'], ['192.168.1.20/25', '192.168.1.127'], ['192.168.0.200/23', '192.168.1.255'], ['10.1.2.3/8', '10.255.255.255'], ['172.16.5.9/30', '172.16.5.11']] as [$cidr, $broadcast]) {
+        $net = $network();
+        $said = $run($request('command', 'announce', ['card' => $signed['card'], 'proof' => $signed['proof'], 'broadcast' => $cidr]), $net);
+        if ($said['exit_code'] !== 0 || $said['result']['to'] !== $broadcast . ':47475' || [$net->sent[0]['host'], $net->sent[0]['source'], $net->sent[0]['broadcast']] !== [$broadcast, explode('/', $cidr)[0], true]) {
+            $wrongs[] = $cidr;
+        }
+    }
+    $check($wrongs === [], 'a broadcast goes to the broadcast address the prefix gives, and never one guessed', implode(', ', $wrongs));
+
+    $wrongs = [];
+    foreach ([
+        [[], 'invalid_target'], [['to' => '192.168.1.31', 'broadcast' => '192.168.1.20/24'], 'invalid_target'], [['broadcast' => '192.168.1.20/24', 'source' => '192.168.1.20'], 'invalid_source'],
+        [['to' => '8.8.8.8'], 'invalid_to'], [['to' => '0.0.0.0'], 'invalid_to'], [['to' => '224.0.0.1'], 'invalid_to'], [['to' => 'printer.local'], 'invalid_to'],
+        [['to' => '100.64.0.1'], 'invalid_to'], [['to' => '192.168.01.31'], 'invalid_to'], [['to' => '192.168.1.31', 'source' => '8.8.4.4'], 'invalid_source'],
+        [['broadcast' => '192.168.1.20'], 'invalid_broadcast'], [['broadcast' => '192.168.1.20/255.255.255.0'], 'invalid_broadcast'], [['broadcast' => '192.168.01.20/24'], 'invalid_broadcast'],
+        [['broadcast' => '192.168.1.20/31'], 'invalid_broadcast'], [['broadcast' => '192.168.1.255/24'], 'invalid_broadcast'], [['broadcast' => '192.168.1.0/24'], 'invalid_broadcast'],
+        [['broadcast' => '127.0.0.1/8'], 'invalid_broadcast'], [['broadcast' => '8.8.8.8/24'], 'invalid_broadcast'], [['to' => '192.168.1.31', 'port' => '0'], 'invalid_port'],
+        [['to' => '192.168.1.31', 'port' => 65536], 'invalid_port'], [['to' => '192.168.1.31', 'repeat' => 11], 'invalid_repeat'], [['to' => '192.168.1.31', 'interval' => '31'], 'invalid_interval'],
+    ] as [$arguments, $reason]) {
+        $net = $network();
+        $said = $run($request('command', 'announce', ['card' => $signed['card'], 'proof' => $signed['proof']] + $arguments), $net);
+        if ($said['exit_code'] !== 2 || ($said['result']['reason'] ?? null) !== $reason || !str_ends_with($said['result']['fix'] ?? '', 'Nothing was sent.') || $net->sent !== []) {
+            $wrongs[] = json_encode($arguments) . ' ' . json_encode($said['result']);
+        }
+    }
+    $check($wrongs === [], 'an address, a port or a count that cannot be used sends nothing', implode('; ', $wrongs));
+
+    $wrongs = [];
+    foreach ([
+        [['card' => 'aamio:scope/k7rq2m4xw5tbz3yd6ena', 'proof' => $signed['proof']], $now, 'card_invalid_proof'], [['card' => $signed['card']], $now, 'card_unverified'],
+        [['card' => $signed['card'], 'proof' => $wrong], $now, 'card_invalid_proof'], [['card' => $signed['card'], 'proof' => $signed['proof']], 2000000000, 'card_expired'],
+        [['card' => 'not a card', 'proof' => $signed['proof']], $now, 'invalid_card'], [['card' => 7, 'proof' => $signed['proof']], $now, 'invalid_card'],
+    ] as [$arguments, $at, $reason]) {
+        $net = $network();
+        $said = $run($request('command', 'announce', ['to' => '192.168.1.31'] + $arguments), $net, $at);
+        if ($said['exit_code'] !== 2 || ($said['result']['reason'] ?? null) !== $reason || $net->sent !== []) {
+            $wrongs[] = $reason . ' ' . json_encode($said['result']);
+        }
+    }
+    $check($wrongs === [], 'only a signed card that is good is announced', implode('; ', $wrongs));
+
+    $said = $run($request('command', 'announce', ['card' => $signed['card'], 'proof' => $signed['proof'], 'to' => '192.168.1.31']), $network([], new \RuntimeException('Network is unreachable')));
+    $check($said['exit_code'] === 5 && $said['result']['reason'] === 'not_sent' && str_contains($said['result']['fix'], 'Network is unreachable'), 'a datagram the system would not send is said as unreachable');
+
+    $otherCard = 'aamio:scope/m2n3p4q5r6s7t2u3v4w5?t=1900000000';
+    $heard = [['192.168.1.31:51000', $datagram()], ['192.168.1.31:51000', $datagram()], ['192.168.1.40:52000', $datagram()], ['192.168.1.41:53000', $datagram(null, $wrong)],
+        ['192.168.1.42:54000', "AC1\n" . $otherCard . "\n" . $signed['proof']], ['192.168.1.43:55000', 'hello'], ['192.168.1.44:56000', "AC1\nnot a card\n" . $signed['proof']],
+        ['192.168.1.45:57000', "AC1\n" . $signed['card']], ['192.168.1.46:58000', "AC1\n\xff\xfe\n"]];
+    $net = $network($heard);
+    $said = $run($request('command', 'listen', ['bind' => '192.168.1.20', 'broadcast' => '192.168.1.20/24', 'seconds' => '20'], $knocks), $net);
+    $result = $said['result'];
+    [$verified, $wrongCard, $unsigned] = $result['cards'] + [null, null, null];
+    $check($net->listened === [['192.168.1.20', 47475, 20, '192.168.1.0/24']] && $said['exit_code'] === 0 && $result['status'] === 'heard' && $result['bound'] === ['192.168.1.20:47475'] && $result['seconds'] === 20
+        && $verified['signature'] === 'verified' && $verified['heard_from'] === ['192.168.1.31:51000', '192.168.1.40:52000'] && $verified['signed_by'] === Card::read($signed['card'])['key']
+        && $verified['signed'] === ['card' => $signed['card'], 'proof' => $signed['proof']] && $verified['card'] === Card::read($signed['card'])
+        && str_contains($verified['note'], 'untrusted input') && str_contains($verified['note'], 'says nothing of whose key it is')
+        && $verified['knock'] === 'aamio poke send --card "' . $signed['card'] . '" --proof ' . $signed['proof'] . ' knocks on whoever made the card: they see your poke and may answer once, sealed to your key.'
+        && $wrongCard['signature'] === 'invalid_proof' && $wrongCard['heard_from'] === ['192.168.1.41:53000'] && !isset($wrongCard['signed']) && !isset($wrongCard['knock'])
+        && $unsigned['signature'] === 'invalid_proof' && $unsigned['card']['address'] === 'm2n3p4q5r6s7t2u3v4w5' && !isset($unsigned['knock'])
+        && $result['received_datagrams'] === 9 && $result['ignored_datagrams'] === 4 && $result['ignored_reasons'] === ['not_a_card' => 3, 'not_understood' => 1],
+        'cards heard come back once each with what their proof says', json_encode($result));
+
+    $net = $network([['192.168.1.31:51000', $datagram()]]);
+    $plain = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $net);
+    $tool = $run($request('tool', 'aamio_addon_discovery_listen', ['bind' => '192.168.1.20'], $knocks), $net);
+    $check(!isset($plain['result']['cards'][0]['knock']) && str_starts_with($tool['result']['cards'][0]['knock'] ?? '', 'aamio_poke_send with the card and the proof in signed'),
+        'a card is told how to knock only to a core that knocks, and in its own words over MCP');
+
+    $expires = Card::read($signed['card'])['expires_at'];
+    $still = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $net, $expires + 120);
+    $ended = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $net, $expires + 121);
+    $check($still['result']['status'] === 'heard' && $ended['exit_code'] === 3 && $ended['result']['status'] === 'nothing_heard' && $ended['result']['ignored_reasons'] === ['card_expired' => 1]
+        && str_contains($ended['result']['note'], 'No card was heard in 10 seconds'), 'a card that ended is passed over two minutes after its time');
+
+    $wrongs = [];
+    foreach ([[[], 'invalid_bind'], [['bind' => '0.0.0.0'], 'invalid_bind'], [['bind' => '8.8.8.8'], 'invalid_bind'], [['bind' => '192.168.1.20', 'broadcast' => '192.168.1.21/24'], 'invalid_broadcast'],
+        [['bind' => '192.168.1.20', 'seconds' => 61], 'invalid_seconds'], [['bind' => '192.168.1.20', 'seconds' => '0'], 'invalid_seconds'], [['bind' => '192.168.1.20', 'port' => 'x'], 'invalid_port']] as [$arguments, $reason]) {
+        $net = $network();
+        $said = $run($request('command', 'listen', $arguments), $net);
+        if ($said['exit_code'] !== 2 || ($said['result']['reason'] ?? null) !== $reason || $net->listened !== []) {
+            $wrongs[] = $reason . ' ' . json_encode($said['result']);
+        }
+    }
+    $check($wrongs === [], 'a listening on an address that cannot be used hears nothing', implode('; ', $wrongs));
+    $said = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $network([], new \RuntimeException('Address already in use')));
+    $check($said['exit_code'] === 5 && $said['result']['reason'] === 'cannot_listen' && str_contains($said['result']['fix'], 'another program holds the port'), 'a port that cannot be listened on is said as unreachable');
+
+    // Real sockets on the loopback: a port nothing holds now, as a probe bound to port 0 is given.
+    $probe = stream_socket_server('udp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND);
+    $port = (int) substr((string) stream_socket_get_name($probe, false), strlen('127.0.0.1:'));
+    fclose($probe);
+    // A second listener cannot share the port: one bound here holds it while the process asks for it. PHP on Windows sets
+    // SO_REUSEADDR on a UDP socket whatever it is asked, so there two can share a port, and the README says so.
+    if (PHP_OS_FAMILY === 'Windows') {
+        echo "  skip  one listener alone on a port: PHP on Windows lets a second one share it\n";
+    } else {
+        $holder = stream_socket_server('udp://127.0.0.1:' . $port, $errno, $errstr, STREAM_SERVER_BIND, stream_context_create(['socket' => ['so_reuseaddr' => false]]));
+        $second = Process::handle($request('command', 'listen', ['bind' => '127.0.0.1', 'port' => (string) $port, 'seconds' => '1']), ['clock' => static fn (): int => $now]);
+        fclose($holder);
+        $check($second['exit_code'] === 5 && $second['result']['reason'] === 'cannot_listen', 'the port is held by one listener alone', json_encode($second['result']));
+    }
+    // A child sends a datagram that is too large and the card half a second after it starts, while this process listens.
+    $sender = $root . DIRECTORY_SEPARATOR . 'discovery-sender.php';
+    file_put_contents($sender, '<?php require ' . var_export(dirname(__DIR__) . '/autoload.php', true) . '; usleep(500000); '
+        . '\Aamio\Discovery\Datagrams::send(str_repeat("x", \Aamio\Discovery\Datagrams::MAX_DATAGRAM + 1), "127.0.0.1", ' . $port . '); '
+        . 'echo json_encode(\Aamio\Discovery\Process::handle(["aamio_addon" => 2, "kind" => "command", "name" => "announce", "arguments" => ["card" => ' . var_export($signed['card'], true)
+        . ', "proof" => ' . var_export($signed['proof'], true) . ', "to" => "127.0.0.1", "port" => "' . $port . '", "repeat" => 2]], ["clock" => static fn (): int => ' . $now . ']));');
+    $child = proc_open(array_merge($childPhp, [$sender]), [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    $got = Datagrams::listen('127.0.0.1', $port, 3);
+    $sent = json_decode((string) stream_get_contents($pipes[1]), true);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    proc_close($child);
+    $cards = array_values(array_filter($got['heard'], static fn (array $one): bool => $one[1] === $datagram()));
+    $check(($sent['exit_code'] ?? null) === 0 && ($sent['result']['datagrams'] ?? null) === 2 && $got['received'] === 3 && $got['reasons'] === ['too_large' => 1] && count($cards) === 2
+        && str_starts_with($cards[0][0], '127.0.0.1:'), 'a card announced on the loopback is heard, and a datagram larger than the most is counted and passed over', json_encode([$sent, $got['reasons'], $got['received']]));
+
+    // The real package, through the core.
+    putenv('AAMIO_ADDONS=' . dirname(__DIR__));
+    Addons::reset();
+    AddonProcess::resetLimits();
+    $cli = static fn (array $words, string $home): array => $cliRun(array_merge($childPhp, [dirname(__DIR__, 3) . '/bin/aamio', '--home', $home, '--host', 'https://fake.test', '--no-archive'], $words));
+    $home = $root . DIRECTORY_SEPARATOR . 'discovery-home';
+    [$code, $out] = $cli(['addon', 'list'], $home);
+    $row = json_decode($out, true)['addons'][0] ?? [];
+    $tools = [];
+    foreach (Addons::tools(McpServer::coreTools()) as $tool) {
+        $tools[$tool['name']] = $tool;
+    }
+    $check($code === 0 && ($row['name'] ?? null) === 'discovery' && ($row['version'] ?? null) === Process::VERSION && ($row['commands'] ?? null) === ['announce', 'listen']
+        && ($row['mcp_tools'] ?? null) === ['aamio_addon_discovery_announce', 'aamio_addon_discovery_listen'] && ($tools['aamio_addon_discovery_listen']['annotations']['readOnlyHint'] ?? null) === true
+        && ($tools['aamio_addon_discovery_announce']['annotations']['readOnlyHint'] ?? null) === false, 'the core lists discovery from its manifest and offers its two tools', $out);
+    $probe = stream_socket_server('udp://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND);
+    $free = (string) substr((string) stream_socket_get_name($probe, false), strlen('127.0.0.1:'));
+    fclose($probe);
+    [$code, $out] = $cli(['addon', 'discovery', 'listen', '--bind', '127.0.0.1', '--port', $free, '--seconds', '1'], $home);
+    $quiet = json_decode($out, true) ?? [];
+    [$code2, $out2] = $cli(['addon', 'discovery', 'announce', $signed['card'], $signed['proof'], '--to', '8.8.8.8'], $home);
+    $check($code === 3 && ($quiet['status'] ?? null) === 'nothing_heard' && $code2 === 2 && (json_decode($out2, true)['reason'] ?? null) === 'invalid_to'
+        && !is_dir($home . DIRECTORY_SEPARATOR . 'addons' . DIRECTORY_SEPARATOR . 'discovery'), 'on the command line a listening that hears nothing says so with exit code 3, and a public address is refused', $out . $out2);
+    putenv('AAMIO_ADDONS');
+    Addons::reset();
+    AddonProcess::resetLimits();
+})();
