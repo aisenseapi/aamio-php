@@ -131,6 +131,19 @@ A PHP without the sodium extension cannot check a proof: it reads a signed card 
 shows no signed card. The core starts the add-on with the PHP it runs on and none of its `-d` options, so load
 sodium in that PHP's php.ini.
 
+A signed card heard also comes as text, in `signed`, with `card` and `proof`:
+what `broadcast-signed` and qrcast's `show-signed` take, and what a knock
+takes. When the core beside the add-on knocks on signed cards, the answer says
+how in `knock`: `aamio poke send --card CARD --proof PROOF` (`aamio_poke_send`
+over MCP) sends a poke through the door on the card, and only the key that made
+the card can be the contact. After their answer the two of you are a contact
+for up to an hour, never a partner, and `aamio poke pair` makes you partners
+when both owners find the same six digits on the two machines, with the card's
+medium bound when both machines have a transport for it. A card heard without a
+proof that fits it is not knocked on, and `knock` says the way by its write
+address instead. A core says whether it knocks when it asks, so with an older
+one the answer has no `knock`, and the way by hand in `bind` is as it was.
+
 ## Two engines
 
 The engine makes and reads the sound. aisense, the default, does it at

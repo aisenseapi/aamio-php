@@ -1,0 +1,839 @@
+<?php
+
+declare(strict_types=1);
+
+// Included by runtime.php, sharing its fake service and its checks.
+//
+// Pairing: two keys in contact become partners, when each owner has said the six digits the other side shows. The
+// steps, the code and what each side makes of a step are held by pair_vectors.json; here it is the runtime that keeps
+// the pairing with its contact, sends and reads the steps, takes each owner's word and writes the partner. The checks
+// follow the tests aamio-python and the Node runtime have for the same thing, since the two sides of a pairing may run
+// any two of the runtimes, and a home is shared.
+use Aamio\Addons;
+use Aamio\Cards;
+use Aamio\Codec;
+use Aamio\Coded;
+use Aamio\Contact;
+use Aamio\Keys;
+use Aamio\McpServer;
+use Aamio\Pair;
+use Aamio\Runtime;
+
+echo "pairing\n";
+
+(static function () use ($check, $fake, $root): void {
+    $silent = static function (string $line): void {
+    };
+    // The fake keeps the time it was made at, and the runtime reads the machine's clock: here they are the same again.
+    $fake->now = time();
+    $made = 0;
+    $home = static function (string $name) use ($root, &$made): string {
+        $path = $root . DIRECTORY_SEPARATOR . 'pairing-' . (++$made) . '-' . $name;
+        mkdir($path, 0700, true);
+
+        return $path;
+    };
+    $pass = static function (\stdClass $clock, int|float $seconds): void {
+        $clock->wall += $seconds;
+        $clock->steady += $seconds;
+    };
+    $open = static function (string $path, \stdClass $clock) use ($silent): Runtime {
+        $runtime = new Runtime($path, 'https://fake.test', null, true, $silent);
+        $runtime->contactClock = static fn (): array => [$clock->wall, $clock->steady, $clock->boot];
+
+        return $runtime;
+    };
+    $onDisk = static fn (Runtime $runtime): array => json_decode((string) file_get_contents($runtime->home . DIRECTORY_SEPARATOR . 'contacts.json'), true, 512, JSON_THROW_ON_ERROR);
+    $kept = static function (Runtime $runtime, string $postId) use ($onDisk): ?array {
+        foreach ($onDisk($runtime)['contacts'] as $one) {
+            if ($one['id'] === $postId) {
+                return $one['pair'] ?? null;
+            }
+        }
+
+        return null;
+    };
+    $refusal = static function (callable $act): ?\Throwable {
+        try {
+            $act();
+        } catch (\Throwable $error) {
+            return $error;
+        }
+
+        return null;
+    };
+    $code = static fn (?\Throwable $error): ?string => $error instanceof Coded ? $error->errorCode() : ($error === null ? null : get_class($error));
+    $refused = static fn (callable $act): ?string => $code($refusal($act));
+    $notes = static fn (Runtime $runtime, string $state): array => array_values(array_filter($runtime->attentionTaken(), static fn (array $one): bool => ($one['state'] ?? null) === $state));
+    // The steps of a pairing a read hands over, as whoever reads the messages sees them.
+    $steps = static function (Runtime $runtime): array {
+        $found = [];
+        foreach ($runtime->read() as $entry) {
+            if (is_array($entry['body']['data'] ?? null) && array_key_exists('aamio_pair', $entry['body']['data'])) {
+                $found[] = $entry['body']['data']['aamio_pair'];
+            }
+        }
+
+        return $found;
+    };
+    $taken = static fn (Runtime $runtime): array => array_column($steps($runtime), 'taken');
+    $names = static fn (Runtime $runtime): array => array_column($runtime->partnerList(), 'name');
+    $view = static fn (string $state, string $by, array $more = []): array => array_merge(
+        ['state' => $state, 'started_by' => $by, 'code' => null, 'you' => null, 'they' => null, 'name' => null, 'bound' => null, 'why' => null], $more);
+
+    // Two homes in contact: the sender knocked, the receiver answered, and the sender has read the answer. With a
+    // card, the receiver made it and the sender knocked on it.
+    $inContact = static function (?callable $knock = null) use ($home, $open): \stdClass {
+        $two = (object) ['clock' => (object) ['wall' => 1797000000, 'steady' => 5000.0, 'boot' => 'boot-1']];
+        $two->sender = $open($home('sender'), $two->clock);
+        $two->receiver = $open($home('receiver'), $two->clock);
+        $two->sent = $knock === null ? $two->sender->pokeSend($two->receiver->keys->hashPrefix) : $knock($two);
+        [$status] = $two->receiver->pokes()->readOnce(0);
+        if ($status !== 200) {
+            throw new \RuntimeException('the fake board answered ' . $status);
+        }
+        $two->postId = $two->sent['post']['id'];
+        $two->answer = $two->receiver->pokeAnswer($two->postId, 'Hi.');
+        $two->sender->read();
+        $two->sender->attentionTaken();
+
+        return $two;
+    };
+    // Two in contact with the six digits known on both sides.
+    $toTheCode = static function (string $starter = 'knocker') use ($inContact, $taken): \stdClass {
+        $two = $inContact();
+        [$first, $second] = $starter === 'knocker' ? [$two->sender, $two->receiver] : [$two->receiver, $two->sender];
+        $two->went = [$first->pokePair($two->postId)['did'], $taken($second), $second->pokePair($two->postId)['did'], $taken($first)];
+        $two->code = $first->pokePair($two->postId)['contact']['pair']['code'];
+        $two->went[] = $taken($second);
+        $first->attentionTaken();
+        $second->attentionTaken();
+
+        return $two;
+    };
+    $wentRight = static fn (\stdClass $two): bool => $two->went === ['asked', ['asked'], 'joined', ['answered'], ['code']];
+    // The same home after its process stopped and started again.
+    $restarted = static function (\stdClass $two, string $side) use ($open): Runtime {
+        $path = $two->$side->home;
+        $two->$side->close();
+        $two->$side = $open($path, $two->clock);
+
+        return $two->$side;
+    };
+    // A step written straight at the other side's board inbox, sealed and signed, as any client could write it.
+    $stepFrom = static function (\stdClass $two, string $from, array $step): void {
+        [$sender, $recipient, $w] = $from === 'receiver' ? [$two->receiver, $two->sender, $two->sent['inbox']] : [$two->sender, $two->receiver, $two->answer['reply_to']];
+        $sender->client->send($w, $sender->keys->seal($recipient->keys->public, Codec::json(['from' => $sender->keys->hashPrefix, 'text' => Pair::TEXT, 'data' => ['aamio_pair' => ['v' => 1] + $step]])), true, null);
+    };
+    $other = static fn (string $digits): string => str_pad((string) (((int) $digits + 1) % 1000000), 6, '0', STR_PAD_LEFT);
+    $newName = 'a new partner\'s name is 1 to 32 letters, digits, dots, dashes and underscores, starting with a letter or a digit. '
+        . 'A name that is in the address book already stays as it is, and is given exactly to replace its key';
+
+    // ------------------------------------------------- two in contact become partners when both owners say the digits
+    $two = $inContact();
+    [$knocker, $answerer, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $asked = $knocker->pokePair($postId);
+    $mine = $kept($knocker, $postId);
+    $check($asked['did'] === 'asked' && $asked['contact']['pair'] === $view('invited', 'you') && !array_key_exists('outbox', $asked)
+        && $asked['note'] === 'You asked to become partners. Nothing more happens until they join: a read brings their number in, and aamio poke pair ' . $postId . ' then shows the six digits.',
+        'whoever starts asks, and waits for the other side to join', json_encode($asked));
+    $check(array_keys($mine) === Pair::FIELDS && $mine['role'] === 'a' && $mine['commit'] === Pair::commitment($postId, $knocker->keys->public, $answerer->keys->public, $mine['mine']) && strlen($mine['mine']) === 32
+        && $mine['out']['step'] === 'commit' && isset($knocker->outbox[$mine['out']['id']]) && array_keys($onDisk($knocker)['contacts'][0]) === array_merge(Contact::CONTACT_FIELDS, ['pair']),
+        'its number is locked in a commitment, and the pairing is kept with its contact, after the fields a contact has', json_encode($mine));
+    $waiting = $knocker->pokePair($postId);
+    $check($waiting['did'] === 'nothing' && $waiting['contact']['pair']['state'] === 'invited', 'asked again it waits, and sends nothing');
+
+    $came = $steps($answerer);
+    $said = $notes($answerer, 'pair_asked');
+    $check($came === [['id' => $postId, 'step' => 'commit', 'taken' => 'asked', 'note' => 'They ask to become partners. aamio poke pair ' . $postId . ' joins, and nothing is sent before you do.']]
+        && count($said) === 1 && $said[0]['channel'] === 'contact ' . $postId && $said[0]['what'] === 'Pairing with the contact ' . $postId . ': ' . $came[0]['note']
+        && $steps($knocker) === [] && $kept($answerer, $postId)['state'] === 'asked' && $kept($answerer, $postId)['mine'] === null && $answerer->pokeList()['contacts'][0]['pair']['state'] === 'asked',
+        'a read on the other side takes the step and sends nothing: joining is its owner\'s to do', json_encode($came));
+    $joined = $answerer->pokePair($postId);
+    $check($joined['did'] === 'joined' && $joined['contact']['pair']['state'] === 'joined' && $joined['contact']['pair']['started_by'] === 'them'
+        && $joined['note'] === 'You joined. A read brings their number in, and aamio poke pair ' . $postId . ' then shows the six digits.', 'the other side joins with a number of its own');
+
+    $got = $taken($knocker);
+    $stepNotes = count($notes($knocker, 'pair_step'));
+    $shown = $knocker->pokePair($postId);
+    $digits = Pair::code($postId, $knocker->keys->public, $answerer->keys->public, $mine['mine'], $kept($answerer, $postId)['mine']);
+    $check($got === ['answered'] && $stepNotes === 1 && $shown['did'] === 'showed' && $shown['contact']['pair']['state'] === 'code' && $shown['contact']['pair']['code'] === $digits
+        && $shown['note'] === 'This side shows ' . $digits . '. Get the six digits the other side shows by a way you trust, side by side or read aloud, and never in a message through this contact. '
+            . 'When they are the same: aamio poke pair ' . $postId . ' --code DIGITS --name NAME, with their digits and the name you want them under. '
+            . 'When they differ, somebody may stand between you: aamio poke pair ' . $postId . ' --no ends it, and nobody is added.',
+        'whoever started shows its number, and knows the six digits', json_encode($shown));
+    $got = $taken($answerer);
+    $seen = $answerer->pokePair($postId);
+    $check($got === ['code'] && $seen['did'] === 'nothing' && $seen['contact']['pair']['code'] === $digits, 'and both sides show the same six digits');
+
+    $yes = $knocker->pokePair($postId, $digits, 'kari');
+    $check($yes['did'] === 'said_yes' && $yes['contact']['pair']['you'] === 'yes' && $yes['contact']['pair']['state'] === 'code' && $knocker->partnerList() === []
+        && $yes['note'] === 'You have said yes. When their yes has come, which a read brings in, kari is written as your partner.' && $knocker->pokePair($postId, $digits, 'kari')['did'] === 'nothing',
+        'one owner\'s yes writes nobody, and said again it is the same yes', json_encode($yes));
+    $got = $taken($answerer);
+    $before = $answerer->partnerList();
+    $done = $answerer->pokePair($postId, substr($digits, 0, 3) . ' ' . substr($digits, 3), 'ola');
+    $check($got === ['heard_yes'] && $before === [] && $done['did'] === 'said_yes' && $done['contact']['pair'] === $view('done', 'them', ['you' => 'yes', 'they' => 'yes', 'name' => 'ola'])
+        && $answerer->partnerList() === [['name' => 'ola', 'key' => $knocker->keys->public, 'hash_prefix' => $knocker->keys->hashPrefix]]
+        && $done['note'] === 'ola is your partner now, in the address book. The contact ends at its time, and the partner stays.' && $knocker->partnerList() === [],
+        'their yes alone writes nobody, and the partner is written when this owner has said yes and theirs has come', json_encode($done));
+    $got = $taken($knocker);
+    $told = $notes($knocker, 'pair_done');
+    $check($got === ['agreed'] && $knocker->partnerList() === [['name' => 'kari', 'key' => $answerer->keys->public, 'hash_prefix' => $answerer->keys->hashPrefix]]
+        && count($told) === 1 && $told[0]['what'] === 'The contact ' . $postId . ' is your partner now, as kari in the address book.' && $kept($knocker, $postId)['state'] === 'done' && $kept($answerer, $postId)['state'] === 'done'
+        && $knocker->pokeList()['contacts'][0]['pair'] === $view('done', 'you', ['you' => 'yes', 'they' => 'yes', 'name' => 'kari']),
+        'and on the side that said yes first, as the read that brought their yes ended', json_encode($told));
+    $check(in_array($answerer->keys->public, $fake->threads[$knocker->whoami()['inbox']]['allow'], true) && in_array($knocker->keys->public, $fake->threads[$answerer->whoami()['inbox']]['allow'], true)
+        && $knocker->pokePair($postId)['did'] === 'nothing' && $taken($answerer) === [], 'the inbox of each names the other\'s key, and the contact goes on to its end with its one pairing behind it');
+
+    // ------------------------------------------------------------------------------------ the one who was knocked on starts
+    $two = $toTheCode('answerer');
+    [$mine, $theirs] = [$kept($two->receiver, $two->postId), $kept($two->sender, $two->postId)];
+    $check($wentRight($two) && [$mine['role'], $theirs['role']] === ['a', 'b'] && $two->code === Pair::code($two->postId, $two->receiver->keys->public, $two->sender->keys->public, $mine['mine'], $theirs['mine'])
+        && $theirs['code'] === $two->code && $mine['code'] === $two->code, 'the one who was knocked on can start, and the keys are counted with the starter\'s first');
+    $went = [$two->sender->pokePair($two->postId, $two->code, 'kari')['did'], $taken($two->receiver), $two->receiver->pokePair($two->postId, $two->code, 'ola')['contact']['pair']['state'], $taken($two->sender)];
+    $check($went === ['said_yes', ['heard_yes'], 'done', ['agreed']] && $names($two->sender) === ['kari'] && $names($two->receiver) === ['ola'], 'and both become partners the same way', json_encode($went));
+
+    // ------------------------------------------------------------------------------------------------ both start at once
+    $two = $inContact();
+    $postId = $two->postId;
+    $both = [$two->sender->pokePair($postId)['did'], $two->receiver->pokePair($postId)['did']];
+    [$stays, $yields] = strcmp($two->sender->keys->public, $two->receiver->keys->public) < 0 ? [$two->sender, $two->receiver] : [$two->receiver, $two->sender];
+    $locked = $kept($yields, $postId)['mine'];
+    $held = $steps($stays);
+    $gave = $steps($yields);
+    $after = $kept($yields, $postId);
+    $check($both === ['asked', 'asked'] && array_column($held, 'taken') === ['kept'] && $held[0]['note'] === 'Both of you asked at once, and their side gives way. Nothing is to be done until their number comes.'
+        && $kept($stays, $postId)['state'] === 'invited' && $notes($stays, 'pair_asked') === [] && array_column($gave, 'taken') === ['gave_way']
+        && $gave[0]['note'] === 'Both of you asked at once, and this side gives way: aamio poke pair ' . $postId . ' joins theirs.'
+        && [$after['role'], $after['state'], $after['mine'], $after['commit'], $after['out']] === ['b', 'asked', null, $kept($stays, $postId)['commit'], null],
+        'when both start at once, the key that sorts first stays and the other gives way, its own number forgotten', json_encode([$held, $gave, $after]));
+    $went = [$yields->pokePair($postId)['did'], $kept($yields, $postId)['mine'] !== $locked, $taken($stays)];
+    $digits = $stays->pokePair($postId)['contact']['pair']['code'];
+    $check($went === ['joined', true, ['answered']] && $taken($yields) === ['code'] && $yields->pokePair($postId)['contact']['pair']['code'] === $digits
+        && $digits === Pair::code($postId, $stays->keys->public, $yields->keys->public, $kept($stays, $postId)['mine'], $kept($yields, $postId)['mine']), 'and it answers with a number of its own');
+
+    // ------------------------------------------------------------------------------------------------------------- a no
+    $two = $toTheCode();
+    [$sender, $receiver, $postId, $digits] = [$two->sender, $two->receiver, $two->postId, $two->code];
+    $no = $receiver->pokePair($postId, null, null, true);
+    $came = $steps($sender);
+    $theirs = $kept($sender, $postId);
+    $check($no['did'] === 'said_no' && $no['contact']['pair'] === $view('over', 'them', ['you' => 'no', 'why' => 'refused_here'])
+        && $no['note'] === 'You said no, so the pairing is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.'
+        && array_column($came, 'taken') === ['refused'] && $came[0]['note'] === 'They said no, so the pairing is over and nobody is added. This contact takes no new one: a new pairing needs a new poke.'
+        && count($notes($sender, 'pair_over')) === 1 && [$theirs['state'], $theirs['why'], $theirs['heard']] === ['over', 'refused_there', 'no'], 'a no ends the pairing on both sides', json_encode([$no, $came]));
+    $after = [];
+    foreach ([$sender, $receiver] as $runtime) {
+        $again = $runtime->pokePair($postId);
+        $after[] = [$again['did'], $again['contact']['pair']['state'], $runtime->pokePair($postId, $digits, 'kari')['did'], $runtime->pokePair($postId, null, null, true)['did']];
+    }
+    $silence = [$steps($sender), $steps($receiver)];
+    $stepFrom($two, 'sender', ['id' => $postId, 'step' => 'commit', 'commit' => str_repeat('ab', 32)]);
+    $late = $steps($receiver);
+    $check($after === [['nothing', 'over', 'nothing', 'nothing'], ['nothing', 'over', 'nothing', 'nothing']] && $silence === [[], []]
+        && $sender->pokePair($postId)['note'] === 'They said no, so the pairing is over and nobody was added. This contact takes no new one: a new pairing needs a new poke.'
+        && array_column($late, 'taken') === ['over'] && $late[0]['note'] === 'The pairing with this contact is over, so this changes nothing.'
+        && $sender->partnerList() === [] && $receiver->partnerList() === [] && $sender->contactList()[0]['state'] === 'open',
+        'and the contact takes no new one: nothing is sent, the digits say nothing any more, and a new commitment is not taken', json_encode([$after, $late]));
+
+    // ------------------------------------------------------------------------------------------------ digits that differ
+    $two = $toTheCode();
+    $wrong = $refusal(static fn () => $two->sender->pokePair($two->postId, $other($two->code), 'kari'));
+    $check($code($wrong) === 'pair_code_differs' && $wrong->getMessage() === 'those are not the six digits this side shows, so nothing was said. If they were typed wrong, give them again. If the other side really shows other '
+        . 'digits than this side, somebody may stand between you: aamio poke pair ' . $two->postId . ' --no ends it, and nobody is added'
+        && $kept($two->sender, $two->postId)['said'] === null && $steps($two->receiver) === [] && $two->sender->pokePair($two->postId, $two->code, 'kari')['did'] === 'said_yes',
+        'digits that are not this side\'s say nothing, and the right ones can still be said', $wrong?->getMessage() ?? '');
+
+    // ------------------------------------------------------------------------------------- what is refused before it begins
+    $two = $inContact();
+    [$knocker, $postId] = [$two->sender, $two->postId];
+    $wrongs = [];
+    foreach ([[str_repeat('0', 32), null, null, false, 'contact_not_found'], ['', null, null, false, 'invalid_pair'], [7, null, null, false, 'invalid_pair'], [null, null, null, false, 'invalid_pair'],
+        [str_repeat('x', 257), null, null, false, 'invalid_pair'], ["half \xed\xa0\xbd", null, null, false, 'invalid_pair'], [$postId, '12345', null, false, 'invalid_pair'], [$postId, '1234567', null, false, 'invalid_pair'],
+        [$postId, 'abcdef', null, false, 'invalid_pair'], [$postId, 123456, null, false, 'invalid_pair'], [$postId, '12 34', null, false, 'invalid_pair'], [$postId, '', null, false, 'invalid_pair'],
+        [$postId, null, 'kari', false, 'invalid_pair'], [$postId, '123456', null, true, 'invalid_pair'], [$postId, null, null, 'yes', 'invalid_pair'], [$postId, null, null, true, 'pair_not_begun'],
+        [$postId, '123456', null, false, 'pair_no_code']] as [$id, $digits, $name, $no, $want]) {
+        $said = $refused(static fn () => $knocker->pokePair($id, $digits, $name, $no));
+        if ($said !== $want) {
+            $wrongs[] = json_encode([$id, $digits, $name, $no]) . ' gave ' . json_encode($said);
+        }
+    }
+    $check($wrongs === [] && !array_key_exists('pair', $onDisk($knocker)['contacts'][0]) && $steps($two->receiver) === [], 'what poke pair refuses before anything is begun, and none of it begins a pairing', implode('; ', $wrongs));
+    $knocker->pokePair($postId);
+    $check($refused(static fn () => $knocker->pokePair($postId, '123456')) === 'pair_no_code' && $taken($two->receiver) === ['asked'] && $refused(static fn () => $two->receiver->pokePair($postId, '123456')) === 'pair_no_code',
+        'and there are no digits to say while a side waits for the other\'s number');
+    $clock = (object) ['wall' => 1797000000, 'steady' => 5000.0, 'boot' => 'boot-1'];
+    [$a, $b] = [$open($home('sender'), $clock), $open($home('receiver'), $clock)];
+    $unanswered = $a->pokeSend($b->keys->hashPrefix)['post']['id'];
+    $b->pokes()->readOnce(0);
+    $early = $refusal(static fn () => $a->pokePair($unanswered));
+    $check($code($early) === 'pair_not_open' && str_contains($early->getMessage(), 'has not been answered yet') && $refused(static fn () => $b->pokePair($unanswered)) === 'contact_not_found',
+        'a poke that has not been answered is nobody to pair with, and whoever received it holds no contact before it answers');
+
+    // --------------------------------------------------------------------------------------------- the name of the partner
+    $two = $toTheCode();
+    [$answerer, $postId, $digits] = [$two->receiver, $two->postId, $two->code];
+    $stranger = Keys::generate()->public;
+    $answerer->partnerAdd('ola', $stranger);
+    $wrongs = [];
+    foreach (['Ola Nordmann', str_repeat('x', 33), '-ola', 'ola!', '_ola', "tab\there"] as $bad) {
+        $said = $refusal(static fn () => $answerer->pokePair($postId, $digits, $bad));
+        if ($code($said) !== 'invalid_name' || $said->getMessage() !== $newName) {
+            $wrongs[] = $bad;
+        }
+    }
+    $takenName = $refusal(static fn () => $answerer->pokePair($postId, $digits, 'ola'));
+    $check($wrongs === [] && $refused(static fn () => $answerer->pokePair($postId, $digits)) === 'pair_name_needed' && $code($takenName) === 'pair_name_taken'
+        && $takenName->getMessage() === 'ola is in the address book with another key, and a pairing never takes a name from a partner. Give another name'
+        && $kept($answerer, $postId)['said'] === null && $steps($two->sender) === [], 'the name of the partner is the owner\'s: one that is none, none at all and another partner\'s are no yes', implode(', ', $wrongs));
+    $check($answerer->pokePair($postId, $digits, "K\u{e5}re.2")['contact']['pair']['name'] === "K\u{e5}re.2" && array_column($answerer->partnerList(), 'key', 'name') === ['ola' => $stranger],
+        'letters are letters in every alphabet, and nobody is added by one yes');
+
+    // ---------------------------------------------------------------------------------------- a card, and what it names
+    // The whole pairing, the sender first: what each side answered to its yes.
+    $through = static function (\stdClass $two, array $called = ['kari', 'ola']) use ($taken): array {
+        [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];
+        $went = [$sender->pokePair($postId)['did'], $taken($receiver), $receiver->pokePair($postId)['did'], $taken($sender)];
+        $digits = $sender->pokePair($postId)['contact']['pair']['code'];
+        $went[] = $taken($receiver);
+        $first = $sender->pokePair($postId, $digits, $called[0]);
+        $went[] = $taken($receiver);
+        $second = $receiver->pokePair($postId, $digits, $called[1]);
+        $went[] = $taken($sender);
+
+        return [$first, $second, $went === ['asked', ['asked'], 'joined', ['answered'], ['code'], ['heard_yes'], ['agreed']]];
+    };
+    // A card the receiver signed, with the media it names written by hand: nothing of a transport is started for it.
+    $carded = static fn (?array $via = null, ?string $name = 'stue-tv', bool $once = false) => $inContact(static function (\stdClass $two) use ($via, $name, $once): array {
+        $two->made = $two->receiver->scopeNew('stue');
+        if ($via === null) {
+            $two->card = $two->receiver->scopeCard('stue', $name, null, null, $once);
+        } else {
+            $text = Cards::text($two->made['address'], $two->receiver->keys->public, time() + 3600, $name, $via);
+            $two->card = ['card' => $text, 'proof' => Cards::proof($two->receiver->keys, $text)];
+        }
+
+        return $two->sender->pokeSend(null, null, null, null, null, 3600, null, $two->card['card'], $two->card['proof']);
+    });
+    $two = $carded();
+    $two->receiver->partnerAdd('gamle-ola', $two->sender->keys->public);
+    [$first, $second, $right] = $through($two, [null, null]);
+    $check($right && $first['contact']['pair']['name'] === 'stue-tv' && $second['contact']['pair'] === $view('done', 'them', ['you' => 'yes', 'they' => 'yes', 'name' => 'gamle-ola'])
+        && $names($two->sender) === ['stue-tv'] && $names($two->receiver) === ['gamle-ola'], 'the card names the partner when the owner gives no name, and a partner keeps the name it has', json_encode([$first['contact']['pair'], $second['contact']['pair']]));
+
+    // The local network is a medium this process has a transport for, in both homes: its add-on is enabled by the
+    // environment, and nothing of it is started by a pairing.
+    $savedAddons = getenv('AAMIO_ADDONS');
+    putenv('AAMIO_ADDONS=' . dirname(__DIR__) . DIRECTORY_SEPARATOR . 'addons' . DIRECTORY_SEPARATOR . 'lan');
+    Addons::reset();
+    try {
+        $two = $carded(['lan:192.0.2.7:47474', 'internet'], null);
+        $viaShown = $two->sender->contactList()[0]['via'];
+        [, $second, $right] = $through($two);
+        $told = $notes($two->sender, 'pair_done');
+        [$theirs, $ours] = [$two->sender->transportService()->config, $two->receiver->transportService()->config];
+        $check($right && $viaShown === ['lan:192.0.2.7:47474', 'internet'] && $kept($two->sender, $two->postId)['via'] === ['lan'] && $kept($two->receiver, $two->postId)['via'] === ['lan']
+            && $kept($two->receiver, $two->postId)['their_via'] === ['lan'] && $second['contact']['pair']['bound'] === 'lan'
+            && $second['note'] === 'ola is your partner now, in the address book, bound to lan: messages to them go over it, and aamio transport unbind takes that back. The contact ends at its time, and the partner stays.'
+            && ($told[0]['what'] ?? null) === 'The contact ' . $two->postId . ' is your partner now, as kari in the address book, bound to lan: messages to them go over it, and aamio transport unbind takes that back.',
+            'the medium the card named is bound when both machines have a transport for it', json_encode([$second, $told]));
+        $check($theirs->routes($two->receiver->keys->public) === [['transport' => 'lan', 'profile' => 'sealed']] && $ours->routes($two->sender->keys->public) === [['transport' => 'lan', 'profile' => 'sealed']]
+            && ($theirs->addresses()[$two->receiver->keys->public]['lan']['address'] ?? null) === 'lan:192.0.2.7:47474' && !array_key_exists($two->sender->keys->public, $ours->addresses())
+            && $kept($two->sender, $two->postId)['bound'] === 'lan' && $two->sender->pokeList()['contacts'][0]['pair']['bound'] === 'lan',
+            'the one who knocked has where the card said its owner is reached, and the other side learns it from the first envelope that comes');
+
+        $two = $carded(['bt:00:00:5E:00:53:01'], null);
+        [, $second, $right] = $through($two);
+        $check($right && $kept($two->sender, $two->postId)['via'] === [] && $second['contact']['pair']['bound'] === null && $two->sender->transportService()->config->bindings() === []
+            && $two->receiver->transportService()->config->bindings() === [] && $names($two->sender) === ['kari'] && $names($two->receiver) === ['ola'],
+            'a medium this machine has no transport for is not bound, and the partners go over the internet');
+
+        $two = $carded(['lan'], null);
+        $blocked = $two->receiver->home . DIRECTORY_SEPARATOR . 'transports';
+        @mkdir($blocked, 0700, true);
+        mkdir($blocked . DIRECTORY_SEPARATOR . 'bindings.json.tmp');
+        [, $second, $right] = $through($two);
+        $told = $notes($two->receiver, 'pair_done');
+        rmdir($blocked . DIRECTORY_SEPARATOR . 'bindings.json.tmp');
+        $check($right && $second['contact']['pair']['state'] === 'done' && $second['contact']['pair']['bound'] === null && $names($two->receiver) === ['ola']
+            && str_starts_with($told[0]['what'] ?? '', 'The contact ' . $two->postId . ' is your partner now, as ola in the address book. ola could not be bound to lan (')
+            && str_ends_with($told[0]['what'], '), so messages to them go over the internet: aamio transport bind ola lan binds it by hand.'),
+            'a transport that cannot be bound costs the binding and never the partner', json_encode($told));
+    } finally {
+        $savedAddons === false ? putenv('AAMIO_ADDONS') : putenv('AAMIO_ADDONS=' . $savedAddons);
+        Addons::reset();
+    }
+
+    // ------------------------------------------------------------------------------- steps that are not what they should be
+    $two = $inContact();
+    [$knocker, $otherSide, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'commit', 'commit' => Pair::commitment($postId, $otherSide->keys->public, $knocker->keys->public, str_repeat('11', 16))]);
+    $went = [$taken($knocker), $knocker->pokePair($postId)['did']];
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'reveal', 'number' => str_repeat('22', 16)]);
+    $came = $steps($knocker);
+    $held = $kept($knocker, $postId);
+    $check($went === [['asked'], 'joined'] && array_column($came, 'taken') === ['mismatch']
+        && $came[0]['note'] === 'The number they showed is not the one they locked at the start, so the pairing is over and nobody is added. This contact takes no new one.'
+        && [$held['state'], $held['why'], $held['code'], $held['theirs']] === ['over', 'reveal_mismatch', null, null] && count($notes($knocker, 'pair_over')) === 1
+        && str_starts_with($knocker->pokePair($postId)['note'], 'The number they showed is not the one they locked at the start, so the pairing is over and nobody was added.'),
+        'a number that is not the one locked ends the pairing, and nobody is added', json_encode($came));
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'reveal', 'number' => str_repeat('11', 16)]);
+    $check($taken($knocker) === ['over'] && $kept($knocker, $postId)['state'] === 'over' && $knocker->partnerList() === [], 'and the number it did lock comes too late');
+
+    $two = $inContact();
+    [$knocker, $otherSide, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $commit = Pair::commitment($postId, $otherSide->keys->public, $knocker->keys->public, str_repeat('11', 16));
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'commit', 'commit' => $commit]);
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'commit', 'commit' => $commit]);
+    $twice = $steps($knocker);
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'commit', 'commit' => str_repeat('ab', 32)]);
+    $check(array_column($twice, 'taken') === ['asked', 'same'] && $twice[1]['note'] === 'This step came before, and changes nothing.' && $taken($knocker) === ['changed']
+        && $kept($knocker, $postId)['why'] === 'changed' && count($notes($knocker, 'pair_over')) === 1, 'a commitment sent again changes nothing, and another one ends the pairing', json_encode($twice));
+    $two = $inContact();
+    [$knocker, $postId] = [$two->sender, $two->postId];
+    $knocker->pokePair($postId);
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'number', 'number' => str_repeat('33', 16)]);
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'number', 'number' => str_repeat('33', 16)]);
+    $twice = [$taken($knocker), $kept($knocker, $postId)['theirs']];
+    $stepFrom($two, 'receiver', ['id' => $postId, 'step' => 'number', 'number' => str_repeat('44', 16)]);
+    $check($twice === [['answered', 'same'], str_repeat('33', 16)] && $taken($knocker) === ['changed'] && $kept($knocker, $postId)['state'] === 'over'
+        && str_starts_with($knocker->pokePair($postId)['note'], 'They sent a step again with other content than the first time'), 'and whoever started takes the first number, and a second one that differs ends it');
+
+    $two = $inContact();
+    [$knocker, $postId] = [$two->sender, $two->postId];
+    foreach ([['step' => 'number', 'number' => str_repeat('33', 16)], ['step' => 'reveal', 'number' => str_repeat('33', 16)], ['step' => 'yes', 'via' => []], ['step' => 'no']] as $step) {
+        $stepFrom($two, 'receiver', ['id' => $postId] + $step);
+    }
+    $none = [$taken($knocker), array_key_exists('pair', $onDisk($knocker)['contacts'][0])];
+    $knocker->pokePair($postId);
+    foreach ([['step' => 'reveal', 'number' => str_repeat('33', 16)], ['step' => 'yes', 'via' => []]] as $step) {
+        $stepFrom($two, 'receiver', ['id' => $postId] + $step);
+    }
+    $came = $steps($knocker);
+    $check($none === [['unexpected', 'unexpected', 'unexpected', 'unexpected'], false] && array_column($came, 'taken') === ['unexpected', 'unexpected']
+        && $came[0]['note'] === 'This step cannot follow where the pairing stands here, so it changes nothing.' && $kept($knocker, $postId)['state'] === 'invited' && $kept($knocker, $postId)['heard'] === null,
+        'a step that cannot follow changes nothing: only a commitment begins a pairing, and a yes before this side\'s number is out is a yes to nothing', json_encode([$none, $came]));
+
+    $two = $inContact();
+    [$knocker, $otherSide, $postId, $w] = [$two->sender, $two->receiver, $two->postId, $two->sent['inbox']];
+    $commit = Pair::commitment($postId, $otherSide->keys->public, $knocker->keys->public, str_repeat('11', 16));
+    $stranger = $open($home('stranger'), $two->clock);
+    $write = static function (Runtime $from, mixed $pairing, bool $sealed = true) use ($w, $knocker): void {
+        $text = Codec::json(['data' => ['aamio_pair' => $pairing]]);
+        $from->client->send($w, $sealed ? $from->keys->seal($knocker->keys->public, $text) : $text, true, null);
+    };
+    $write($stranger, ['v' => 1, 'id' => $postId, 'step' => 'commit', 'commit' => $commit]);
+    $write($otherSide, ['v' => 1, 'id' => str_repeat('a', 20), 'step' => 'commit', 'commit' => $commit]);
+    $write($otherSide, ['v' => 2, 'id' => $postId, 'step' => 'commit', 'commit' => $commit]);
+    $write($otherSide, 'commit');
+    $write($otherSide, ['v' => 1, 'id' => $postId, 'step' => 'commit', 'commit' => 'zz']);
+    $write($otherSide, ['v' => 1, 'id' => $postId, 'step' => 'commit', 'commit' => $commit], false);
+    $came = $steps($knocker);
+    $check($came === [
+        ['id' => $postId, 'step' => 'commit', 'taken' => 'not_the_contact', 'note' => 'It is not from the key the contact it names is with, so it changes nothing.'],
+        ['id' => str_repeat('a', 20), 'step' => 'commit', 'taken' => 'no_contact', 'note' => 'It names no live contact of this home, so it changes nothing.'],
+        ['id' => $postId, 'step' => 'commit', 'taken' => 'not_read', 'note' => 'Not a step of a pairing this version reads (not_this_version), so it changes nothing.'],
+        ['id' => null, 'step' => null, 'taken' => 'not_read', 'note' => 'Not a step of a pairing this version reads (not_an_object), so it changes nothing.'],
+        ['id' => $postId, 'step' => 'commit', 'taken' => 'not_read', 'note' => 'Not a step of a pairing this version reads (invalid_commit), so it changes nothing.'],
+        ['id' => $postId, 'step' => 'commit', 'taken' => 'not_sealed', 'note' => 'A step of a pairing is taken only sealed, and this one was not, so it changes nothing.'],
+    ] && !array_key_exists('pair', $onDisk($knocker)['contacts'][0]) && $notes($knocker, 'pair_asked') === [], 'only a sealed step from the contact\'s key for a live contact is taken', json_encode($came));
+    $envelope = $otherSide->keys->seal($knocker->keys->public, Codec::json(['data' => ['aamio_pair' => ['v' => 1, 'id' => $postId, 'step' => 'commit', 'commit' => $commit]]]));
+    $otherSide->client->send($w, $envelope, true, null);
+    $otherSide->client->send($w, $envelope, true, null);
+    $came = $steps($knocker);
+    $check(array_column($came, 'taken') === ['asked', 'replay'] && $came[1]['note'] === 'These bytes came before, so they change nothing.', 'and the same bytes twice are one step: the second is a replay', json_encode($came));
+
+    // ------------------------------------------------------------------------------------------------- the contact ends
+    $two = $toTheCode();
+    $yes = $two->sender->pokePair($two->postId, $two->code, 'kari')['did'];
+    $pass($two->clock, 3600);
+    $check($yes === 'said_yes' && $taken($two->receiver) === ['no_contact'] && $refused(static fn () => $two->receiver->pokePair($two->postId, $two->code, 'ola')) === 'contact_not_found'
+        && $refused(static fn () => $two->sender->pokePair($two->postId)) === 'contact_not_found' && $two->sender->partnerList() === [] && $two->receiver->partnerList() === []
+        && $onDisk($two->sender) === ['version' => 1, 'contacts' => []] && $onDisk($two->receiver) === ['version' => 1, 'contacts' => []],
+        'when the contact ends its pairing ends with it: nobody is added, and nothing is left of the numbers');
+
+    // --------------------------------------------------------------------------------------- every step another process
+    $two = $inContact();
+    $postId = $two->postId;
+    $went = [];
+    $two->sender->pokePair($postId);
+    $restarted($two, 'sender');
+    $went[] = $taken($two->receiver);
+    $restarted($two, 'receiver');
+    $went[] = $two->receiver->pokePair($postId)['did'];
+    $restarted($two, 'receiver');
+    $went[] = $taken($two->sender);
+    $restarted($two, 'sender');
+    $digits = $two->sender->pokePair($postId)['contact']['pair']['code'];
+    $restarted($two, 'sender');
+    $went[] = $two->sender->pokePair($postId)['contact']['pair']['code'] === $digits;
+    $went[] = $taken($two->receiver);
+    $restarted($two, 'receiver');
+    $went[] = $two->sender->pokePair($postId, $digits, 'kari')['did'];
+    $restarted($two, 'sender');
+    $went[] = $taken($two->receiver);
+    $restarted($two, 'receiver');
+    $went[] = $two->receiver->pokePair($postId, $digits, 'ola')['contact']['pair']['state'];
+    $went[] = $taken($two->sender);
+    $restarted($two, 'sender');
+    $check($went === [['asked'], 'joined', ['answered'], true, ['code'], 'said_yes', ['heard_yes'], 'done', ['agreed']] && $names($two->sender) === ['kari']
+        && $two->sender->pokeList()['contacts'][0]['pair']['state'] === 'done', 'every step can be the work of another process, and the next one shows the same six digits', json_encode($went));
+
+    // -------------------------------------------------------------------------------- what cannot be written, or sent
+    $two = $inContact();
+    [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $blocked = $sender->home . DIRECTORY_SEPARATOR . 'contacts.json.tmp';
+    mkdir($blocked);
+    $unsaved = $refusal(static fn () => $sender->pokePair($postId));
+    $check($code($unsaved) === 'not_saved' && str_contains($unsaved->getMessage(), 'so nothing was sent and the pairing is as it was') && $steps($receiver) === []
+        && !array_key_exists('pair', $onDisk($sender)['contacts'][0]) && !array_key_exists('pair', $sender->contactList()[0]),
+        'a pairing that cannot be written down is not begun, and nothing is sent', $unsaved?->getMessage() ?? '');
+    rmdir($blocked);
+    $began = [$sender->pokePair($postId)['did'], $taken($receiver)];
+    mkdir($receiver->home . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    $stepFrom($two, 'sender', ['id' => $postId, 'step' => 'no']);
+    $check($began === ['asked', ['asked']] && $taken($receiver) === ['refused'] && $receiver->contactList()[0]['pair']['state'] === 'over',
+        'and a step of the other side\'s that cannot be written down is held by this process, and costs no read');
+    rmdir($receiver->home . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+
+    $two = $inContact();
+    [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $fake->lost = true;
+    $failed = $refusal(static fn () => $sender->pokePair($postId));
+    $fake->lost = false;
+    $held = $kept($sender, $postId);
+    $waiting = $sender->pokePair($postId);
+    $check($failed instanceof \Aamio\SendFailed && $held['state'] === 'invited' && $held['out'] === ['step' => 'commit', 'id' => $failed->messageId] && $waiting['did'] === 'nothing'
+        && ($waiting['outbox'] ?? null) === ['message_id' => $failed->messageId, 'outcome' => Runtime::outboxOutcome($sender->outbox[$failed->messageId]),
+            'note' => 'The last step from this side has not been delivered. aamio outbox retry --id ' . $failed->messageId . ' sends the same bytes again.']
+        && $kept($sender, $postId)['commit'] === $held['commit'], 'a step whose answer was lost is in the outbox, and asked again no second commitment is made', json_encode($waiting));
+    $retried = array_column($sender->outboxRetry($failed->messageId), 'status');
+    $came = $taken($receiver);
+    $check($retried === ['delivered'] && in_array($came, [['asked'], ['asked', 'replay']], true) && !array_key_exists('outbox', $sender->pokePair($postId)),
+        'and it goes again as the same bytes, which the other side takes once', json_encode([$retried, $came]));
+
+    // A step written down that never left: as when the process ended between the two.
+    $two = $inContact();
+    [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $sender->pokePair($postId);
+    $taken($receiver);
+    $path = $sender->home . DIRECTORY_SEPARATOR . 'contacts.json';
+    $file = $onDisk($sender);
+    $held = $file['contacts'][0]['pair'];
+    $file['contacts'][0]['pair']['out']['id'] = null;
+    $sender->close();
+    file_put_contents($path, json_encode($file));
+    $two->sender = $sender = $open($sender->home, $two->clock);
+    $again = $sender->pokePair($postId);
+    $came = $steps($receiver);
+    $check($again['did'] === 'sent_again' && $kept($sender, $postId)['commit'] === $held['commit'] && $kept($sender, $postId)['out']['id'] !== null && $kept($sender, $postId)['out']['id'] !== $held['out']['id']
+        && array_column($came, 'taken') === ['same'] && $sender->pokePair($postId)['did'] === 'nothing', 'a step written down that never left goes at the next call, as the same commitment', json_encode([$again['did'], $came]));
+
+    // ------------------------------------------------------------------------------------ the partner, when it is written
+    $two = $toTheCode();
+    [$sender, $receiver, $postId, $digits] = [$two->sender, $two->receiver, $two->postId, $two->code];
+    $sender->pokePair($postId, $digits, 'kari');
+    $heard = $taken($receiver);
+    $blocked = $receiver->home . DIRECTORY_SEPARATOR . 'partners.json.tmp';
+    mkdir($blocked);
+    $said = $receiver->pokePair($postId, $digits, 'ola');
+    $told = $notes($receiver, 'pair_not_finished');
+    $check($heard === ['heard_yes'] && $said['did'] === 'said_yes' && $said['contact']['pair']['state'] === 'agreed' && $receiver->partnerList() === []
+        && $said['note'] === 'Both of you have said yes, and ola is written as your partner at the next read, or at aamio poke pair ' . $postId . '.'
+        && str_starts_with($told[0]['what'] ?? '', 'Both of you have said yes in the pairing with the contact ' . $postId . ', and the partner could not be written: ')
+        && str_ends_with($told[0]['what'], 'aamio poke pair ' . $postId . ' tries again while the contact lives; aamio partner add NAME KEY adds them by hand.'),
+        'a partner that could not be written is said, and the pairing waits', json_encode([$said, $told]));
+    rmdir($blocked);
+    $check($receiver->pokePair($postId)['contact']['pair']['state'] === 'done' && $names($receiver) === ['ola'] && $taken($sender) === ['agreed'] && $names($sender) === ['kari'], 'and is written by the next finish');
+
+    // This side's yes that did not leave the machine: the outbox cannot be written, so nothing is sent.
+    $two = $toTheCode();
+    [$sender, $receiver, $postId, $digits] = [$two->sender, $two->receiver, $two->postId, $two->code];
+    $sender->pokePair($postId, $digits, 'kari');
+    $heard = $taken($receiver);
+    $blocked = $receiver->home . DIRECTORY_SEPARATOR . 'outbox.json.tmp';
+    mkdir($blocked);
+    $stopped = $refusal(static fn () => $receiver->pokePair($postId, $digits, 'ola'));
+    $held = $kept($receiver, $postId);
+    $quiet = [$taken($receiver), $receiver->partnerList(), $kept($receiver, $postId)['state'], $taken($sender), $sender->partnerList()];
+    rmdir($blocked);
+    $check($heard === ['heard_yes'] && $stopped !== null && [$held['state'], $held['said'], $held['out']] === ['agreed', 'yes', ['step' => 'yes', 'id' => null]]
+        && $quiet === [[], [], 'agreed', [], []], 'the partner is not written before this side\'s yes has left, by a read either', json_encode([$stopped?->getMessage(), $held, $quiet]));
+    $receiver = $restarted($two, 'receiver');
+    $other2 = [$taken($receiver), $receiver->partnerList(), $receiver->pokeList()['contacts'][0]['pair']['state']];
+    $again = $receiver->pokePair($postId);
+    $check($other2 === [[], [], 'agreed'] && $again['did'] === 'sent_again' && $again['contact']['pair']['state'] === 'done' && $names($receiver) === ['ola']
+        && $kept($receiver, $postId)['out']['id'] !== null && $taken($sender) === ['agreed'] && $names($sender) === ['kari'],
+        'nor by another process: the yes goes at the next call, and both become partners', json_encode([$other2, $again]));
+
+    $two = $toTheCode();
+    [$sender, $receiver, $postId, $digits] = [$two->sender, $two->receiver, $two->postId, $two->code];
+    $receiver->pokePair($postId, $digits, 'ola');
+    $sender->pokePair($postId, $digits, 'kari');
+    $receiver->partnerAdd('naboen', $sender->keys->public);
+    $receiver->partnerAdd('ola', Keys::generate()->public);
+    $got = $taken($receiver);
+    $called = $names($receiver);
+    sort($called);
+    $check($got === ['agreed'] && $called === ['naboen', 'ola'] && $kept($receiver, $postId)['name'] === 'naboen' && $receiver->partnerByKey($sender->keys->public)['name'] === 'naboen',
+        'a partner added by hand meanwhile keeps the name the owner gave it, and takes nobody\'s');
+
+    // --------------------------------------------------------------------------------------- a door for one invitation
+    $two = $carded(null, 'stue-tv', true);
+    $card = $two->card;
+    $door = [$two->receiver->scopeList(), $two->receiver->pokeList()['doors']];
+    $scopes = json_decode((string) file_get_contents($two->receiver->home . DIRECTORY_SEPARATOR . 'scopes.json'), true);
+    $check(($card['once'] ?? null) === true && $card['door_until'] === $card['expires_at'] + 3600 && array_keys($card) === ['scope', 'card', 'proof', 'key', 'bytes', 'expires_at', 'once', 'door_until', 'note']
+        && str_ends_with($card['note'], 'The scope is a door for this one invitation: every need in it is a poke for you, and it is taken out of this home, with its key, '
+            . 'when a pairing has been done through it, or an hour after the card has ended.') && array_column($door[0], 'name') === ['stue'] && $door[1] === ['stue'] && ($scopes[0]['once'] ?? null) === $card['expires_at'],
+        'a scope whose card is made for one invitation is a door from the card on', json_encode($card));
+    // The door of another invitation, which nobody has knocked on.
+    $two->receiver->scopeNew('kontor');
+    $both = [$two->receiver->scopeCard('kontor', null, null, null, true)['once'] ?? null, $two->receiver->pokeList()['doors']];
+    [, , $right] = $through($two);
+    $check($right && $both === [true, ['stue', 'kontor']] && array_column($two->receiver->scopeList(), 'name') === ['kontor'] && $two->receiver->pokeList()['doors'] === ['kontor'] && !str_contains((string) file_get_contents($two->receiver->home . DIRECTORY_SEPARATOR . 'scopes.json'), 'stue')
+        && $names($two->receiver) === ['ola'], 'and it is taken out, with its key, when a pairing is done through it, while the door of another invitation stays');
+
+    $clock = (object) ['wall' => 1797000000, 'steady' => 5000.0, 'boot' => 'boot-1'];
+    $owner = $open($home('doors'), $clock);
+    foreach (['stue', 'kontor', 'verksted'] as $scope) {
+        $owner->scopeNew($scope);
+    }
+    $now = time();
+    $card = $owner->scopeCard('stue', null, 600, null, true);
+    $plain = $owner->scopeCard('kontor', null, 600);
+    $later = $owner->scopeCard('stue', null, 60, null, true);
+    $check(abs($card['expires_at'] - ($now + 600)) <= 2 && $card['door_until'] === $card['expires_at'] + 3600 && !array_key_exists('once', $plain) && !array_key_exists('door_until', $plain)
+        && array_keys($plain) === ['scope', 'card', 'proof', 'key', 'bytes', 'expires_at', 'note'] && $later['door_until'] === $card['door_until'],
+        'a card that is not for one invitation says nothing of it, and of two cards for a door the later end counts', json_encode([$card['door_until'], $later['door_until']]));
+    // The card's end as an earlier moment would have left it: what a home holds an hour and more after it.
+    $path = $owner->home . DIRECTORY_SEPARATOR . 'scopes.json';
+    $ended = static function (int $ago) use (&$owner, $open, $clock, $path): void {
+        $home = $owner->home;
+        $owner->close();
+        $scopes = json_decode((string) file_get_contents($path), true);
+        foreach ($scopes as $i => $scope) {
+            if (($scope['name'] ?? null) === 'stue') {
+                $scopes[$i]['once'] = time() - $ago;
+            }
+        }
+        file_put_contents($path, json_encode($scopes));
+        $owner = $open($home, $clock);
+    };
+    $ended(3500);
+    $still = [$owner->pokeList()['doors'], array_column($owner->scopeList(), 'name')];
+    $ended(3700);
+    $gone = [$owner->pokeList()['doors'], array_column($owner->scopeList(), 'name')];
+    sort($still[1]);
+    sort($gone[1]);
+    $check($still === [['stue'], ['kontor', 'stue', 'verksted']] && $gone === [[], ['kontor', 'verksted']], 'a door made for one invitation goes an hour after its card has ended, and no sooner', json_encode([$still, $gone]));
+    $check($refused(static fn () => $owner->scopeCard('kontor', null, null, null, 'yes')) === 'invalid_once' && $refused(static fn () => $owner->scopeCard('kontor', null, null, null, 1)) === 'invalid_once',
+        'and once is true or false');
+    // A door that stays is not made a door for one invitation: the first pairing through it would take it out, with its key.
+    $owner->pokeDoor('kontor');
+    $stopped = $refusal(static fn () => $owner->scopeCard('kontor', null, null, null, true));
+    $check($code($stopped) === 'scope_is_a_door' && $stopped->getMessage() === 'kontor is a door already, one that stays, and a door for one invitation is taken out of this home, with its key, when the invitation is over. Make a scope for the invitation with aamio scope new NAME (aamio_scope_new), and its card with aamio scope card NAME --once'
+        && !array_key_exists('once', $owner->scopeCard('kontor')) && $owner->pokeList()['doors'] === ['kontor']
+        && $owner->scopeCard('verksted', null, null, null, true)['once'] === true && $owner->scopeCard('verksted', null, null, null, true)['once'] === true && $owner->pokeList()['doors'] === ['kontor', 'verksted'],
+        'a door that stays is not made a door for one invitation, and one that is gets a card more', $stopped?->getMessage() ?? '');
+
+    // --------------------------------------------------------------------------------------------- a new partner's name
+    $book = $open($home('book'), $clock);
+    [$first, $second, $replaced] = [Keys::generate()->public, Keys::generate()->public, Keys::generate()->public];
+    $wrongs = [];
+    foreach (['Ola Nordmann', str_repeat('x', 33), '-ola', 'ola!', "o'hara"] as $bad) {
+        $said = $refusal(static fn () => $book->partnerAdd($bad, $first));
+        if ($code($said) !== 'invalid_name' || $said->getMessage() !== $newName || $book->partnerList() !== []) {
+            $wrongs[] = $bad;
+        }
+    }
+    $check($wrongs === [], 'a new partner\'s name is held to 32 letters, digits, dots, dashes and underscores, on the command line as over MCP', implode(', ', $wrongs));
+    // As an earlier version wrote it: a name with a space, and one of 64 characters.
+    $bookHome = $book->home;
+    $book->close();
+    file_put_contents($bookHome . DIRECTORY_SEPARATOR . 'partners.json', json_encode([['name' => 'Ola Nordmann', 'key' => $first], ['name' => str_repeat('x', 64), 'key' => $second]]));
+    $book = $open($bookHome, $clock);
+    $again = $book->partnerAdd('Ola Nordmann', $replaced)['partner'];
+    $check($again === 'Ola Nordmann' && array_column($book->partnerList(), 'key', 'name') === [str_repeat('x', 64) => $second, 'Ola Nordmann' => $replaced]
+        && $refused(static fn () => $book->partnerAdd('ola nordmann', Keys::generate()->public)) === 'invalid_name' && $book->partnerRemove('Ola Nordmann')['known'] === true
+        && $refused(static fn () => $book->partnerAdd('Ola Nordmann', $first)) === 'invalid_name' && $book->partnerAdd("K\u{e5}re", $first)['partner'] === "K\u{e5}re",
+        'a name that is in the address book already stays as it is, and once it has left it is a new name', json_encode($book->partnerList()));
+
+    // ------------------------------------------------------------------------------------------------------ over MCP
+    $plain = static fn (mixed $value): mixed => json_decode((string) json_encode($value), true);
+    $form = ['elicitation' => ['form' => new \stdClass()]];
+    $request = static fn (array $params, mixed $capabilities, int $id = 1): array => ['jsonrpc' => '2.0', 'id' => $id, 'method' => 'tools/call',
+        'params' => $params + ['_meta' => ['io.modelcontextprotocol/protocolVersion' => '2026-07-28', 'io.modelcontextprotocol/clientInfo' => ['name' => 'check', 'version' => '1'], 'io.modelcontextprotocol/clientCapabilities' => $capabilities]]];
+    // One call as a client of 2026-07-28 makes it: what it answered.
+    // The server of a home is one for as long as the home is open here: a question is answered to the server that asked it.
+    $servers = [];
+    $mcp = static function (Runtime $runtime, array $arguments, mixed $capabilities = null, array $more = []) use ($request, $form, $plain, &$servers): array {
+        $server = $servers[spl_object_id($runtime)] ??= new McpServer($runtime);
+
+        return $plain($server->handle($request(['name' => 'aamio_poke_pair', 'arguments' => $arguments] + $more, $capabilities ?? $form))['result'] ?? []);
+    };
+    // A call, and the call made again with what the user answered to the question it came back with.
+    $answered = static function (Runtime $runtime, array $arguments, array $answer) use ($mcp): array {
+        $asked = $mcp($runtime, $arguments);
+        $done = $mcp($runtime, $arguments, null, ['inputResponses' => [McpServer::PAIR_QUESTION => $answer], 'requestState' => $asked['requestState'] ?? null]);
+
+        return [$done['isError'] ?? null, $done['structuredContent'] ?? [], $asked];
+    };
+
+    $two = $inContact();
+    [$knocker, $answerer, $postId] = [$two->sender, $two->receiver, $two->postId];
+    $said = $mcp($knocker, ['id' => $postId]);
+    $check(($said['resultType'] ?? null) === 'complete' && $said['isError'] === false && $said['structuredContent']['did'] === 'asked' && $said['structuredContent']['contact']['pair']['state'] === 'invited'
+        && $said['structuredContent']['note'] === 'You asked to become partners. Nothing more happens until they join: a read brings their number in, and aamio_poke_pair with id ' . $postId . ' then shows the six digits.',
+        'over MCP a step is the model\'s call, and asks the user nothing', json_encode($said));
+    $went = [$taken($answerer), $mcp($answerer, ['id' => $postId])['structuredContent']['did'], $taken($knocker)];
+    $asked = $mcp($knocker, ['id' => $postId, 'name' => 'kari']);
+    $digits = $kept($knocker, $postId)['code'];
+    $question = $asked['inputRequests'][McpServer::PAIR_QUESTION] ?? [];
+    $keys = array_keys($asked);
+    sort($keys);
+    $check($went === [['asked'], 'joined', ['answered']] && ($asked['resultType'] ?? null) === 'input_required' && $keys === ['inputRequests', 'requestState', 'resultType']
+        && ($question['method'] ?? null) === 'elicitation/create' && ($question['params']['mode'] ?? null) === 'form'
+        && $question['params']['requestedSchema'] === ['type' => 'object', 'properties' => ['code' => ['type' => 'string', 'title' => 'The six digits the other side shows',
+            'description' => 'six digits, as the other side shows them', 'minLength' => 6, 'maxLength' => 7]], 'required' => ['code']]
+        && str_starts_with($question['params']['message'], 'Your agent asks to make the contact ' . $postId . ', the key with prefix ' . $answerer->keys->hashPrefix . ', your aamio partner under the name kari.')
+        && str_contains($question['params']['message'], 'This side shows the six digits ' . $digits . '.') && str_contains($question['params']['message'], 'never from this agent or in a message')
+        && $kept($knocker, $postId)['said'] === null && $knocker->partnerList() === [],
+        'when the digits are known the call comes back with a question: it shows this side\'s and asks for the other side\'s, and nothing is said by asking', json_encode($asked));
+    [$wrong, $told] = $answered($knocker, ['id' => $postId, 'name' => 'kari'], ['action' => 'accept', 'content' => ['code' => $other($digits)]]);
+    $check($wrong === true && ($told['error_code'] ?? null) === 'pair_code_differs' && $told['error'] === 'the digits the user gave are not the six this side shows, so nothing was said' && $kept($knocker, $postId)['said'] === null,
+        'digits the user gives that are not this side\'s say nothing');
+    [$wrong, $told] = $answered($knocker, ['id' => $postId, 'name' => 'kari'], ['action' => 'accept', 'content' => ['code' => substr($digits, 0, 3) . ' ' . substr($digits, 3)]]);
+    // The yes is said once: while theirs is awaited, the call made again asks nothing.
+    $waits = $mcp($knocker, ['id' => $postId, 'name' => 'kari']);
+    $heard = $taken($answerer);
+    [$wrong2, $told2] = $answered($answerer, ['id' => $postId, 'name' => 'ola'], ['action' => 'accept', 'content' => ['code' => $digits]]);
+    $last = $taken($knocker);
+    $after = $mcp($knocker, ['id' => $postId, 'name' => 'kari']);
+    $check($wrong === false && $told['did'] === 'said_yes' && $told['contact']['pair']['you'] === 'yes' && ($waits['resultType'] ?? null) === 'complete' && $waits['structuredContent']['did'] === 'nothing'
+        && $waits['structuredContent']['contact']['pair']['you'] === 'yes' && $heard === ['code', 'heard_yes'] && $wrong2 === false && $told2['contact']['pair']['state'] === 'done'
+        && $names($answerer) === ['ola'] && $last === ['agreed'] && $names($knocker) === ['kari'] && ($after['resultType'] ?? null) === 'complete' && $after['structuredContent']['did'] === 'nothing'
+        && $after['structuredContent']['contact']['pair']['state'] === 'done', 'the user\'s digits are the user\'s yes, and when the yes is said the call made again asks nothing', json_encode([$told, $told2]));
+
+    $two = $toTheCode();
+    [$sender, $receiver, $postId, $digits] = [$two->sender, $two->receiver, $two->postId, $two->code];
+    $wrongs = [];
+    foreach ([['code' => $digits], ['refuse' => true], ['yes' => true], ['code' => $digits, 'name' => 'kari']] as $given) {
+        $said = $mcp($sender, ['id' => $postId] + $given);
+        $extra = array_values(array_diff(array_keys($given), ['name']));
+        sort($extra);
+        if (($said['isError'] ?? null) !== true || ($said['structuredContent']['given'] ?? null) !== $extra || !str_starts_with($said['structuredContent']['error'] ?? '', 'aamio_poke_pair takes an id and a name and nothing else, and was given ')
+            || !str_contains($said['structuredContent']['fix'] ?? '', 'come from the user, in the question this server puts to them, never from the conversation')) {
+            $wrongs[] = json_encode($given);
+        }
+    }
+    foreach (['Ola Nordmann', str_repeat('x', 33), 7, ''] as $bad) {
+        $said = $mcp($sender, ['id' => $postId, 'name' => $bad])['structuredContent'] ?? [];
+        if (!str_starts_with($said['error'] ?? '', 'name must be 1 to 32 letters') || ($said['given'] ?? null) !== $bad) {
+            $wrongs[] = json_encode($bad);
+        }
+    }
+    $tool = $plain(array_column(McpServer::coreTools(), null, 'name')['aamio_poke_pair'] ?? []);
+    $check($wrongs === [] && $kept($sender, $postId)['said'] === null && ($mcp($sender, ['name' => 'kari'])['structuredContent']['error_code'] ?? null) === 'invalid_pair'
+        && array_keys($tool['inputSchema']['properties'] ?? []) === ['id', 'name'] && ($tool['inputSchema']['required'] ?? null) === ['id'] && ($tool['annotations']['readOnlyHint'] ?? null) === false
+        && ($tool['annotations']['destructiveHint'] ?? null) === true && str_contains($tool['description'] ?? '', 'this tool takes no digits, no yes and no no from you'),
+        'over MCP no digits, no yes and no no are taken from the model', implode('; ', $wrongs));
+    [$wrong, $said] = $answered($sender, ['id' => $postId, 'name' => 'kari'], ['action' => 'cancel']);
+    $check($wrong === false && ($said['action'] ?? null) === 'cancel' && $said['contact']['pair']['state'] === 'code' && $said['contact']['pair']['you'] === null
+        && $said['note'] === 'The user closed the question without answering, so nothing was said. Call aamio_poke_pair again when they are ready, while the contact lives.' && $steps($receiver) === [],
+        'closing the question says nothing', json_encode($said));
+    $wrongs = [];
+    foreach ([['action' => 'accept', 'content' => ['code' => '12345']], ['action' => 'accept', 'content' => new \stdClass()], ['action' => 'accept', 'content' => ['code' => 123456]]] as $answer) {
+        [$wrong, $said] = $answered($sender, ['id' => $postId, 'name' => 'kari'], $answer);
+        if ($wrong !== true || ($said['error'] ?? null) !== 'what the user gave is not six digits, so nothing was said' || $kept($sender, $postId)['said'] !== null) {
+            $wrongs[] = json_encode($answer);
+        }
+    }
+    [$wrong, $said] = $answered($sender, ['id' => $postId, 'name' => 'kari'], ['action' => 'decline']);
+    $got = $taken($receiver);
+    $after = $mcp($sender, ['id' => $postId, 'name' => 'kari']);
+    $check($wrongs === [] && $wrong === false && ($said['action'] ?? null) === 'decline' && $said['did'] === 'said_no' && $said['contact']['pair']['why'] === 'refused_here' && $got === ['refused']
+        && $sender->partnerList() === [] && ($after['resultType'] ?? null) === 'complete' && $after['structuredContent']['contact']['pair']['state'] === 'over',
+        'declining is the user\'s no, and a pairing that is over asks the user nothing', implode('; ', $wrongs) . json_encode($said));
+
+    $two = $toTheCode();
+    $said = $mcp($two->sender, ['id' => $two->postId, 'name' => 'kari'], new \stdClass());
+    $check(($said['isError'] ?? null) === true && $said['structuredContent']['error_code'] === 'no_dialog' && $said['structuredContent']['contact']['pair']['code'] === $two->code
+        && $said['structuredContent']['error'] === 'this app did not say it can show the user a form (the elicitation capability of MCP), so the user was not asked and nothing was said for them'
+        && str_ends_with($said['structuredContent']['by_hand']['command'], 'poke pair ' . $two->postId . ' --code DIGITS --name kari') && str_contains($said['structuredContent']['by_hand']['command'], $two->sender->home)
+        && str_contains($said['structuredContent']['fix'], 'with the six digits the other side shows in place of DIGITS') && $kept($two->sender, $two->postId)['said'] === null,
+        'an app that cannot show the question gets the command line\'s way, and nothing is said for the user', json_encode($said));
+    $forged = $mcp($two->receiver, ['id' => $two->postId, 'name' => 'ola'], null, ['inputResponses' => [McpServer::PAIR_QUESTION => ['action' => 'accept', 'content' => ['code' => $two->code]]], 'requestState' => 'e30.0000']);
+    $nameless = $mcp($two->receiver, ['id' => $two->postId]);
+    $check(($forged['isError'] ?? null) === true && $forged['structuredContent']['error_code'] === 'no_dialog' && $kept($two->receiver, $two->postId)['said'] === null
+        && ($nameless['resultType'] ?? null) === 'complete' && $nameless['isError'] === true && $nameless['structuredContent']['error_code'] === 'pair_name_needed',
+        'an answer with no question of this server\'s is no word of the user\'s, and with no name to call them the user is not asked');
+    $two = $inContact();
+    $said = $mcp($two->sender, ['id' => $two->postId], new \stdClass());
+    $check(($said['isError'] ?? null) === false && $said['structuredContent']['did'] === 'asked' && $kept($two->sender, $two->postId)['state'] === 'invited', 'the steps before the digits need no question, so they are done whatever the app can show');
+
+    // A door is the owner's to make, on the command line, and the card tool says of itself that it changes nothing: one
+    // that marked a scope to be taken out of the home, with its key, would say something untrue.
+    $owner = $open($home('mcp-card'), $clock);
+    $owner->scopeNew('stue');
+    $server = new McpServer($owner);
+    $tool = $plain(array_column(McpServer::coreTools(), null, 'name')['aamio_scope_card'] ?? []);
+    $unfit = [];
+    foreach ([true, false, 'yes'] as $given) {
+        $said = $plain($server->handle($request(['name' => 'aamio_scope_card', 'arguments' => ['scope' => 'stue', 'once' => $given]], $form))['result'] ?? []);
+        $unfit[] = [$said['isError'] ?? null, $said['structuredContent']['error_code'] ?? null];
+    }
+    $made = $plain($server->handle($request(['name' => 'aamio_scope_card', 'arguments' => ['scope' => 'stue']], $form))['result'] ?? []);
+    // Nor by a caller that came past the schema.
+    $direct = $plain($server->dispatch('aamio_scope_card', ['scope' => 'stue', 'once' => true])['structuredContent'] ?? ['once' => 1]);
+    $check(array_keys($tool['inputSchema']['properties']) === ['scope', 'name', 'valid_for', 'via'] && ($tool['annotations']['readOnlyHint'] ?? null) === true
+        && $unfit === [[true, 'invalid_arguments'], [true, 'invalid_arguments'], [true, 'invalid_arguments']] && ($made['isError'] ?? null) === false
+        && !array_key_exists('once', $made['structuredContent'] ?? ['once' => 1]) && !array_key_exists('once', $direct) && array_key_exists('card', $direct) && $owner->pokeList()['doors'] === []
+        && !str_contains((string) file_get_contents($owner->home . DIRECTORY_SEPARATOR . 'scopes.json'), 'once'),
+        'over MCP no door is made for one invitation: the card tool takes no once', json_encode([$unfit, $made['isError'] ?? null]));
+})();
+
+// The command line, as a child of its own: what can be seen to be wrong from the command line alone is refused before a
+// home is made, and the commands that ask the network nothing answer from the home.
+if (isset($cliRun, $childPhp) && trim((string) ($able ?? '')) === 'yes') {
+    (static function () use ($check, $cliRun, $childPhp, $root): void {
+        $dir = $root . DIRECTORY_SEPARATOR . 'pairing-cli';
+        mkdir($dir, 0700, true);
+        $aamio = static fn (string $home, string ...$words): array => $cliRun(array_merge($childPhp, [dirname(__DIR__) . '/bin/aamio', '--home', $home, '--host', 'http://127.0.0.1:9'], $words));
+        $unmade = $dir . DIRECTORY_SEPARATOR . 'never-made';
+        $wrong = [];
+        foreach ([[['poke', 'pair'], 'poke pair takes ID'], [['poke', 'pair', 'p1', '--code'], '--code needs a value.'], [['poke', 'pair', 'p1', '--name'], '--name needs a value.'],
+            [['poke', 'pair', 'p1', '--no=now'], '--no takes no value.'], [['poke', 'pair', 'p1', 'p2'], 'poke pair takes ID'], [['poke', 'pair', 'p1', '--yes'], 'poke pair does not take --yes'],
+            [['scope', 'card', 'stue', '--once=1'], '--once takes no value.']] as [$words, $said]) {
+            [$status, $out, $err] = $aamio($unmade, ...$words);
+            if ($status !== 2 || $out !== '' || !str_contains($err, $said)) {
+                $wrong[] = implode(' ', $words) . ': ' . json_encode([$status, $out, $err]);
+            }
+        }
+        $check($wrong === [] && !file_exists($unmade), 'a pairing command that is wrong for the command line says so on stderr with 2, and makes no home', implode('; ', $wrong));
+        [$status, $out] = $aamio($unmade, 'poke', 'pair', '--help');
+        [$status2, $out2] = $aamio($unmade, 'scope', 'card', '--help');
+        $check($status === 0 && str_contains($out, 'poke pair ID [--code DIGITS --name NAME] [--no]') && $status2 === 0 && str_contains($out2, '[--once]') && !file_exists($unmade),
+            'and says how it is used when asked, before any home is made', json_encode([$status, $out, $out2]));
+
+        $home = $dir . DIRECTORY_SEPARATOR . 'home';
+        [$status, $out] = $aamio($home, 'poke', 'pair', 'p-not-here');
+        $check($status === 1 && (json_decode($out, true)['error_code'] ?? null) === 'contact_not_found', 'a pairing with a contact that is not here is refused, with nothing asked of the network', json_encode([$status, $out]));
+        $wrong = [];
+        foreach ([[['poke', 'pair', 'p1', '--no', '--code', '123456'], 'invalid_pair'], [['poke', 'pair', 'p1', '--code', '12345'], 'invalid_pair'], [['poke', 'pair', 'p1', '--name', 'kari'], 'invalid_pair'],
+            [['poke', 'pair', 'p1', '--code', '123456', '--name', 'kari'], 'contact_not_found'], [['poke', 'pair', 'p1', '--no'], 'contact_not_found']] as [$words, $want]) {
+            [$status, $out] = $aamio($home, ...$words);
+            if ($status !== 1 || (json_decode($out, true)['error_code'] ?? null) !== $want) {
+                $wrong[] = implode(' ', $words) . ': ' . json_encode([$status, $out]);
+            }
+        }
+        $check($wrong === [], 'the digits, the name and the no reach the runtime as they were given', implode('; ', $wrong));
+        [$status] = $aamio($home, 'scope', 'new', 'stue');
+        [$status2, $out] = $aamio($home, 'scope', 'card', 'stue', '--once');
+        $card = json_decode($out, true);
+        $pokes = json_decode((string) file_get_contents($home . DIRECTORY_SEPARATOR . 'pokes.json'), true);
+        $check($status === 0 && $status2 === 0 && ($card['once'] ?? null) === true && ($card['door_until'] ?? null) === ($card['expires_at'] ?? 0) + 3600 && ($pokes['doors'] ?? null) === ['stue'],
+            'scope card --once makes the scope a door for one invitation, from the command line', json_encode([$status2, $out]));
+    })();
+}

@@ -625,7 +625,7 @@ final class Process
      *
      * @return array<string, mixed>
      */
-    private static function heard(string $sound, string $mode, string $kind, callable $decode, int $now, string $engine, mixed $media = null): array
+    private static function heard(string $sound, string $mode, string $kind, callable $decode, int $now, string $engine, mixed $media = null, mixed $core = null): array
     {
         $used = $engine;
         $reserve = null;
@@ -650,7 +650,7 @@ final class Process
         }
         [$said, $proofs] = self::withProofs($sound, $said);
 
-        return self::fallback(self::cardHeard($said, $kind, $now, $media, $proofs) + ['engine' => $used], $reserve, 'read');
+        return self::fallback(self::cardHeard($said, $kind, $now, $media, $proofs, $core) + ['engine' => $used], $reserve, 'read');
     }
 
     /**
@@ -728,11 +728,27 @@ final class Process
     }
 
     /**
+     * The proof heard that fits the card, or null.
+     *
+     * @param list<string> $proofs
+     */
+    private static function fitting(string $text, array $proofs): ?string
+    {
+        foreach ($proofs as $proof) {
+            if (Card::signature($text, $proof) === 'verified') {
+                return $proof;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * @param array<string, mixed> $said
      * @param list<string> $proofs
      * @return array<string, mixed>
      */
-    private static function cardHeard(array $said, string $kind, int $now, mixed $media = null, array $proofs = []): array
+    private static function cardHeard(array $said, string $kind, int $now, mixed $media = null, array $proofs = [], mixed $core = null): array
     {
         $text = is_string($said['text'] ?? null) ? $said['text'] : null;
         if (Card::isProof($text)) {
@@ -764,10 +780,16 @@ final class Process
             'note' => self::HEARD . $age, 'next' => $steps];
         if ($signature === 'verified') {
             $heard['signed_by'] = $found['key'];
+            // The card and its proof as text, as they were heard: what a knock takes, and what plays or shows them again.
+            $heard['signed'] = ['card' => $text, 'proof' => self::fitting($text, $proofs)];
         } elseif ($signature === 'invalid_proof') {
             $heard['note'] .= ' A signature came with it that does not fit it.';
         } elseif (!$checked) {
             $heard['note'] .= ' A signature was heard with it, and this PHP cannot check one: the sodium extension is not loaded. ' . self::NO_SODIUM;
+        }
+        $knock = self::knock($found, $name, $kind, $checked ? $signature : 'unchecked', $heard['signed'] ?? null, $core);
+        if ($knock !== null) {
+            $heard['knock'] = $knock;
         }
         $bind = self::bind($found, $name, $media, $checked ? $signature : 'unchecked');
         if ($bind !== null) {
@@ -797,6 +819,58 @@ final class Process
         }
 
         return $ours;
+    }
+
+    /**
+     * Whether the core that asked knocks on a signed card and pairs a contact. It says so itself, as contact in what a
+     * request says of aamio, from the versions with aamio poke send --card and aamio poke pair. One that says nothing of it
+     * has neither, and is told of neither.
+     */
+    private static function knocks(mixed $core): bool
+    {
+        $said = is_array($core) ? ($core['contact'] ?? null) : null;
+
+        // A whole number of 1 or more, as JSON carries one: 1 and 1.0 are the same number in every runtime.
+        return (is_int($said) || is_float($said)) && $said >= 1 && is_finite((float) $said) && floor((float) $said) == $said;
+    }
+
+    /**
+     * How whoever made a card with a key is knocked on, said and never done, to a core that knocks.
+     *
+     * A signed card is knocked on as it is, with its proof, and only the key on it can then be the contact. A card that
+     * came without a signature that fits it is not: anyone within earshot could have played it. Its write address alone is a door, as it always was.
+     *
+     * @param array<string, mixed> $found
+     * @param array{card: string, proof: string}|null $signed
+     */
+    private static function knock(array $found, string $name, string $kind, string $signature, ?array $signed, mixed $core): ?string
+    {
+        if (!isset($found['key']) || !self::knocks($core)) {
+            return null;
+        }
+        if ($signature !== 'verified' || $signed === null) {
+            $came = match ($signature) {
+                'invalid_proof' => 'came with a signature that does not fit it',
+                'unchecked' => 'came with a signature this PHP cannot check, as the sodium extension is not loaded',
+                default => 'was heard without its signature',
+            };
+
+            return self::by($kind,
+                'aamio poke send --card knocks on a signed card only, and this one ' . $came . '. With its write address alone: aamio scope add ' . $name . ' --address ' . $found['address'] . ', then '
+                . 'aamio poke send --door ' . $name . ', which whoever reads the scope sees as a poke when they have marked it as a door.',
+                'aamio_poke_send takes a signed card only, as card and proof, and this one ' . $came . '. With its write address alone: aamio_scope_add with name ' . $name . ' and '
+                . 'address ' . $found['address'] . ', then aamio_poke_send with door ' . $name . ', which whoever reads the scope sees as a poke when they have marked it as a door.');
+        }
+        $media = array_values(array_map(static fn (string $entry): string => Card::mediumOf($entry), array_filter($found['via'] ?? [], static fn (string $entry): bool => $entry !== Card::INTERNET)));
+        $bound = $media !== [] ? ', and binds ' . $media[0] . ' when both machines have a transport for it' : '';
+
+        return self::by($kind,
+            'aamio poke send --card "' . $signed['card'] . '" --proof ' . $signed['proof'] . ' knocks on whoever made the card: they see your poke and may answer once, sealed to your key. From their '
+            . 'answer the two of you are a contact for up to an hour, and no partner. aamio poke pair ID, with the id of your poke, then makes you partners when '
+            . 'both owners find the same six digits on the two machines' . $bound . '.',
+            'aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key. '
+            . 'From their answer the two of you are a contact for up to an hour, and no partner. aamio_poke_pair, with the id of your poke, then makes you '
+            . 'partners when both users find the same six digits on the two machines, which each of them says in a form' . $bound . '.');
     }
 
     /**
@@ -870,7 +944,7 @@ final class Process
      * @param array<string, mixed> $arguments
      * @return array<string, mixed>
      */
-    public static function listen(array $arguments, string $kind, callable $decode, callable $record, callable $clock, mixed $media = null): array
+    public static function listen(array $arguments, string $kind, callable $decode, callable $record, callable $clock, mixed $media = null, mixed $core = null): array
     {
         try {
             $seconds = self::whole($arguments['seconds'] ?? null, self::SECONDS_MIN, self::SECONDS_MAX, self::SECONDS_DEFAULT, 'seconds');
@@ -900,14 +974,14 @@ final class Process
             return self::unreachable(new Unreachable('recorder_failed', 'The recorder said it was done, and left no recording. Check the microphone, or record the sound another way and read the file with decode.'));
         }
 
-        return self::heard($sound, $mode, $kind, $decode, $heardAt, $engine, $media) + ['recorded_seconds' => $seconds, 'recorder' => $recorder];
+        return self::heard($sound, $mode, $kind, $decode, $heardAt, $engine, $media, $core) + ['recorded_seconds' => $seconds, 'recorder' => $recorder];
     }
 
     /**
      * @param array<string, mixed> $arguments
      * @return array<string, mixed>
      */
-    public static function decodeFile(array $arguments, string $kind, callable $decode, callable $clock, mixed $media = null): array
+    public static function decodeFile(array $arguments, string $kind, callable $decode, callable $clock, mixed $media = null, mixed $core = null): array
     {
         try {
             $mode = self::mode($arguments['mode'] ?? null, Service::DECODE_MODES, 'auto');
@@ -931,7 +1005,7 @@ final class Process
             return self::refused('not_a_wav', $name . ' is not a WAV file. Record or convert it to uncompressed 16-bit PCM WAV at 44.1 or 48 kHz: MP3, AAC and WebM are not read.');
         }
 
-        return self::heard($sound, $mode, $kind, $decode, (int) $clock(), $engine, $media);
+        return self::heard($sound, $mode, $kind, $decode, (int) $clock(), $engine, $media, $core);
     }
 
     /**
@@ -974,10 +1048,10 @@ final class Process
             return self::answer(self::broadcastSigned($arguments, $kind, $play, $pause, $now, $write, $request['own_key'] ?? null));
         }
         if ($short === 'listen') {
-            return self::answer(self::listen($arguments, $kind, $decode, $record, $clock, $request['media'] ?? null));
+            return self::answer(self::listen($arguments, $kind, $decode, $record, $clock, $request['media'] ?? null, $request['aamio'] ?? null));
         }
         if ($short === 'decode') {
-            return self::answer(self::decodeFile($arguments, $kind, $decode, $clock, $request['media'] ?? null));
+            return self::answer(self::decodeFile($arguments, $kind, $decode, $clock, $request['media'] ?? null, $request['aamio'] ?? null));
         }
 
         return self::answer(self::refused('unknown_call', 'The add-on ' . self::NAME . ' has no ' . self::said($kind) . ' called ' . self::said($name) . '. aamio addon ' . self::NAME . ' --help lists its commands, and aamio addon list its tools.'));

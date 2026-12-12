@@ -927,6 +927,70 @@ echo "earshot: signed cards\n";
     $plain = $hear(Codec::encode($timed, 'audible'))['result'];
     $check(($plain['signature'] ?? null) === 'unverified' && !array_key_exists('bind', $plain), 'a card without a key is heard as before', json_encode($plain));
 
+    // To a core that knocks on a signed card, which says so itself in what it says of aamio, a signed card heard says how.
+    $hearAs = static function (string $sound, string $kind = 'command', mixed $says = ['contact' => 1]) use ($folder, $request, $world, &$count): array {
+        $path = $folder . DIRECTORY_SEPARATOR . 'heard-' . ++$count . '.wav';
+        file_put_contents($path, $sound);
+        $asked = $request($kind, $kind === 'command' ? 'decode' : 'aamio_addon_earshot_decode', ['file' => $path, 'engine' => 'local']);
+        $asked['aamio'] = is_array($says) ? $says + $asked['aamio'] : $says;
+
+        return Process::handle($asked, $world()->seams())['result'];
+    };
+    $knocked = $hearAs($signedSound());
+    $check(($knocked['signature'] ?? null) === 'verified' && ($knocked['signed'] ?? null) === ['card' => $signed['card'], 'proof' => $signed['proof']],
+        'a signed card heard gives the card and its proof as text', json_encode($knocked));
+    $check(str_starts_with($knocked['knock'] ?? '', 'aamio poke send --card "' . $signed['card'] . '" --proof ' . $signed['proof'] . ' knocks on whoever made the card')
+        && str_contains($knocked['knock'], 'a contact for up to an hour, and no partner') && str_contains($knocked['knock'], 'aamio poke pair ID')
+        && str_ends_with($knocked['knock'], 'on the two machines, and binds lan when both machines have a transport for it.'),
+        'and says how to knock on it, to a core that knocks', json_encode($knocked['knock'] ?? null));
+    $order = array_keys($knocked);
+    $check(array_search('knock', $order, true) < array_search('bind', $order, true) && str_contains($knocked['bind'] ?? '', 'aamio partner add field ' . $signer),
+        'the knock is said before the way by hand, which is as before', json_encode($order));
+    $overMcp = $hearAs($signedSound(), 'tool');
+    $check(str_starts_with($overMcp['knock'] ?? '', 'aamio_poke_send with the card and the proof in signed knocks on whoever made the card')
+        && str_contains($overMcp['knock'], 'aamio_poke_pair') && !str_contains($overMcp['knock'], '--card')
+        && str_ends_with($overMcp['knock'], 'which each of them says in a form, and binds lan when both machines have a transport for it.'),
+        'over MCP the knock names the tools', json_encode($overMcp['knock'] ?? null));
+    $older = $hearAs($signedSound(), 'command', []);
+    $check(!array_key_exists('knock', $older) && ($older['signed'] ?? null) === $knocked['signed'] && ($older['bind'] ?? null) === $knocked['bind'],
+        'a core that says nothing of it is told of no knock', json_encode($older));
+    $lone = Codec::encode($signed['card'], 'audible');
+    $wrongs = [];
+    foreach ([0, -1, 1.5, true, '1', null, [1], INF] as $said) {
+        if (array_key_exists('knock', $hearAs($lone, 'command', ['contact' => $said]))) {
+            $wrongs[] = var_export($said, true);
+        }
+    }
+    if (array_key_exists('knock', $hearAs($lone, 'command', '0.7.10'))) {
+        $wrongs[] = 'aamio said as text';
+    }
+    $check($wrongs === [] && array_key_exists('knock', $hearAs($lone, 'command', ['contact' => 2])) && array_key_exists('knock', $hearAs($lone, 'command', ['contact' => 1.0])),
+        'a core knocks when contact is a whole number of 1 or more, and no other way', implode(', ', $wrongs));
+    $bare = $cases['valid_without_expiry'];
+    $plainSigned = $hearAs(Codec::encodeAfter($bare['card'], $bare['proof'], 'audible', Process::PAUSE));
+    $check(($plainSigned['signed'] ?? null) === ['card' => $bare['card'], 'proof' => $bare['proof']] && str_ends_with($plainSigned['knock'] ?? '', 'find the same six digits on the two machines.'),
+        'a card that names no medium has none to bind', json_encode($plainSigned['knock'] ?? null));
+    $unsigned = $hearAs($lone);
+    $check(!array_key_exists('signed', $unsigned) && str_starts_with($unsigned['knock'] ?? '', 'aamio poke send --card knocks on a signed card only, and this one was heard without its signature.')
+        && str_contains($unsigned['knock'], 'aamio scope add field --address ' . $address . ', then aamio poke send --door field'),
+        'a card heard without its signature is not knocked on, and its address alone is a door', json_encode($unsigned['knock'] ?? null));
+    $misfit = $hearAs(Codec::encodeAfter($signed['card'], $wrong, 'audible', Process::PAUSE));
+    $check(!array_key_exists('signed', $misfit) && str_contains($misfit['knock'] ?? '', 'and this one came with a signature that does not fit it.'),
+        'nor is one whose signature does not fit it', json_encode($misfit['knock'] ?? null));
+    $toolAlone = $hearAs($lone, 'tool');
+    $check(str_starts_with($toolAlone['knock'] ?? '', 'aamio_poke_send takes a signed card only, as card and proof, and this one was heard without its signature.')
+        && str_contains($toolAlone['knock'], 'aamio_scope_add with name field and address ' . $address . ', then aamio_poke_send with door field'),
+        'and over MCP that is said with the tools', json_encode($toolAlone['knock'] ?? null));
+    $check(!array_key_exists('knock', $hearAs(Codec::encode($timed, 'audible'))), 'a card without a key has nobody to knock on');
+    Card::$sodiumHere = false;
+    try {
+        $blindKnock = $hearAs($signedSound());
+    } finally {
+        Card::$sodiumHere = null;
+    }
+    $check(!array_key_exists('signed', $blindKnock) && str_contains($blindKnock['knock'] ?? '', 'and this one came with a signature this PHP cannot check, as the sodium extension is not loaded.'),
+        'and a PHP without sodium says that it could not check the signature, never that there was none', json_encode($blindKnock['knock'] ?? null));
+
     // A card the core signed, played and heard back through the core. The add-on's process is the PHP the core runs on, with
     // the ini that PHP has: where sodium is loaded on the command line alone, as in this test, both are given an ini that
     // loads it, and nothing is loaded twice.

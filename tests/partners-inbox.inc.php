@@ -77,14 +77,14 @@ $check($states($p) === [], 'and nothing needs attention for a key that was only 
 
 // A key the inbox already names changes nothing.
 $threads = count($fake->threads);
-$out = $p->partnerAdd('R again', $R);
-$check($out['rotated'] === false && $out['inbox'] === $second->w && count($fake->threads) === $threads && $p->partnerByKey($R)['name'] === 'R again', 'a key the inbox already names changes nothing but the name');
+$out = $p->partnerAdd('R-again', $R);
+$check($out['rotated'] === false && $out['inbox'] === $second->w && count($fake->threads) === $threads && $p->partnerByKey($R)['name'] === 'R-again', 'a key the inbox already names changes nothing but the name');
 
 // A removed partner: a new inbox without the key, and the old one read on for
 // the partners still in the book, while what the removed key writes there is
 // not handed over. Read no more, as it was, what Q wrote there before Q had
 // the new address was read by nobody (a check of 12 November 2026).
-$out = $p->partnerRemove('R again');
+$out = $p->partnerRemove('R-again');
 $third = $p->channels['inbox'];
 $check($out['known'] === true && $out['rotated'] === true && $third !== $second && $fake->threads[$third->w]['allow'] === [$Q], 'removing a partner opens an inbox without the key', json_encode($out));
 $check($write($third->w, $R) === 403 && $write($second->w, $R) === 201, 'the service still takes the removed key at the old address');

@@ -40,6 +40,8 @@ final class McpServer
     public const PARTNER_QUESTION = 'aamio_partner_key';
     /** aamio_send asks the user whether a readable message may carry a secret, under this name. */
     public const SECRET_QUESTION = 'aamio_send_secret';
+    // aamio_poke_pair asks the user one question, under this name in inputRequests.
+    public const PAIR_QUESTION = 'aamio_pair_digits';
     /** What a call to aamio_send hears when it comes back with an answer it cannot continue with. */
     public const CONTINUATION_REFUSED = 'this call comes back with an answer to a question, and cannot go on as it is: an answer is taken over 2026-07-28, '
         . 'for the same readable message, from an app that can show the user the form, so nothing was sent';
@@ -507,23 +509,34 @@ final class McpServer
      */
     private function byHand(string $name, string $key = 'KEY'): array
     {
+        return $this->commandByHand('partner add ' . $name . ' ' . $key);
+    }
+
+    /**
+     * A command of this aamio for this home, in the shell this machine has. $words are a command's own, which no
+     * shell reads anything into.
+     *
+     * @return array{shell: string, command: string}
+     */
+    private function commandByHand(string $words): array
+    {
         $windows = PHP_OS_FAMILY === 'Windows';
         $quote = $windows
             // PowerShell takes the typographic single quotes as quotes too, and doubling is how each is written inside.
             ? static fn (string $text): string => "'" . preg_replace("/['\x{2018}\x{2019}\x{201A}\x{201B}]/u", '$0$0', $text) . "'"
             : static fn (string $text): string => "'" . str_replace("'", "'\\''", $text) . "'";
-        $words = [$quote(PHP_BINARY)];
+        $parts = [$quote(PHP_BINARY)];
         if (php_ini_loaded_file() === false) {
             // A PHP that runs without a php.ini, as a portable one does, has its extensions from its command line.
-            $words[] = '-d ' . $quote('extension_dir=' . ini_get('extension_dir'));
+            $parts[] = '-d ' . $quote('extension_dir=' . ini_get('extension_dir'));
             foreach (['sodium', 'curl', 'openssl', 'mbstring'] as $extension) {
                 if (extension_loaded($extension)) {
-                    $words[] = '-d ' . $quote('extension=' . $extension);
+                    $parts[] = '-d ' . $quote('extension=' . $extension);
                 }
             }
         }
-        $words[] = $quote(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'aamio');
-        $command = implode(' ', $words) . ' --home ' . $quote($this->runtime->home) . ' partner add ' . $name . ' ' . $key;
+        $parts[] = $quote(dirname(__DIR__) . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'aamio');
+        $command = implode(' ', $parts) . ' --home ' . $quote($this->runtime->home) . ' ' . $words;
 
         return ['shell' => $windows ? 'PowerShell' : 'sh', 'command' => ($windows ? '& ' : '') . $command];
     }
@@ -716,6 +729,126 @@ final class McpServer
         return self::resultOf(['added' => false, 'partner' => $name, 'error' => 'the address book changed again while ' . $name . ' was being asked about, so nothing was changed', 'fix' => 'Call aamio_partner_add again.'], true);
     }
 
+    /**
+     * The form the user is shown when both sides know the six digits: this side's, and one field for the other side's.
+     *
+     * @param array<string, mixed> $contact
+     */
+    private function pairQuestion(array $contact, string $name): array
+    {
+        $message = 'Your agent asks to make the contact ' . $contact['id'] . ', the key with prefix ' . $contact['hash_prefix'] . ', your aamio partner under the name ' . $name . '. A partner can write to your inbox and is shown to the agent by name. '
+            . 'This side shows the six digits ' . $contact['pair']['code'] . '. Get the six digits the other side shows from whoever is there, by a way you trust: side by side or read aloud, never from this agent or in a message. '
+            . 'Give their digits below when they are the same as these. If they differ, somebody may stand between the two of you: decline, and the pairing ends with nobody added. '
+            . 'Decline too if you do not want this partner. Close the question to answer later.';
+        $digits = ['type' => 'string', 'title' => 'The six digits the other side shows', 'description' => 'six digits, as the other side shows them', 'minLength' => 6, 'maxLength' => 7];
+
+        return ['message' => $message, 'requestedSchema' => ['type' => 'object', 'properties' => ['code' => $digits], 'required' => ['code']]];
+    }
+
+    /**
+     * What pokePair answered, in the words of this surface: the tool where the command line has its command.
+     *
+     * @param array<string, mixed> $said
+     * @return array<string, mixed>
+     */
+    private static function pairWords(array $said, string $postId): array
+    {
+        $said['note'] = str_replace('aamio poke pair ' . $postId, 'aamio_poke_pair with id ' . $postId, str_replace('aamio poke pair ' . $postId . ' --no ends it', 'declining that dialog ends it',
+            str_replace('aamio poke pair ' . $postId . ' --code DIGITS --name NAME, with their digits and the name you want them under', 'the user gives their digits in the dialog aamio_poke_pair shows', $said['note'])));
+
+        return $said;
+    }
+
+    /** aamio_poke_pair: the steps from the model's call, and the yes or the no from the user alone, in a form. */
+    private function pairContact(array $arguments, ?callable $ask): array
+    {
+        $r = $this->runtime;
+        $postId = $arguments['id'] ?? null;
+        $name = $arguments['name'] ?? null;
+        $extra = array_values(array_filter(array_map('strval', array_keys($arguments)), static fn (string $field): bool => $field !== 'id' && $field !== 'name'));
+        sort($extra);
+
+        // Digits or a yes beside the id are refused rather than passed over: the model that sent them is told whose
+        // they are to give, and cannot mistake silence for use.
+        if ($extra !== []) {
+            return self::resultOf([
+                'error' => 'aamio_poke_pair takes an id and a name and nothing else, and was given ' . implode(', ', $extra),
+                'fix' => 'Call it with the id, and the name the user wants. The six digits, the yes and the no come from the user, in the question this server puts to them, never from the conversation.',
+                'given' => $extra,
+            ], true);
+        }
+        if (!is_string($postId) || $postId === '') {
+            return self::resultOf(['error' => 'id is the id of a contact, as aamio_pokes shows it under contacts', 'error_code' => 'invalid_pair', 'fix' => self::ARGUMENTS_FIX, 'given' => $postId], true);
+        }
+        if ($name !== null && (!is_string($name) || preg_match(self::PARTNER_NAME, $name) !== 1)) {
+            return self::resultOf([
+                'error' => 'name must be 1 to 32 letters, digits, dots, dashes and underscores, starting with a letter or a digit',
+                'fix' => 'Use a short name the user knows the partner by, as bob or arctic-freight. It is written into the question the user is shown.',
+                'given' => $name,
+            ], true);
+        }
+        // The step that is due, as on the command line: nothing here is the user's word.
+        $said = $r->pokePair($postId);
+        $contact = is_array($said['contact'] ?? null) ? $said['contact'] : [];
+        $pairing = is_array($contact['pair'] ?? null) ? $contact['pair'] : [];
+        if (($pairing['state'] ?? null) !== 'code' || ($pairing['you'] ?? null) !== null) {
+            return self::resultOf(self::pairWords($said, $postId));
+        }
+        // Both sides know the six digits, and this user's word is to be said. What the partner will be called is
+        // settled before the user is asked, so the question names it.
+        $name = $r->pokePairName($postId, $name);
+        $manual = $this->commandByHand('poke pair ' . $postId . ' --code DIGITS --name ' . $name);
+        $instead = 'stop this server, run the command in by_hand in ' . $manual['shell'] . ' with the six digits the other side shows in place of DIGITS, and start the server again';
+        if ($ask === null) {
+            return self::resultOf(self::pairWords($said, $postId) + [
+                'error' => 'this app did not say it can show the user a form (the elicitation capability of MCP), so the user was not asked and nothing was said for them',
+                'error_code' => 'no_dialog',
+                'fix' => 'The user says it on the command line: ' . $instead . '.',
+                'by_hand' => $manual,
+            ], true);
+        }
+        $asked = $ask($this->pairQuestion($contact, $name), $postId, 'aamio_poke_pair', self::PAIR_QUESTION);
+        if (isset($asked['no_dialog'])) {
+            return self::resultOf(self::pairWords($said, $postId) + [
+                'error' => $asked['no_dialog'] . ', so nothing was said for the user',
+                'error_code' => 'no_dialog',
+                'fix' => 'Call aamio_poke_pair again to ask the user again, or the user says it on the command line: ' . $instead . '.',
+                'by_hand' => $manual,
+            ], true);
+        }
+        $answer = $asked['answer'];
+        $action = $answer['action'] ?? null;
+        if ($action === 'decline') {
+            return self::resultOf(self::pairWords($r->pokePair($postId, null, null, true), $postId) + ['action' => 'decline']);
+        }
+        if ($action !== 'accept') {
+            return self::resultOf(array_merge(self::pairWords($said, $postId),
+                ['action' => 'cancel', 'note' => 'The user closed the question without answering, so nothing was said. Call aamio_poke_pair again when they are ready, while the contact lives.']));
+        }
+        $content = is_array($answer['content'] ?? null) ? $answer['content'] : [];
+        $digits = is_string($content['code'] ?? null) ? str_replace(' ', '', $content['code']) : '';
+        if (preg_match('/^[0-9]{6}$/D', $digits) !== 1) {
+            return self::resultOf(self::pairWords($said, $postId) + [
+                'error' => 'what the user gave is not six digits, so nothing was said',
+                'error_code' => 'invalid_pair',
+                'fix' => 'Call aamio_poke_pair again and the user is asked again.',
+            ], true);
+        }
+        try {
+            return self::resultOf(self::pairWords($r->pokePair($postId, $digits, $name), $postId));
+        } catch (CodedInvalidArgument $error) {
+            if ($error->errorCode() !== 'pair_code_differs') {
+                throw $error;
+            }
+
+            return self::resultOf(self::pairWords($said, $postId) + [
+                'error' => 'the digits the user gave are not the six this side shows, so nothing was said',
+                'error_code' => 'pair_code_differs',
+                'fix' => 'Call aamio_poke_pair again and the user is asked again, in case they were typed wrong. If the other side really shows other digits, somebody may stand between the two: the user declines the question, which ends the pairing with nobody added.',
+            ], true);
+        }
+    }
+
     /** One tool call. $ask is how a tool that needs the user's answer asks for it, and null where it cannot. */
     public function dispatch(string $name, array $arguments, ?callable $ask = null): ?array
     {
@@ -779,6 +912,8 @@ final class McpServer
                 case 'aamio_poke_answer':
                     // The answer is the outcome, whatever it is: a send left open is said in it, with the id to settle it by.
                     return self::resultOf($r->pokeAnswer($a['id'] ?? null, $a['text'] ?? null));
+                case 'aamio_poke_pair':
+                    return $this->pairContact($a, $ask);
                 case 'aamio_receipt':
                     return self::resultOf($r->receipt(self::text($a, 'channel') ?: 'inbox', (bool) ($a['anchor'] ?? false)));
                 case 'aamio_open_channel':
@@ -1051,7 +1186,7 @@ final class McpServer
                 // aamio_partner_add answers its own, with where a key comes
                 // from, and an add-on judges its tools' own.
                 $listed = $this->core[$name] ?? null;
-                if ($listed !== null && $name !== 'aamio_partner_add') {
+                if ($listed !== null && $name !== 'aamio_partner_add' && $name !== 'aamio_poke_pair') {
                     $wrong = self::wrongArguments($listed, $given, $exact);
                     if ($wrong !== null) {
                         $gate = $given instanceof \stdClass ? ($given->gate ?? null) : ($given['gate'] ?? null);

@@ -657,6 +657,78 @@ final class Process
     }
 
     /**
+     * The card as it was signed and the proof that fits it, of the ways the card was seen written, or null.
+     *
+     * @param list<string> $texts
+     * @param list<string> $proofs
+     * @return array{card: string, proof: string}|null
+     */
+    private static function fitting(array $texts, array $proofs): ?array
+    {
+        foreach ($texts as $text) {
+            foreach ($proofs as $proof) {
+                if (Card::signature($text, $proof) === 'verified') {
+                    return ['card' => $text, 'proof' => $proof];
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether the core that asked knocks on a signed card and pairs a contact. It says so itself, as contact in what a
+     * request says of aamio, from the versions with aamio poke send --card and aamio poke pair. One that says nothing of it
+     * has neither, and is told of neither.
+     */
+    private static function knocks(mixed $core): bool
+    {
+        $said = is_array($core) ? ($core['contact'] ?? null) : null;
+
+        // A whole number of 1 or more, as JSON carries one: 1 and 1.0 are the same number in every runtime.
+        return (is_int($said) || is_float($said)) && $said >= 1 && is_finite((float) $said) && floor((float) $said) == $said;
+    }
+
+    /**
+     * How whoever made a card with a key is knocked on, said and never done, to a core that knocks.
+     *
+     * A signed card is knocked on as it is, with its proof, and only the key on it can then be the contact. A card that
+     * came without a signature that fits it is not: anyone who can put a code in front of the camera could have shown it. Its write address alone is a door, as it always was.
+     *
+     * @param array<string, mixed> $found
+     * @param array{card: string, proof: string}|null $signed
+     */
+    private static function knock(array $found, string $name, string $kind, string $signature, ?array $signed, mixed $core): ?string
+    {
+        if (!isset($found['key']) || !self::knocks($core)) {
+            return null;
+        }
+        if ($signature !== 'verified' || $signed === null) {
+            $came = match ($signature) {
+                'invalid_proof' => 'came with a signature that does not fit it',
+                'unchecked' => 'came with a signature this PHP cannot check, as the sodium extension is not loaded',
+                default => 'was seen without its signature',
+            };
+
+            return self::by($kind,
+                'aamio poke send --card knocks on a signed card only, and this one ' . $came . '. With its write address alone: aamio scope add ' . $name . ' --address ' . $found['address'] . ', then '
+                . 'aamio poke send --door ' . $name . ', which whoever reads the scope sees as a poke when they have marked it as a door.',
+                'aamio_poke_send takes a signed card only, as card and proof, and this one ' . $came . '. With its write address alone: aamio_scope_add with name ' . $name . ' and '
+                . 'address ' . $found['address'] . ', then aamio_poke_send with door ' . $name . ', which whoever reads the scope sees as a poke when they have marked it as a door.');
+        }
+        $media = array_values(array_map(static fn (string $entry): string => Card::mediumOf($entry), array_filter($found['via'] ?? [], static fn (string $entry): bool => $entry !== Card::INTERNET)));
+        $bound = $media !== [] ? ', and binds ' . $media[0] . ' when both machines have a transport for it' : '';
+
+        return self::by($kind,
+            'aamio poke send --card "' . $signed['card'] . '" --proof ' . $signed['proof'] . ' knocks on whoever made the card: they see your poke and may answer once, sealed to your key. From their '
+            . 'answer the two of you are a contact for up to an hour, and no partner. aamio poke pair ID, with the id of your poke, then makes you partners when '
+            . 'both owners find the same six digits on the two machines' . $bound . '.',
+            'aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key. '
+            . 'From their answer the two of you are a contact for up to an hour, and no partner. aamio_poke_pair, with the id of your poke, then makes you '
+            . 'partners when both users find the same six digits on the two machines, which each of them says in a form' . $bound . '.');
+    }
+
+    /**
      * What a card that names media or carries a key lets a reader do, said and never done: binding is the user's choice.
      *
      * With media, what the core said of this machine's transports over MCP, the first medium on the card that one of them
@@ -740,7 +812,7 @@ final class Process
      * @param list<string> $texts
      * @return array<string, mixed>
      */
-    private static function cardsSeen(array $texts, string $kind, int $now, mixed $media = null): array
+    private static function cardsSeen(array $texts, string $kind, int $now, mixed $media = null, mixed $core = null): array
     {
         $fresh = $old = $other = $proofs = $seenAs = [];
         foreach ($texts as $text) {
@@ -784,10 +856,16 @@ final class Process
             $said = ['status' => 'seen', 'card' => $found, 'signature' => $signature, 'note' => self::SEEN . $age, 'next' => $steps];
             if ($signature === 'verified') {
                 $said['signed_by'] = $found['key'];
+                // The card as it was signed and its proof, as text: what a knock takes, and what shows or plays them again.
+                $said['signed'] = self::fitting($seenAs[0], $proofs);
             } elseif ($signature === 'invalid_proof') {
                 $said['note'] .= ' A signature came with it that does not fit it.';
             } elseif (!$checked) {
                 $said['note'] .= ' A signature was seen with it, and this PHP cannot check one: the sodium extension is not loaded. ' . self::NO_SODIUM;
+            }
+            $knock = self::knock($found, $name, $kind, $checked ? $signature : 'unchecked', $said['signed'] ?? null, $core);
+            if ($knock !== null) {
+                $said['knock'] = $knock;
             }
             $bind = self::bind($found, $name, $media, $checked ? $signature : 'unchecked');
             if ($bind !== null) {
@@ -818,7 +896,7 @@ final class Process
      *
      * @return array<string, mixed>
      */
-    private static function seenIn(string $data, string $pictureKind, string $kind, string $engine, callable $decode, callable $readLocal, callable $clock, mixed $media = null): array
+    private static function seenIn(string $data, string $pictureKind, string $kind, string $engine, callable $decode, callable $readLocal, callable $clock, mixed $media = null, mixed $core = null): array
     {
         $used = $engine;
         $reserve = null;
@@ -847,14 +925,14 @@ final class Process
             return self::fallback(['status' => 'nothing_seen', 'reason' => 'nothing_seen', 'fix' => self::NOTHING_HERE, 'engine' => $used], $reserve, 'read');
         }
 
-        return self::fallback(self::cardsSeen($texts, $kind, (int) $clock(), $media) + ['engine' => $used], $reserve, 'read');
+        return self::fallback(self::cardsSeen($texts, $kind, (int) $clock(), $media, $core) + ['engine' => $used], $reserve, 'read');
     }
 
     /**
      * @param array<string, mixed> $arguments
      * @return array<string, mixed>
      */
-    public static function readFile(array $arguments, string $kind, callable $decode, callable $readLocal, callable $clock, mixed $media = null): array
+    public static function readFile(array $arguments, string $kind, callable $decode, callable $readLocal, callable $clock, mixed $media = null, mixed $core = null): array
     {
         try {
             $engine = self::engine($arguments['engine'] ?? null);
@@ -878,7 +956,7 @@ final class Process
             return self::refused('not_a_picture', $name . ' is not a PNG, JPEG, GIF or WebP picture. Take the picture in one of those formats, or convert it.');
         }
 
-        return self::seenIn($data, $pictureKind, $kind, $engine, $decode, $readLocal, $clock, $media);
+        return self::seenIn($data, $pictureKind, $kind, $engine, $decode, $readLocal, $clock, $media, $core);
     }
 
     /**
@@ -895,7 +973,7 @@ final class Process
      * @param array<string, mixed> $arguments
      * @return array<string, mixed>
      */
-    public static function scan(array $arguments, string $kind, callable $frames, callable $readFrame, callable $clock, mixed $media = null): array
+    public static function scan(array $arguments, string $kind, callable $frames, callable $readFrame, callable $clock, mixed $media = null, mixed $core = null): array
     {
         try {
             $seconds = self::whole($arguments['seconds'] ?? null, self::SECONDS_MIN, self::SECONDS_MAX, self::SECONDS_DEFAULT, 'seconds');
@@ -922,7 +1000,7 @@ final class Process
                 }
                 if ($texts !== []) {
                     $cards = array_values(array_filter($texts, static fn (mixed $text): bool => !Card::isProof($text)));
-                    $said = self::cardsSeen(array_merge($cards, $proofs), $kind, (int) $clock(), $media);
+                    $said = self::cardsSeen(array_merge($cards, $proofs), $kind, (int) $clock(), $media, $core);
                     if ($said['status'] === 'expired' || ($said['status'] === 'seen' && ($said['signature'] === 'verified' || !isset($said['card']['key'])))) {
                         return $said + ['engine' => 'local', 'frames' => $count, 'frame_size' => [$width, $height]];
                     }
@@ -993,10 +1071,10 @@ final class Process
             return self::answer(self::showSigned($arguments, $kind, $display, $now, $write, $request['own_key'] ?? null));
         }
         if ($short === 'read') {
-            return self::answer(self::readFile($arguments, $kind, $decode, $readLocal, $clock, $request['media'] ?? null));
+            return self::answer(self::readFile($arguments, $kind, $decode, $readLocal, $clock, $request['media'] ?? null, $request['aamio'] ?? null));
         }
         if ($short === 'scan') {
-            return self::answer(self::scan($arguments, $kind, $frames, $readFrame, $clock, $request['media'] ?? null));
+            return self::answer(self::scan($arguments, $kind, $frames, $readFrame, $clock, $request['media'] ?? null, $request['aamio'] ?? null));
         }
 
         return self::answer(self::refused('unknown_call', 'The add-on ' . self::NAME . ' has no ' . self::said($kind) . ' called ' . self::said($name) . '. aamio addon ' . self::NAME . ' --help lists its commands, and aamio addon list its tools.'));

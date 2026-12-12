@@ -806,6 +806,72 @@ echo "qrcast: signed cards\n";
     $check($refusal['exit_code'] === 5 && ($refusal['result']['reason'] ?? null) === 'no_sodium' && str_contains($refusal['result']['fix'] ?? '', 'extension=sodium') && count($shown) === $before,
         'and shows no signed card, as it cannot check the proof', json_encode($refusal['result']));
 
+    // To a core that knocks on a signed card, which says so itself in what it says of aamio, a signed card seen says how.
+    $readAs = static function (array $texts, string $kind = 'command', mixed $says = ['contact' => 1]) use ($request, $seams, $picture): array {
+        $asked = $request($kind, $kind === 'command' ? 'read' : 'aamio_addon_qrcast_read', ['file' => $picture]);
+        $asked['aamio'] = is_array($says) ? $says + $asked['aamio'] : $says;
+
+        return Process::handle($asked, $seams($texts))['result'];
+    };
+    $knocked = $readAs([$signed['card'], $signed['proof']]);
+    $check(($knocked['signature'] ?? null) === 'verified' && ($knocked['signed'] ?? null) === ['card' => $signed['card'], 'proof' => $signed['proof']],
+        'a signed card seen gives the card and its proof as text', json_encode($knocked));
+    $check(str_starts_with($knocked['knock'] ?? '', 'aamio poke send --card "' . $signed['card'] . '" --proof ' . $signed['proof'] . ' knocks on whoever made the card')
+        && str_contains($knocked['knock'], 'a contact for up to an hour, and no partner') && str_contains($knocked['knock'], 'aamio poke pair ID')
+        && str_ends_with($knocked['knock'], 'on the two machines, and binds lan when both machines have a transport for it.'),
+        'and says how to knock on it, to a core that knocks', json_encode($knocked['knock'] ?? null));
+    $order = array_keys($knocked);
+    $check(array_search('knock', $order, true) < array_search('bind', $order, true) && str_contains($knocked['bind'] ?? '', 'aamio partner add field ' . $signer),
+        'the knock is said before the way by hand, which is as before', json_encode($order));
+    $overMcp = $readAs([$signed['card'], $signed['proof']], 'tool');
+    $check(str_starts_with($overMcp['knock'] ?? '', 'aamio_poke_send with the card and the proof in signed knocks on whoever made the card')
+        && str_contains($overMcp['knock'], 'aamio_poke_pair') && !str_contains($overMcp['knock'], '--card')
+        && str_ends_with($overMcp['knock'], 'which each of them says in a form, and binds lan when both machines have a transport for it.'),
+        'over MCP the knock names the tools', json_encode($overMcp['knock'] ?? null));
+    $older = $readAs([$signed['card'], $signed['proof']], 'command', []);
+    $check(!array_key_exists('knock', $older) && ($older['signed'] ?? null) === $knocked['signed'] && ($older['bind'] ?? null) === $knocked['bind'],
+        'a core that says nothing of it is told of no knock', json_encode($older));
+    $wrongs = [];
+    foreach ([0, -1, 1.5, true, '1', null, [1], INF] as $said) {
+        if (array_key_exists('knock', $readAs([$signed['card'], $signed['proof']], 'command', ['contact' => $said]))) {
+            $wrongs[] = var_export($said, true);
+        }
+    }
+    if (array_key_exists('knock', $readAs([$signed['card'], $signed['proof']], 'command', '0.7.10'))) {
+        $wrongs[] = 'aamio said as text';
+    }
+    $check($wrongs === [] && array_key_exists('knock', $readAs([$signed['card'], $signed['proof']], 'command', ['contact' => 2]))
+        && array_key_exists('knock', $readAs([$signed['card'], $signed['proof']], 'command', ['contact' => 1.0])),
+        'a core knocks when contact is a whole number of 1 or more, and no other way', implode(', ', $wrongs));
+    $twice = $readAs([$signed['card'], $turned['card'], $turned['proof']]);
+    $check(($twice['signed'] ?? null) === ['card' => $turned['card'], 'proof' => $turned['proof']]
+        && str_starts_with($twice['knock'] ?? '', 'aamio poke send --card "' . $turned['card'] . '" --proof ' . $turned['proof'] . ' '),
+        'of one card written two ways, the one the proof was made for is the one knocked on', json_encode($twice['signed'] ?? null));
+    $bare = $cases['valid_without_expiry'];
+    $plainSigned = $readAs([$bare['card'], $bare['proof']]);
+    $check(($plainSigned['signed'] ?? null) === ['card' => $bare['card'], 'proof' => $bare['proof']] && str_ends_with($plainSigned['knock'] ?? '', 'find the same six digits on the two machines.'),
+        'a card that names no medium has none to bind', json_encode($plainSigned['knock'] ?? null));
+    $unsigned = $readAs([$signed['card']]);
+    $check(!array_key_exists('signed', $unsigned) && str_starts_with($unsigned['knock'] ?? '', 'aamio poke send --card knocks on a signed card only, and this one was seen without its signature.')
+        && str_contains($unsigned['knock'], 'aamio scope add field --address ' . $address . ', then aamio poke send --door field'),
+        'a card seen without its signature is not knocked on, and its address alone is a door', json_encode($unsigned['knock'] ?? null));
+    $misfit = $readAs([$signed['card'], $wrong]);
+    $check(!array_key_exists('signed', $misfit) && str_contains($misfit['knock'] ?? '', 'and this one came with a signature that does not fit it.'),
+        'nor is one whose signature does not fit it', json_encode($misfit['knock'] ?? null));
+    $toolAlone = $readAs([$signed['card']], 'tool');
+    $check(str_starts_with($toolAlone['knock'] ?? '', 'aamio_poke_send takes a signed card only, as card and proof, and this one was seen without its signature.')
+        && str_contains($toolAlone['knock'], 'aamio_scope_add with name field and address ' . $address . ', then aamio_poke_send with door field'),
+        'and over MCP that is said with the tools', json_encode($toolAlone['knock'] ?? null));
+    $check(!array_key_exists('knock', $readAs([$plain])), 'a card without a key has nobody to knock on');
+    Card::$sodiumHere = false;
+    try {
+        $blindKnock = $readAs([$signed['card'], $signed['proof']]);
+    } finally {
+        Card::$sodiumHere = null;
+    }
+    $check(!array_key_exists('signed', $blindKnock) && str_contains($blindKnock['knock'] ?? '', 'and this one came with a signature this PHP cannot check, as the sodium extension is not loaded.'),
+        'and a PHP without sodium says that it could not check the signature, never that there was none', json_encode($blindKnock['knock'] ?? null));
+
     // A scan looks a moment longer for the proof of a card with a key, by a clock that moves on a quarter second at each look.
     $scanWith = static function (array $frames, array $seen) use ($request, $now): array {
         $closed = false;

@@ -332,6 +332,8 @@ final class Pokes
     /** The places, and the cursor that belongs to them: 0 when they are not the ones it was kept for. */
     public function begin(): array
     {
+        // Before the places are counted: a door made for one invitation goes when no poke sent with its card can be left.
+        $this->rt->doorsOnceTidy();
         $state = $this->state();
         $places = $this->places($state);
         if ($state->places !== $places['signature']) {

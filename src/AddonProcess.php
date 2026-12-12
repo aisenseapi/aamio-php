@@ -50,6 +50,8 @@ final class AddonProcess
      * bind. Never a partner's address, and never the home's key.
      */
     public const NEEDS = ['own_key', 'here', 'media'];
+    /** What this core does with a signed card, as it says it to every add-on's process: see run. */
+    public const CONTACT_MODEL = 1;
     /** Names an add-on may not ask for in its environment list. */
     public const NEVER_PASSED = ['AAMIO_HOME', 'AAMIO_ADDONS', 'AAMIO_ADDON'];
     /** The consent list lives beside the add-on's own directory, not in it: the add-on's process must not be able to widen what it may read. */
@@ -478,7 +480,10 @@ final class AddonProcess
             'media' => $media,
             'state_dir' => $stateDir,
             'deadline_seconds' => $deadline,
-            'aamio' => ['version' => Http::VERSION, 'runtime' => 'php'],
+            // contact says what this core does with a card: 1 from the version that knocks on a signed one (aamio poke send
+            // --card) and pairs a contact (aamio poke pair). An add-on that reads cards names those two only to a core that
+            // says it, so its advice never names a command the core beside it does not have.
+            'aamio' => ['version' => Http::VERSION, 'runtime' => 'php', 'contact' => self::CONTACT_MODEL],
         ];
         $script = $manifest->dir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $manifest->script);
         $stop = 'Reinstall it, or aamio addon disable ' . $manifest->name . ' to go on without it.';

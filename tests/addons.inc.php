@@ -64,7 +64,7 @@ return new ' . $class . '();
     $runtime = new Runtime($root . DIRECTORY_SEPARATOR . 'addons-home', 'https://fake.test', null, false, $quiet);
     $server = new McpServer($runtime);
     $listed = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']);
-    $check(count($listed['result']['tools']) === 28, 'and the core is whole: twenty-eight tools');
+    $check(count($listed['result']['tools']) === 29, 'and the core is whole: twenty-nine tools');
     [$code, , $err] = $cli(['addon', 'domain', 'list'], $root . DIRECTORY_SEPARATOR . 'addons-cli');
     $check($code === 2 && str_contains($err, 'no add-on is called domain'), 'an add-on that is not installed is not a command');
     [$code, $out] = $cli(['addon', 'list'], $root . DIRECTORY_SEPARATOR . 'addons-cli');
@@ -76,7 +76,7 @@ return new ' . $class . '();
     $check(count($said['addons']) === 1 && $said['addons'][0]['name'] === 'demo' && $said['addons'][0]['commands'] === ['ping', 'dry'] && $said['addons'][0]['mcp_tools'] === ['aamio_addon_demo_ping'] && !isset($said['note']), 'an add-on is listed once, with its commands and tools, though named twice');
     $server = new McpServer($runtime);
     $listed = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/list']);
-    $check(count($listed['result']['tools']) === 29 && $listed['result']['tools'][28]['name'] === 'aamio_addon_demo_ping', 'its tool is listed beside the core\'s');
+    $check(count($listed['result']['tools']) === 30 && $listed['result']['tools'][29]['name'] === 'aamio_addon_demo_ping', 'its tool is listed beside the core\'s');
     $called = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo_ping', 'arguments' => []]]);
     $check(($called['result']['structuredContent']['pong'] ?? null) === true && $called['result']['isError'] === false, 'and called through the server');
     $unknown = $server->handle(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_nothing', 'arguments' => []]]);
@@ -331,7 +331,7 @@ if (!class_exists(InstalledVersions::class, false)) {
     $call = ['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo_ping', 'arguments' => []]];
     $ok = true;
     for ($i = 0; $i < 2; $i++) {
-        $ok = $ok && count($serverB->handle($listing)['result']['tools']) === 28 && ($serverA->handle($listing)['result']['tools'][28]['name'] ?? null) === 'aamio_addon_demo_ping';
+        $ok = $ok && count($serverB->handle($listing)['result']['tools']) === 29 && ($serverA->handle($listing)['result']['tools'][29]['name'] ?? null) === 'aamio_addon_demo_ping';
     }
     $check($ok, 'a server on home b, where nothing is enabled, offers the core alone, whatever home the command line had; the one on a offers the add-on, in alternation');
     $check(($serverB->handle($call)['error']['code'] ?? null) === -32602 && ($serverA->handle($call)['result']['structuredContent']['pong'] ?? null) === true, 'and a call through b is refused as a tool nobody has, while a answers');
@@ -553,7 +553,7 @@ if ($short === "spill") { echo str_repeat("x", 5000); exit(0); }
 if ($short === "grumble") { fwrite(STDERR, str_repeat("y", 5000)); echo json_encode(["result" => ["pong" => true]]); exit(0); }
 if ($short === "mutter") { fwrite(STDERR, str_repeat("y", 500)); echo json_encode(["result" => ["pong" => true]]); exit(0); }
 $env = static fn (string $key) => getenv($key) === false ? null : getenv($key);
-echo json_encode(["result" => ["pong" => true, "name" => $request["name"], "arguments" => $request["arguments"], "subject" => $request["subject"], "own_key" => $request["own_key"], "here" => array_key_exists("here", $request) ? $request["here"] : "absent", "media" => array_key_exists("media", $request) ? $request["media"] : "absent", "state_dir" => $request["state_dir"], "home_env" => $env("AAMIO_HOME"), "addon_env" => $env("AAMIO_ADDON"), "secret_env" => $env("AAMIO_TEST_SECRET"), "passthru_env" => $env("AAMIO_TEST_PASSTHRU"), "path_env" => getenv("PATH") !== false, "no_current_directory" => $env("NoDefaultCurrentDirectoryInExePath")]]);
+echo json_encode(["result" => ["pong" => true, "aamio" => $request["aamio"] ?? null, "name" => $request["name"], "arguments" => $request["arguments"], "subject" => $request["subject"], "own_key" => $request["own_key"], "here" => array_key_exists("here", $request) ? $request["here"] : "absent", "media" => array_key_exists("media", $request) ? $request["media"] : "absent", "state_dir" => $request["state_dir"], "home_env" => $env("AAMIO_HOME"), "addon_env" => $env("AAMIO_ADDON"), "secret_env" => $env("AAMIO_TEST_SECRET"), "passthru_env" => $env("AAMIO_TEST_PASSTHRU"), "path_env" => getenv("PATH") !== false, "no_current_directory" => $env("NoDefaultCurrentDirectoryInExePath")]]);
 ');
 
         return ['package' => $package, 'version' => $version, 'path' => $path];
@@ -620,6 +620,7 @@ if (!class_exists(InstalledVersions::class, false)) {
     $got = json_decode($out, true) ?? [];
     $check($code === 0 && ($got['pong'] ?? null) === true && ($got['arguments'] ?? null) === ['word' => 'hi'] && array_key_exists('subject', $got) && $got['subject'] === null && array_key_exists('own_key', $got) && $got['own_key'] === null, 'a command goes through the process with its arguments');
     $check(($got['state_dir'] ?? null) === $home . DIRECTORY_SEPARATOR . 'addons' . DIRECTORY_SEPARATOR . 'demo2' && is_dir((string) ($got['state_dir'] ?? '')), 'a directory of its own under the home');
+    $check(($got['aamio'] ?? null) === ['version' => \Aamio\Http::VERSION, 'runtime' => 'php', 'contact' => 1], 'the process is told what this core is, and that it knocks on a signed card and pairs a contact', json_encode($got['aamio'] ?? null));
     $check(array_key_exists('home_env', $got) && $got['home_env'] === null && ($got['addon_env'] ?? null) === '2' && array_key_exists('secret_env', $got) && $got['secret_env'] === null && ($got['path_env'] ?? null) === true, "the process sees no AAMIO_HOME and no token from the user's environment; the path it gets");
     $check($ran('demo2') === "probe probe\ncommand ping\n", 'and the process was asked exactly that');
     $runtime = new Runtime($home, 'https://fake.test', null, false, $quiet);
@@ -682,7 +683,7 @@ if (!class_exists(InstalledVersions::class, false)) {
     $check(($reply['result']['isError'] ?? null) === true && ($reply['result']['structuredContent']['reason'] ?? null) === 'addon_timeout', 'over MCP a tool that hangs is stopped at the deadline');
     $listed = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list']);
     $pong = $server->handle(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo2_ping', 'arguments' => []]]);
-    $check(count($listed['result']['tools']) === 36 && ($pong['result']['isError'] ?? null) === false && ($pong['result']['structuredContent']['pong'] ?? null) === true, 'and the same server answers the next request');
+    $check(count($listed['result']['tools']) === 37 && ($pong['result']['isError'] ?? null) === false && ($pong['result']['structuredContent']['pong'] ?? null) === true, 'and the same server answers the next request');
     $runtime->close();
 
     // The limits hold while the process runs: a stream past either stops it, and the next call goes through.

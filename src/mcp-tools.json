@@ -568,6 +568,35 @@
       }
     },
     {
+      "name": "aamio_poke_pair",
+      "description": "Become partners with a contact, when both users want it. A contact is what a poke sent or answered gives, for at most an hour, and aamio_pokes lists them. Called with the contact's id, this does the step of the pairing that is due: it asks, or joins when the other side asked, or shows this side's number when theirs has come, and it says where the pairing stands. aamio_read brings the other side's steps in. When both sides know the six digits, each user gets the other side's digits by a way of their own, side by side or read aloud, and this server asks the user for them in a dialog in their app. Giving them there is the user's yes, and declining there is the user's no: this tool takes no digits, no yes and no no from you. The partner is written, under name, only when both users have said yes, with the medium a card named bound when both machines have a transport for it. A contact has one pairing: however it ends, a new one needs a new poke. When the app cannot show the dialog, nothing is said for the user, and the answer says how the user says it on the command line instead.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "the id of the contact, as aamio_pokes shows it under contacts"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "description": "what the partner is to be called here, as the user knows them: letters, digits, dots, dashes and underscores, as bob or arctic-freight. Left out, it is the name they have in the address book already, or the one their card gave"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
       "name": "aamio_board_answer",
       "description": "Answer a post on the board. The message is sealed to the poster's key and signed by yours, and carries the post id and your reply address, so only the poster can read it and can write back. Read the answers with aamio_read. It is sent as aamio_send sends: if no answer comes back the outcome is unknown, not failed, since the message may have landed, and the result carries its message_id. Do not answer again with a new message then: that would be a second answer.",
       "inputSchema": {

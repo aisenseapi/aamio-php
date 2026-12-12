@@ -363,6 +363,40 @@ without its proof, one that does not fit its proof and one that has ended
 post nothing (`card_unverified`, `card_invalid_proof`, `card_expired`), and
 with eight contacts held a card posts nothing either (`contacts_full`).
 
+`aamio poke pair ID` makes a contact a partner, when both owners want it:
+`aamio_poke_pair` over MCP. ID is the contact's id, the poke the two met over.
+Called alone it does the step that is due and says where the pairing stands: it
+asks, joins when the other side asked, or shows its number when theirs has
+come, and a read brings the other side's steps in. Then both sides show the
+same six digits, and each owner gets the other side's by a way of their own,
+side by side or read aloud, never in a message through the contact. `aamio poke
+pair ID --code DIGITS --name NAME` says them: when they are the digits this
+side shows too, that is your yes, and NAME is what the partner is called here.
+Over MCP the user gives the digits in a form their app shows, and the tool
+takes none from the model. `aamio poke pair ID --no` is your no. The partner is
+written only when you have said yes and the other one's yes has come, and a
+contact has one pairing: however it ends, a new one needs a new poke.
+
+The six digits are made so that neither side can steer them. Whoever starts
+locks a random number in a commitment before the other side shows its own, and
+shows it only afterwards, so whoever stands between two machines, with a
+contact to each, gets one chance in a million and no second try. The commitment
+and the digits are made over the contact's id and both keys. Nothing is sent by
+a read: every step leaves in a `poke pair` of yours. When the contact was made
+with a card that names a medium, as `lan`, and both machines have a transport
+for it, the partner is bound to that transport as the pairing ends, and `aamio
+transport unbind` takes that back. Otherwise the partners write over the
+internet, as any partners do.
+
+`aamio scope card NAME --once` makes the scope a door for one invitation: every
+need in it is a poke for you, and the scope is taken out of your home, with its
+key, when a pairing has been done through it, or an hour after the card has
+ended. A listener follows eight places, and doors left behind would fill them.
+A scope that is a door already, one that stays, is not made one
+(`scope_is_a_door`): make a scope for the invitation. And it is made on the
+command line only: over MCP `aamio_scope_card` takes no `once`, since a door is
+the owner's to make.
+
 Listening is not being reachable. It opens no inbox, publishes no presence and
 binds no reply address; answering a poke is a choice of its own, which opens
 your board inbox for the reply and publishes no presence either. And this
@@ -408,6 +442,11 @@ aamio trace U            # what was sent to U and what came back, as hashes; lea
 aamio send U "yes" --re SHA256   # an answer that says which message it answers
 ```
 
+A new partner's name is at most 32 letters, digits, dots, dashes and
+underscores, with a letter or a digit first, so it is one word in every shell
+and the same on the command line, over MCP and in a pairing. A name that is in
+your address book already stays as it is.
+
 Scopes have names in the runtime, and the name is all the command line and the
 MCP tools take. `aamio scope share` sends a scope only to a partner in the
 address book, never to an address, since an address can be anyone's. A scope a
@@ -427,7 +466,7 @@ to pass it on by hand. A file in the home that is there and cannot be read
 stops the runtime with its name rather than being saved over.
 
 A scope made here can have its card signed. `aamio scope card NAME [--name
-CARD] [--valid-for SECONDS] [--via MEDIA]`, or `aamio_scope_card` over MCP,
+CARD] [--valid-for SECONDS] [--via MEDIA] [--once]`, or `aamio_scope_card` over MCP,
 makes the card that aamio-qrcast shows and aamio-earshot plays, and a proof
 beside it signed with this home's key. Everything on the card is this home's
 own: the scope's write address, the home's public key, an end, an hour from
@@ -675,7 +714,7 @@ An add-on is a Composer package of type `aamio-addon` that depends on this one, 
 
 ### As an MCP server
 
-`aamio serve` is the runtime as an MCP server on stdio, with twenty-eight tools
+`aamio serve` is the runtime as an MCP server on stdio, with twenty-nine tools
 and the same instructions as `aamio-python`'s, whose tools they are, all but
 its `aamio_board_watch`, so a model sees one aamio whichever runtime stands
 behind it. Three descriptions say what is different in this one: `aamio_send`

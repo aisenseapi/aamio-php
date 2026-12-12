@@ -1004,6 +1004,9 @@ final class Runtime
     public function partnerAdd(string $name, string $key): array
     {
         self::checkPartner($name, $key);
+        if (!self::isNewPartnerName($name) && !in_array($name, array_column($this->partners, 'name'), true)) {
+            throw new CodedInvalidArgument('invalid_name', self::NEW_PARTNER_NAME);
+        }
         foreach ($this->partners as $p) {
             if ($p['name'] !== $name && CaseFold::lower($p['name']) === CaseFold::lower($name) && $p['key'] !== $key) {
                 throw new AmbiguousPartner(sprintf('%s is in the address book with another key, and %s differs from it only in upper and lower case, which would make a send by name a guess. Give %s exactly to replace its key, or choose another name.', $p['name'], $name, $p['name']));
@@ -1349,12 +1352,21 @@ final class Runtime
      * each medium asked for where this machine's transport for it says it is reached (Cards). Nothing else is ever
      * signed, so a caller over MCP cannot have the key vouch for an address or a route of somebody else's.
      */
-    public function scopeCard(string $name, mixed $cardName = null, mixed $validFor = null, mixed $via = null): array
+    public function scopeCard(string $name, mixed $cardName = null, mixed $validFor = null, mixed $via = null, mixed $once = false): array
     {
+        if (!is_bool($once)) {
+            throw new CodedInvalidArgument('invalid_once', 'once is true or false: whether the scope is a door for this one invitation');
+        }
         $entry = $this->scopeNamed($name);
         if (empty($entry['key']) || ($entry['made_here'] ?? null) !== true) {
             throw new CodedInvalidArgument('scope_not_made_here', 'only a scope made in this home has its card signed, and ' . $entry['name'] . ' was added here, or made before scope new kept '
                 . 'that it was. Make one with aamio scope new NAME (aamio_scope_new) and sign that one\'s card');
+        }
+        // A door that stays is not made a door for one invitation: the first pairing through it would take it out of the
+        // home, with its key. A scope that is one already gets a card more, and the later end counts.
+        if ($once && !is_int($entry['once'] ?? null) && in_array($entry['name'], $this->pokes()->state()->doors, true)) {
+            throw new CodedInvalidArgument('scope_is_a_door', $entry['name'] . ' is a door already, one that stays, and a door for one invitation is taken out of this home, with its key, when the invitation is over. '
+                . 'Make a scope for the invitation with aamio scope new NAME (aamio_scope_new), and its card with aamio scope card NAME --once');
         }
         if ($cardName !== null && $cardName !== '' && (!is_string($cardName) || preg_match(Cards::NAME, $cardName) !== 1)) {
             throw new CodedInvalidArgument('invalid_name', 'the card\'s name is a hint the readers may keep the scope under: 1 to 32 letters, digits, dots, underscores and '
@@ -1387,11 +1399,29 @@ final class Runtime
                 . 'or name fewer media');
         }
 
-        return ['scope' => $entry['name'], 'card' => $text, 'proof' => Cards::proof($this->keys, $text), 'key' => $this->keys->public, 'bytes' => strlen($text), 'expires_at' => $expires,
+        $made = ['scope' => $entry['name'], 'card' => $text, 'proof' => Cards::proof($this->keys, $text), 'key' => $this->keys->public, 'bytes' => strlen($text), 'expires_at' => $expires];
+        if ($once) {
+            // The latest end of the cards made for it: the door is read until no poke sent with any of them is left.
+            $until = is_int($entry['once'] ?? null) ? max($expires, $entry['once']) : $expires;
+            $scopes = $this->scopes;
+            foreach ($scopes as $i => $one) {
+                if ($one['name'] === $entry['name']) {
+                    $scopes[$i]['once'] = $until;
+                }
+            }
+            $this->keepScopes($scopes, null, 'the scope ' . $entry['name'] . ' was not made a door for one invitation, and no card was made');
+            $this->pokes()->setDoor($entry['name'], true);
+            $made['once'] = true;
+            $made['door_until'] = $until + self::DOOR_ONCE_GRACE;
+        }
+
+        return $made + [
             'note' => 'Signed with this home\'s key. Show both with aamio addon qrcast show-signed CARD PROOF, or play them with aamio addon earshot '
                 . 'broadcast-signed CARD PROOF (aamio_addon_qrcast_show_signed and aamio_addon_earshot_broadcast_signed over MCP). '
                 . 'A reader that checks sees that whoever holds this key made this card, and not whose key it is: the partner list or Domain Keys says that. Anyone can show a copy until it ends, and the scope\'s address does '
-                . 'not end, so use a new scope for the next room or occasion.'];
+                . 'not end, so use a new scope for the next room or occasion.'
+                . ($once ? ' The scope is a door for this one invitation: every need in it is a poke for you, and it is taken out of this home, with its key, '
+                    . 'when a pairing has been done through it, or an hour after the card has ended.' : '')];
     }
 
     /** A scope made elsewhere: the key, to read and post, or the address, to post only. */
@@ -2012,6 +2042,21 @@ final class Runtime
      * runtime's own channels. The rule and its words are aamio-python's and
      * the Node runtime's.
      */
+    // A new partner's name, the same on the command line, over MCP and in a pairing, in all three runtimes: at most 32
+    // letters, digits, dots, dashes and underscores, with a letter or a digit first. A card's name is one too. A name
+    // that is in an address book already is left as it is, and can be given again to replace its key.
+    private const NEW_NAME = '/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,31}$/Du';
+    public const NEW_PARTNER_NAME = 'a new partner\'s name is 1 to 32 letters, digits, dots, dashes and underscores, starting with a letter or a digit. '
+        . 'A name that is in the address book already stays as it is, and is given exactly to replace its key';
+    // A door made for one invitation is held for this long after its card has ended: a poke sent with the card just
+    // before that lives for up to an hour on the board, and the door is read until none can be left.
+    public const DOOR_ONCE_GRACE = 3600;
+
+    public static function isNewPartnerName(mixed $name): bool
+    {
+        return is_string($name) && preg_match(self::NEW_NAME, $name) === 1;
+    }
+
     /**
      * A partner's name and key as the three runtimes take them, before
      * anything is opened or written. A name is 1 to 64 characters, none of
@@ -2756,6 +2801,8 @@ final class Runtime
     public function pokeList(): array
     {
         $note = $this->pokesFresh();
+        // After the board was read: a door made for one invitation goes when no poke sent with its card can be left.
+        $this->doorsOnceTidy();
         $state = $this->pokes()->state();
         $places = $this->pokes()->places($state);
         $found = $this->pokes()->live();
@@ -3106,6 +3153,474 @@ final class Runtime
             . '. You are in contact for ' . $shown['ends_in'] . ' more seconds' . ($shown['w'] !== null ? ', at the reply address ' . $shown['w'] : '') . '.', $channel->w);
     }
 
+    // --------------------------------------------------------------------------------------------- pairing --
+    //
+    // The last step of a first contact: two keys in contact become partners, when each owner has said the six digits
+    // the other side shows (Pair). Here the pairing is kept with its contact, its steps are sent and read, and the
+    // partner is written. A read sends nothing: every step leaves in a pokePair the owner asked for.
+
+    /** Where in the contacts the live one with this id is, the one of a poke sent from here before one answered here, or null. */
+    private function contactAt(string $postId): ?int
+    {
+        $found = null;
+        foreach ($this->contactsHeld() as $index => $one) {
+            if (!is_array($one) || ($one['id'] ?? null) !== $postId) {
+                continue;
+            }
+            if (($one['role'] ?? null) === 'knocker') {
+                return $index;
+            }
+            $found ??= $index;
+        }
+
+        return $found;
+    }
+
+    /**
+     * Write a pairing down with its contact before its step is sent. One that cannot be written is not begun: on the
+     * command line the next command is another process, which would know nothing of a number this one locked.
+     *
+     * @param array<string, mixed> $pair
+     */
+    private function pairKeep(int $at, array $pair): void
+    {
+        $before = $this->contacts[$at];
+        $this->contacts[$at]['pair'] = $pair;
+        try {
+            $this->saveJson('contacts.json', ['version' => 1, 'contacts' => array_values($this->contacts)]);
+        } catch (\Throwable $error) {
+            $this->contacts[$at] = $before;
+            [$reason, $advice] = $this->writeFailure((string) (error_get_last()['message'] ?? ''));
+            throw new CodedRuntime('not_saved', 'contacts.json could not be written (' . $reason . '), so nothing was sent and the pairing is as it was. ' . $advice, 0, $error);
+        }
+    }
+
+    /**
+     * Send one step to the contact, sealed, and keep which message carried it: a step that could not be delivered is
+     * in the outbox, and goes again as the same bytes with aamio outbox retry.
+     *
+     * @param array<string, mixed> $message
+     */
+    private function pairSend(string $postId, string $key, string $w, array $message): void
+    {
+        $failed = null;
+        try {
+            $messageId = $this->sendSealed($w, $key, null, Pair::TEXT, ['aamio_pair' => $message])['message_id'] ?? null;
+        } catch (SendFailed $error) {
+            $failed = $error;
+            $messageId = $error->messageId;
+        }
+        $at = $this->contactAt($postId);
+        $pair = $at === null ? null : Pair::of($this->contacts[$at]);
+        if ($pair !== null && is_array($pair['out']) && ($pair['out']['step'] ?? null) === $message['step']) {
+            $this->contacts[$at]['pair'] = array_merge($pair, ['out' => ['step' => $message['step'], 'id' => $messageId]]);
+            $this->contactsWrite();
+        }
+        if ($failed !== null) {
+            throw $failed;
+        }
+    }
+
+    /**
+     * What the partner is to be called here: the name given, else the one this key has in the address book, else the
+     * card's. A new name is held to what a new partner's name is, and never takes another partner's.
+     *
+     * @param array<string, mixed> $record
+     */
+    private function pairName(array $record, mixed $name): string
+    {
+        $key = $record['key'] ?? null;
+        $known = $this->partnerByKey(is_string($key) ? $key : null);
+        if ($name === null) {
+            $name = $known !== null ? $known['name'] : ($record['name'] ?? null);
+            if (!is_string($name) || $name === '') {
+                throw new CodedInvalidArgument('pair_name_needed', 'say what this partner is to be called here, with the code: aamio poke pair ' . ($record['id'] ?? '') . ' --code DIGITS --name NAME');
+            }
+        }
+        $named = null;
+        foreach ($this->partners as $p) {
+            if ($p['name'] === $name) {
+                $named = $p;
+            }
+        }
+        if ($named !== null && $named['key'] !== $key) {
+            throw new CodedInvalidArgument('pair_name_taken', $name . ' is in the address book with another key, and a pairing never takes a name from a partner. Give another name');
+        }
+        if ($named === null && !self::isNewPartnerName($name)) {
+            throw new CodedInvalidArgument('invalid_name', self::NEW_PARTNER_NAME);
+        }
+
+        return $name;
+    }
+
+    /**
+     * The media this machine has an enabled transport for, as [medium, transport], by transport name. None of them is
+     * started.
+     *
+     * @return list<array{0: string, 1: string}>
+     */
+    private function mediaHere(): array
+    {
+        try {
+            $service = $this->transportService();
+
+            return $service === null ? [] : array_map(static fn (array $one): array => [$one['medium'], $one['transport']], $service->mediaForAddons());
+        } catch (\Throwable $error) {
+            $this->logged('the transports of this home could not be read (' . (new \ReflectionClass($error))->getShortName() . '), so a pairing offers the internet alone');
+
+            return [];
+        }
+    }
+
+    /**
+     * Become partners with a contact, when both owners want it: the next step of the pairing, or this owner's word.
+     *
+     * postId is the id of a contact, as poke list shows it: the poke the two met over. Called alone it does the step
+     * that is due: it asks, when no pairing has begun, joins, when the other side asked, or shows its number when
+     * theirs has come, and says where the pairing stands. From then both sides show six digits, and each owner gets
+     * the other side's by a way of their own, side by side or read aloud. code is those digits as the other side
+     * shows them: when they are the ones this side shows too, that is this owner's yes, and name is what the partner
+     * is called here. The partner is written only when this owner has said yes and the other one's yes has come, with
+     * the medium the card named bound when both machines have a transport for it. refuse is this owner's no. A contact
+     * has one pairing: however it ends, a new one needs a new poke.
+     *
+     * @return array<string, mixed>
+     */
+    public function pokePair(mixed $postId, mixed $code = null, mixed $name = null, mixed $refuse = false): array
+    {
+        if (!is_string($postId) || $postId === '' || !Contact::wellFormed($postId) || preg_match_all('/./su', $postId) > 256) {
+            throw new CodedInvalidArgument('invalid_pair', 'id is the id of a contact, as poke list shows it under contacts');
+        }
+        if (!is_bool($refuse) || ($refuse && ($code !== null || $name !== null))) {
+            throw new CodedInvalidArgument('invalid_pair', 'a no is said alone, with no code and no name beside it');
+        }
+        $digits = null;
+        if ($code !== null) {
+            $digits = is_string($code) ? str_replace(' ', '', $code) : '';
+            if (preg_match(Pair::CODE, $digits) !== 1) {
+                throw new CodedInvalidArgument('invalid_pair', 'code is the six digits the other side shows');
+            }
+        }
+        if ($name !== null && $digits === null) {
+            throw new CodedInvalidArgument('invalid_pair', 'a name is given with the code: it is what the partner is called here once both of you have said yes');
+        }
+        if ($name !== null && (!is_string($name) || preg_match('/^[^\x00-\x1f\x7f]{1,64}$/uD', $name) !== 1)) {
+            throw new CodedInvalidArgument('invalid_name', self::NEW_PARTNER_NAME);
+        }
+        $this->pairsFinish();
+        $at = $this->contactAt($postId);
+        if ($at === null) {
+            throw new CodedRuntime('contact_not_found', 'no live contact with id ' . $postId . ' here, so there is nobody to pair with. aamio poke list shows the contacts there are, '
+                . 'and one lives for at most an hour');
+        }
+        $record = $this->contacts[$at];
+        $pair = Pair::of($record);
+        $todo = Pair::next($pair);
+        $key = is_string($record['key'] ?? null) && $record['key'] !== '' ? $record['key'] : null;
+        $w = Contact::replyAddress($record['w'] ?? null);
+        $message = null;
+        $did = 'nothing';
+        if ($todo !== 'done' && $todo !== 'over') {
+            if ($key === null || $w === null) {
+                throw new CodedInvalidArgument('pair_not_open', 'poke ' . $postId . ' has not been answered yet, so there is nobody to pair with. A read brings the answer in when it has come');
+            }
+            if (!Pair::isId($postId)) {
+                throw new CodedInvalidArgument('pair_not_possible', 'the id of this contact is not one a pairing can be made over, so nothing was sent. aamio partner add NAME KEY adds them by hand');
+            }
+        }
+        if ($refuse) {
+            if ($pair === null) {
+                throw new CodedInvalidArgument('pair_not_begun', 'no pairing has begun with this contact, so there is nothing to say no to');
+            }
+            if ($todo !== 'done' && $todo !== 'over') {
+                [$pair, $message] = Pair::refuse($pair, $postId);
+                $did = 'said_no';
+            }
+        } elseif ($digits !== null) {
+            if (in_array($todo, ['start', 'join', 'reveal'], true) || ($todo === 'wait' && $pair['said'] === null)) {
+                throw new CodedInvalidArgument('pair_no_code', 'the six digits are not ready on this side yet, so there is nothing to compare. aamio poke pair ' . $postId . ' does the step that is due and says where the pairing stands');
+            }
+            if ($todo === 'show') {
+                if ($digits !== $pair['code']) {
+                    throw new CodedInvalidArgument('pair_code_differs', 'those are not the six digits this side shows, so nothing was said. If they were typed wrong, give them again. If the other side '
+                        . 'really shows other digits than this side, somebody may stand between you: aamio poke pair ' . $postId . ' --no ends it, and nobody is added');
+                }
+                $chosen = $this->pairName($record, $name);
+                $offer = Pair::offer($record['role'] ?? null, $record['via'] ?? null, array_map(static fn (array $one): string => $one[0], $this->mediaHere()));
+                [$pair, $message] = Pair::confirm($pair, $postId, $chosen, $offer);
+                $did = 'said_yes';
+            }
+        } elseif ($todo === 'start') {
+            [$pair, $message] = Pair::start($postId, $this->keys->public, $key, bin2hex(random_bytes(Pair::NUMBER_BYTES)));
+            $did = 'asked';
+        } elseif ($todo === 'join') {
+            [$pair, $message] = Pair::join($pair, $postId, bin2hex(random_bytes(Pair::NUMBER_BYTES)));
+            $did = 'joined';
+        } elseif ($todo === 'reveal') {
+            [$pair, $message] = Pair::reveal($pair, $postId, $this->keys->public, $key);
+            $did = 'showed';
+        }
+        if ($message !== null) {
+            $this->pairKeep($at, array_merge($pair, ['out' => ['step' => $message['step'], 'id' => null]]));
+        } elseif ($pair !== null && is_array($pair['out']) && ($pair['out']['id'] ?? null) === null && $todo !== 'done') {
+            // A step written down that never left, as when the process ended between the two: it goes now.
+            $message = Pair::message($pair, $postId);
+            $did = $message !== null ? 'sent_again' : $did;
+        }
+        if ($message !== null) {
+            $this->pairSend($postId, $key, $w, $message);
+        }
+        $this->pairsFinish();
+
+        return $this->pairSaidOf($postId, $did);
+    }
+
+    /**
+     * What the partner of a pairing would be called here: the name given, else the one the key has in the address
+     * book, else the card's, held to what a new partner's name is. For a surface that names it to the user before the
+     * user's word is said.
+     */
+    public function pokePairName(string $postId, mixed $name = null): string
+    {
+        $at = $this->contactAt($postId);
+        if ($at === null) {
+            throw new CodedRuntime('contact_not_found', 'no live contact with id ' . $postId . ' here, so there is nobody to pair with');
+        }
+
+        return $this->pairName($this->contacts[$at], $name);
+    }
+
+    /**
+     * What a pokePair answers: the contact as it stands, what this call did, and what comes next.
+     *
+     * @return array<string, mixed>
+     */
+    private function pairSaidOf(string $postId, string $did): array
+    {
+        $at = $this->contactAt($postId);
+        if ($at === null) {
+            return ['contact' => null, 'did' => $did, 'note' => 'The contact\'s time ran out, and its pairing with it. Nobody was added: a new pairing needs a new poke.'];
+        }
+        $record = $this->contacts[$at];
+        [$wall, $steady, $boot] = $this->clocks();
+        $shown = Contact::contactSummary($record, Contact::contactLeft($record, $wall, $steady, $boot));
+        $out = Pair::of($record)['out'] ?? null;
+        $entry = is_array($out) && is_string($out['id'] ?? null) ? ($this->outbox[$out['id']] ?? null) : null;
+        $answer = ['contact' => $shown, 'did' => $did, 'note' => Pair::said($postId, $shown['pair'] ?? null)];
+        if (is_array($entry) && self::outboxOutcome($entry) !== 'delivered') {
+            // The step this side sent last is still in the outbox: nothing goes on until it has left.
+            $answer['outbox'] = ['message_id' => $entry['id'], 'outcome' => self::outboxOutcome($entry),
+                'note' => 'The last step from this side has not been delivered. aamio outbox retry --id ' . $entry['id'] . ' sends the same bytes again.'];
+        }
+
+        return $answer;
+    }
+
+    /**
+     * A verified message that carries a step of a pairing: what it was is put in its place for whoever reads the
+     * message, and a sealed step from the key its contact is with moves the pairing on. Nothing is sent from here.
+     *
+     * @param array<string, mixed> $entry
+     */
+    private function pairCame(Channel $channel, array &$entry, string $from): void
+    {
+        $data = $entry['body']['data'] ?? null;
+        if (!is_array($data) || !array_key_exists('aamio_pair', $data)) {
+            return;
+        }
+        $raw = $data['aamio_pair'];
+        $named = is_array($raw) && is_string($raw['id'] ?? null) ? $raw['id'] : null;
+        $step = is_array($raw) && is_string($raw['step'] ?? null) ? $raw['step'] : null;
+        $put = static function (string $taken, string $note) use (&$entry, $named, $step): void {
+            $entry['body']['data']['aamio_pair'] = ['id' => $named, 'step' => $step, 'taken' => $taken, 'note' => $note];
+        };
+        [$message, $why] = Pair::read($raw);
+        if ($message === null) {
+            $put('not_read', 'Not a step of a pairing this version reads (' . $why . '), so it changes nothing.');
+
+            return;
+        }
+        if (($entry['encrypted'] ?? null) !== true) {
+            $put('not_sealed', 'A step of a pairing is taken only sealed, and this one was not, so it changes nothing.');
+
+            return;
+        }
+        if (!empty($entry['replay']) || !empty($entry['replay_unknown'])) {
+            $put('replay', 'These bytes came before, so they change nothing.');
+
+            return;
+        }
+        $at = $this->contactAt($named);
+        if ($at === null) {
+            $put('no_contact', 'It names no live contact of this home, so it changes nothing.');
+
+            return;
+        }
+        if (($this->contacts[$at]['key'] ?? null) !== $from) {
+            $put('not_the_contact', 'It is not from the key the contact it names is with, so it changes nothing.');
+
+            return;
+        }
+        [$pair, $taken, $changed] = Pair::take(Pair::of($this->contacts[$at]), $named, $this->keys->public, $from, $message);
+        if ($changed) {
+            $this->contacts[$at]['pair'] = $pair;
+            $this->contactsWrite();
+        }
+        $put($taken, Pair::told($taken, $named));
+        if (array_key_exists($taken, Pair::NOTED)) {
+            $this->noteTrouble('contact ' . $named, Pair::NOTED[$taken], 'Pairing with the contact ' . $named . ': ' . Pair::told($taken, $named), $channel->w);
+        }
+    }
+
+    /**
+     * Write the partner of every pairing both owners have said yes to. Called where nothing is held: when a read has
+     * ended, and around a pokePair. What goes wrong costs that pairing its finish for now, and is said.
+     */
+    private function pairsFinish(): void
+    {
+        try {
+            $due = [];
+            foreach ($this->contactsHeld() as $one) {
+                if ((Pair::of($one)['state'] ?? null) === 'agreed') {
+                    $due[] = $one['id'];
+                }
+            }
+        } catch (\Throwable $error) {
+            $this->noteTrouble('contacts', 'pair_failed', 'The contacts of this home could not be looked at for pairings to finish (' . (new \ReflectionClass($error))->getShortName() . ').');
+
+            return;
+        }
+        foreach ($due as $postId) {
+            try {
+                $this->pairFinish($postId);
+            } catch (\Throwable $error) {
+                $this->noteTrouble('contact ' . $postId, 'pair_not_finished', 'Both of you have said yes in the pairing with the contact ' . $postId . ', and the partner could not be written: '
+                    . rtrim($error->getMessage(), '.') . '. aamio poke pair ' . $postId . ' tries again while the contact lives; aamio partner add NAME KEY adds them by hand.');
+            }
+        }
+    }
+
+    /**
+     * The partner of one pairing both owners have said yes to: the key into the address book under the name its owner
+     * chose, the medium both have bound, and the door that was made for this one invitation taken out. Done again it
+     * changes nothing, so a finish that stopped halfway is finished by the next.
+     */
+    private function pairFinish(string $postId): void
+    {
+        $at = $this->contactAt($postId);
+        $pair = $at === null ? null : Pair::of($this->contacts[$at]);
+        if ($pair === null || $pair['state'] !== 'agreed') {
+            return;
+        }
+        // This side's yes was written down and has not left the machine, as when the network was away or the process
+        // ended. The partner is written when it has, at the next aamio poke pair: otherwise this side would have a
+        // partner the other side never heard a yes from.
+        if (is_array($pair['out']) && ($pair['out']['id'] ?? null) === null) {
+            return;
+        }
+        $record = $this->contacts[$at];
+        $key = $record['key'];
+        $role = $record['role'] ?? null;
+        $cardVia = array_values(array_filter(is_array($record['via'] ?? null) ? $record['via'] : [], 'is_string'));
+        $held = $this->partnerByKey($key);
+        $wanted = $pair['name'];
+        $elsewhere = false;
+        foreach ($this->partners as $p) {
+            $elsewhere = $elsewhere || ($p['name'] === $wanted && $p['key'] !== $key);
+        }
+        // Added by hand since, under a name of the owner's own, while the name said with the yes went to another
+        // partner: the book's name stands.
+        $name = $held !== null && $elsewhere ? $held['name'] : $this->pairName($record, $wanted);
+        $medium = Pair::chosen($role, $pair['via'], $pair['their_via']);
+        if ($held === null || $held['name'] !== $name) {
+            $this->partnerAdd($name, $key);
+        }
+        $bound = null;
+        $unbound = null;
+        if ($medium !== null) {
+            $transport = null;
+            foreach ($this->mediaHere() as [$carried, $mine]) {
+                if ($carried === $medium) {
+                    $transport = $mine;
+                    break;
+                }
+            }
+            // Where the card said its owner is reached on that medium, for the one who knocked on it. The other side
+            // learns where the knocker is from the first envelope that comes over the transport.
+            $address = null;
+            if ($role === 'knocker') {
+                foreach ($cardVia as $entry) {
+                    if (str_contains($entry, ':') && explode(':', $entry, 2)[0] === $medium) {
+                        $address = $entry;
+                        break;
+                    }
+                }
+            }
+            try {
+                if ($transport !== null) {
+                    $routes = $this->transportService()->config->routes($key);
+                    $there = false;
+                    foreach ($routes as $route) {
+                        $there = $there || $route['transport'] === $transport;
+                    }
+                    if ($address !== null || !$there) {
+                        Transports::bind($this, $key, $transport, null, $address);
+                    }
+                    $bound = $transport;
+                }
+            } catch (\Throwable $error) {
+                $unbound = $name . ' could not be bound to ' . $transport . ' (' . rtrim($error->getMessage(), '.') . '), so messages to them go over the internet: aamio transport bind '
+                    . (preg_match(self::BARE_NAME, $name) === 1 ? $name : $key) . ' ' . $transport . ' binds it by hand.';
+            }
+        }
+        $at = $this->contactAt($postId);
+        if ($at !== null) {
+            $this->contacts[$at]['pair'] = array_merge(Pair::of($this->contacts[$at]) ?? $pair, ['state' => 'done', 'name' => $name, 'bound' => $bound]);
+            $this->contactsWrite();
+        }
+        $said = 'The contact ' . $postId . ' is your partner now, as ' . $name . ' in the address book'
+            . ($bound !== null ? ', bound to ' . $bound . ': messages to them go over it, and aamio transport unbind takes that back' : '') . '.';
+        $this->noteTrouble('contact ' . $postId, 'pair_done', $said . ($unbound !== null ? ' ' . $unbound : ''));
+        if ($role === 'answerer') {
+            $this->doorsOnceTidy($postId);
+        }
+    }
+
+    /**
+     * Take out the doors that were made for one invitation and have served: the one a pairing was just done through,
+     * paired being the poke it began with, and every one whose card ended long enough ago that no poke sent with it is
+     * left on the board. Otherwise such doors would fill the places a listener follows.
+     */
+    public function doorsOnceTidy(?string $paired = null): void
+    {
+        try {
+            $through = [];
+            if ($paired !== null) {
+                $kept = $this->pokes()->record($paired);
+                foreach (is_array($kept->origins ?? null) ? $kept->origins : [] as $one) {
+                    if (is_object($one) && is_string($one->address ?? null) && $one->address !== '') {
+                        $through[] = $one->address;
+                    }
+                }
+            }
+            $now = time();
+            $due = [];
+            foreach ($this->scopes as $one) {
+                if (($one['made_here'] ?? null) === true && is_int($one['once'] ?? null) && (in_array($one['address'], $through, true) || $now >= $one['once'] + self::DOOR_ONCE_GRACE)) {
+                    $due[] = $one['name'];
+                }
+            }
+            foreach ($due as $name) {
+                $this->pokes()->setDoor($name, false);
+                $this->scopeRemove($name);
+                $this->logged('the door ' . $name . ' was made for one invitation and is taken out: ' . ($paired !== null ? 'a pairing was done through it' : 'its card ended over an hour ago'));
+            }
+        } catch (\Throwable $error) {
+            $this->noteTrouble('pokes', 'door_left', 'A door made for one invitation could not be taken out (' . (new \ReflectionClass($error))->getShortName() . ': ' . $error->getMessage()
+                . '). It is read as before; aamio scope remove NAME takes it out by hand.');
+        }
+    }
+
     /**
      * [prefix, partner's name or null] for a poke's to: an exact 8-hex prefix, or a partner's name.
      *
@@ -3317,7 +3832,10 @@ final class Runtime
      */
     public function boardPoll(int $wait = 0): array
     {
-        return $this->outerRead(fn (): array => $this->boardPollHeld($wait));
+        $collected = $this->outerRead(fn (): array => $this->boardPollHeld($wait));
+        $this->pairsFinish();
+
+        return $collected;
     }
 
     /** boardPoll, as one read for the archive. */
@@ -4916,6 +5434,11 @@ final class Runtime
                 } catch (\Throwable $error) {
                     $this->noteTrouble('contacts', 'contact_failed', 'The contacts of this home could not be looked at for message ' . ($entry['seq'] ?? '') . ' on ' . $channel->label . ' (' . (new \ReflectionClass($error))->getShortName() . '). The message is handed over as it is, and no contact was opened by it.', $channel->w);
                 }
+                try {
+                    $this->pairCame($channel, $entry, $from);
+                } catch (\Throwable $error) {
+                    $this->noteTrouble('contacts', 'pair_failed', 'A step of a pairing in message ' . ($entry['seq'] ?? '') . ' on ' . $channel->label . ' could not be taken (' . (new \ReflectionClass($error))->getShortName() . '). The message is handed over as it is, and the pairing is as it was.', $channel->w);
+                }
             }
             // And the trace: what came from this key, and what it says it read of
             // ours. Verified only, since an unsigned message can claim to be from
@@ -5837,7 +6360,12 @@ final class Runtime
      */
     public function read(int $wait = 0, int $limit = 50, ?int $maxBytes = null): array
     {
-        return $this->outerRead(fn (): array => $this->readHeld($wait, $limit, $maxBytes));
+        $collected = $this->outerRead(fn (): array => $this->readHeld($wait, $limit, $maxBytes));
+        // A pairing both owners have said yes to is written here, when the read holds nothing any more, so what it did
+        // is in the attention this read is followed by.
+        $this->pairsFinish();
+
+        return $collected;
     }
 
     /** read, as one read for the archive. */

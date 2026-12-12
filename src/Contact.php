@@ -512,11 +512,18 @@ final class Contact
         }
         $w = self::replyAddress($record['w'] ?? null);
 
-        return [
+        $shown = [
             'id' => $record['id'] ?? null, 'role' => $record['role'] ?? null, 'state' => $key !== null && $w !== null ? 'open' : 'waiting', 'hash_prefix' => $prefix,
             'key' => $key, 'w' => $w, 'via' => array_values(array_filter(is_array($record['via'] ?? null) ? $record['via'] : [], 'is_string')),
             'card' => ($record['card'] ?? null) === true, 'ends_in' => (int) ceil($left),
         ];
+        // A pairing begun with the contact, as Pair shows one: there only when one was begun.
+        $pairing = Pair::view(Pair::of($record));
+        if ($pairing !== null) {
+            $shown['pair'] = $pairing;
+        }
+
+        return $shown;
     }
 
     /**
