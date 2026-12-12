@@ -384,14 +384,16 @@ echo "contacts\n";
     $invited($two);
     $path = $two->homeSender . DIRECTORY_SEPARATOR . 'contacts.json';
     $empty = [];
-    foreach (['{not json', '[1, 2]', '{"version": 1, "contacts": {"a": 1}}', '{"version": 1, "contacts": [7, "x", null, {"id": 5}]}', "\xff\xfe"] as $broken) {
+    // The first is the record that is live, under a name where the list goes: the contacts are a list, or there are none.
+    $named = (string) json_encode(['version' => 1, 'contacts' => ['x' => $onDisk($two->homeSender)['contacts'][0]]]);
+    foreach ([$named, '{not json', '[1, 2]', '{"version": 1, "contacts": {"a": 1}}', '{"version": 1, "contacts": [7, "x", null, {"id": 5}]}', "\xff\xfe"] as $broken) {
         $two->sender->close();
         file_put_contents($path, $broken);
         $again = $restarted($two, 'sender');
         $empty[] = $again->contactList() === [] && $again->pokeList()['contacts'] === [];
     }
     $again = $two->sender->pokeSend($two->receiver->keys->hashPrefix, null, null, null, 'once more');
-    $check($empty === [true, true, true, true, true] && $again['contact']['id'] === $again['post']['id'] && $ids($onDisk($two->homeSender)['contacts']) === [$again['post']['id']],
+    $check($empty === [true, true, true, true, true, true] && $again['contact']['id'] === $again['post']['id'] && $ids($onDisk($two->homeSender)['contacts']) === [$again['post']['id']],
         'contacts.json that cannot be read is no contacts, and stops nothing: the next contact is written over it', json_encode($empty));
 
     $two = $pair();

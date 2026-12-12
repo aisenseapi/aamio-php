@@ -2961,11 +2961,8 @@ final class Runtime
     private function contactsHeld(): array
     {
         if ($this->contacts === null) {
-            try {
-                $kept = $this->loadJson('contacts.json', null);
-            } catch (\Throwable) {
-                $kept = null;
-            }
+            // No file the home is kept by: one that cannot be read is read as not there, and written over.
+            $kept = $this->loadJson('contacts.json', null);
             $this->contacts = is_array($kept) && is_array($kept['contacts'] ?? null) && array_is_list($kept['contacts']) ? $kept['contacts'] : [];
         }
         [$wall, $steady, $boot] = $this->clocks();
