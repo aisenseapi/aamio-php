@@ -448,6 +448,41 @@ echo "a poke on the local network\n";
             && array_map(static fn (string $words): ?int => isset($ends[$words]) ? $ends[$words] - 600 : null, ['tidlig', 'uten tid', 'for sent']) === [$cames['tidlig'] ?? -1, $cames['uten tid'] ?? -1, $cames['for sent'] ?? -1],
             'on a machine whose clock is not trusted a poke counts from when the add-on heard it, from before the listening began, and is kept with when it came', json_encode([$ends, $cames]));
 
+        // Step 4d, A: a poke heard while the clock is not trusted lives its time on the steady clock of this start of the
+        // machine, and a new start of the machine ends it (13 December 2026). The calendar clock here is the machine's.
+        $d->pokeClock('untrusted');
+        $aSteady = 5000.0;
+        $aBoot = 'boot-one';
+        $d->contactClock = static function () use (&$aSteady, &$aBoot): array {
+            return [time(), $aSteady, $aBoot];
+        };
+        $waiting = Knock::make($c->keys, $dCard['card'], 'lan:127.0.0.1:' . $portA, 'Hei', 'Venter', time(), 600);
+        $d->discoveryRun = static fn (): array => ['result' => ['status' => 'heard', 'cards' => [], 'bound' => ['127.0.0.1:1'], 'seconds' => 1,
+            'knocks' => [['knock' => $waiting, 'heard_from' => ['127.0.0.1:1'], 'heard_after_ms' => 0]]], 'exit_code' => 0, 'is_error' => false];
+        $waitingId = $d->pokeHear('127.0.0.1')['pokes'][0]->id ?? '';
+        $keptA = $d->pokes()->record($waitingId);
+        $steadyKept = [$keptA->steady ?? null, $keptA->boot ?? null];
+        $aSteady = 5100.0;
+        $aliveA = array_map(static fn (\stdClass $one): ?string => $one->id ?? null, $d->pokes()->live());
+        $endsIn = null;
+        foreach ($d->pokes()->live() as $one) {
+            if (($one->id ?? null) === $waitingId) {
+                $endsIn = $one->expire_at - time();
+            }
+        }
+        $ageA = \Aamio\Pokes::pokeAge($d->pokes()->record($waitingId), time(), 5100.0);
+        $aSteady = 5600.0;
+        $overA = $d->pokes()->record($waitingId);
+        $aSteady = 5100.0;
+        $aBoot = 'boot-two';
+        $newStartA = $d->pokes()->record($waitingId);
+        $d->contactClock = null;
+        $d->pokeClock('trusted');
+        // PHP writes a whole number with no fraction, so the steady clock kept as 5000.0 is read back as 5000.
+        $check($steadyKept == [5000, 'boot-one'] && in_array($waitingId, $aliveA, true) && in_array($endsIn, [499, 500], true) && $ageA == 100 && $overA === null && $newStartA === null,
+            'a poke heard while the clock is not trusted lives its time on the steady clock, and a new start of the machine ends it',
+            json_encode([$steadyKept, $aliveA, $endsIn, $ageA, $overA, $newStartA]));
+
         // A step of a pairing from a key that is a partner now is looked at as a step, and is no ordinary message (a review
         // of 13 December 2026).
         $d->partnerAdd('kari', $c->keys->public);

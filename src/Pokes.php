@@ -263,7 +263,7 @@ final class Pokes
     {
         $held = $this->rt->contactIds();
         foreach (get_object_vars($state->pokes) as $id => $one) {
-            if (!($one->expire_at > $now) && !in_array((string) $id, $held, true)) {
+            if (!($this->left($one, $now) > 0) && !in_array((string) $id, $held, true)) {
                 unset($state->pokes->{(string) $id});
             }
         }
@@ -286,6 +286,79 @@ final class Pokes
         return $on
             ? ['listening' => true, 'note' => 'serve listens for pokes from its next start.']
             : ['listening' => false, 'note' => 'serve no longer listens for pokes from its next start. aamio poke list and aamio_pokes still read them when asked.'];
+    }
+
+    /**
+     * How far the calendar clock and the steady clock may have gone apart since a poke heard on the local network came, on a
+     * machine that gives no name to this start of itself, before the poke is taken to be from another start: as for a
+     * contact.
+     */
+    public const POKE_SLACK = 60;
+
+    private static function finite(mixed $value): bool
+    {
+        return (is_int($value) || is_float($value)) && is_finite((float) $value);
+    }
+
+    /**
+     * The seconds a kept poke has left, or 0 when it is over or cannot be told. One heard on the local network on a machine
+     * whose clock is not trusted carries steady and boot, and is measured as a contact is: on the steady clock of this start
+     * of the machine, from when it came, for the time it asked. A calendar clock set while it waits then neither ends it nor
+     * brings it back, and a new start of the machine ends it. Where this machine or the record names no start, the calendar
+     * and the steady clock may not have gone apart by more than POKE_SLACK, as for a contact. Any other poke is measured by
+     * the calendar clock (step 4d of first contact, A).
+     */
+    public static function pokeLeft(mixed $record, mixed $wall, mixed $steady, mixed $boot): int|float
+    {
+        if (!$record instanceof \stdClass) {
+            return 0;
+        }
+        if (property_exists($record, 'steady')) {
+            $then = $record->steady;
+            $came = $record->came ?? null;
+            $ends = $record->expire_at ?? null;
+            if (!self::finite($then) || !is_int($came) || !is_int($ends) || $ends <= $came || !self::finite($steady) || !self::finite($wall)) {
+                return 0;
+            }
+            $ttl = $ends - $came;
+            $age = $steady - $then;
+            if (!($age >= 0 && $age < $ttl)) {
+                return 0;
+            }
+            $known = is_string($record->boot ?? null) && is_string($boot);
+            if ($known && $record->boot !== $boot) {
+                return 0;
+            }
+            if (!$known && abs(($wall - $came) - $age) > self::POKE_SLACK) {
+                return 0;
+            }
+
+            return $ttl - $age;
+        }
+        $ends = $record->expire_at ?? null;
+
+        return is_int($ends) && self::finite($wall) ? max(0, $ends - $wall) : 0;
+    }
+
+    /** The seconds since a kept poke came: on the steady clock for one measured on it, else by the calendar clock. */
+    public static function pokeAge(\stdClass $record, int|float $wall, int|float $steady): int|float
+    {
+        if (property_exists($record, 'steady') && self::finite($record->steady)) {
+            return max(0, $steady - $record->steady);
+        }
+
+        return is_int($record->came ?? null) ? max(0, $wall - $record->came) : 0;
+    }
+
+    /**
+     * The time a kept poke has left: by the calendar clock as now gives it, or on the steady clock of this start of the
+     * machine for one measured on it.
+     */
+    private function left(\stdClass $record, int $now): int|float
+    {
+        [, $steady, $boot] = method_exists($this->rt, 'clocks') ? $this->rt->clocks() : [$now, hrtime(true) / 1e9, null];
+
+        return self::pokeLeft($record, $now, $steady, $boot);
     }
 
     /** Whether this machine's clock is trusted: yes unless its owner said with aamio poke clock untrusted that it is not. */
@@ -464,6 +537,14 @@ final class Pokes
     public function shown(\stdClass $record, bool $full = false): \stdClass
     {
         $partner = $this->rt->partnerByKey(is_string($record->key ?? null) ? $record->key : null);
+        if (property_exists($record, 'steady')) {
+            // When it ends, by the calendar clock as it stands now: from the time it has left on the steady clock, so a
+            // clock set while it waits shows where its end is now.
+            $now = time();
+            $left = $this->left($record, $now);
+            $record = clone $record;
+            $record->expire_at = $now + (int) floor($left);
+        }
 
         return self::view($record, $this->rt->keys->hashPrefix, $partner['name'] ?? null, $full);
     }
@@ -487,6 +568,12 @@ final class Pokes
             // listening; else when it was taken in.
             'reach' => $read['reach'], 'expire_at' => $read['expire_at'], 'title' => $read['title'], 'text' => $read['text'], 'tags' => [], 'came' => is_int($read['came'] ?? null) ? $read['came'] : $now,
         ];
+        if (array_key_exists('steady', $read)) {
+            // On a machine whose clock is not trusted: where the steady clock of this start of the machine stood when it
+            // came, and the name of the start, so it is measured as a contact is (step 4d of first contact, A).
+            $state->pokes->{$read['id']}->steady = $read['steady'];
+            $state->pokes->{$read['id']}->boot = $read['boot'] ?? null;
+        }
         $this->save($state, $now);
         if ($onPoke !== null) {
             $onPoke($this->shown($state->pokes->{$read['id']}));
@@ -510,7 +597,7 @@ final class Pokes
         $state = $this->state();
         $record = property_exists($state->pokes, $postId) ? $state->pokes->{$postId} : null;
 
-        return $record === null || ($live && $record->expire_at <= time()) ? null : $record;
+        return $record === null || ($live && $this->left($record, time()) <= 0) ? null : $record;
     }
 
     /** In the order they came, and by id among the ones that came together. */
@@ -526,7 +613,7 @@ final class Pokes
     {
         $state = $this->state();
         $now = time();
-        $found = array_values(array_filter(get_object_vars($state->pokes), static fn ($one) => $one->expire_at > $now));
+        $found = array_values(array_filter(get_object_vars($state->pokes), fn ($one) => $this->left($one, $now) > 0));
 
         return array_map(fn ($one) => $this->shown($one), self::byArrival($found));
     }
@@ -550,7 +637,7 @@ final class Pokes
     {
         $state = $this->state();
         $now = time();
-        $found = array_values(array_filter(get_object_vars($state->pokes), static fn ($one) => !in_array($one->id ?? null, $state->told, true) && $one->expire_at > $now));
+        $found = array_values(array_filter(get_object_vars($state->pokes), fn ($one) => !in_array($one->id ?? null, $state->told, true) && $this->left($one, $now) > 0));
         if ($found === []) {
             return [];
         }

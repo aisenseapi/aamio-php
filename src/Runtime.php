@@ -3296,12 +3296,13 @@ final class Runtime
         if ($broadcast !== null) {
             $arguments['broadcast'] = $broadcast;
         }
-        $begun = hrtime(true);
+        $begun = $this->clocks()[1];
         $result = $this->discoveryCall('listen', $arguments);
         $now = time();
+        [, $steady, $boot] = $this->clocks();
         // How long the call took, by the steady clock and rounded up: a calendar clock set while it went on moves nothing
         // here (a review of 13 December 2026).
-        $elapsed = max(0, (int) ceil((hrtime(true) - $begun) / 1e9));
+        $elapsed = max(0, (int) ceil($steady - $begun));
         $trusted = $this->pokes()->clockTrusted();
         $knocks = is_array($result['knocks'] ?? null) ? $result['knocks'] : [];
         $kept = [];
@@ -3328,6 +3329,10 @@ final class Runtime
                 }
                 $made['came'] = $came;
                 $made['expire_at'] = $came + $made['ttl'];
+                // Kept with where the steady clock stood when it came, and the name of this start of the machine, so it
+                // lives its time on that clock (step 4d of first contact, A).
+                $made['steady'] = $steady - ($now - $came);
+                $made['boot'] = $boot;
             }
             if ($this->pokes()->takeKnock($made, $door, $address, $now)) {
                 $kept[] = $made['id'];
@@ -3415,7 +3420,8 @@ final class Runtime
         }
         $now = time();
         // No longer than the one who knocked holds its contact: an hour from its knock, which is when the poke came here.
-        $left = max(0, (int) ($record->came ?? $now) + Contact::CONTACT_TTL - $now);
+        // From when it came, on the steady clock for one measured on it, so a clock set while it waited moves nothing.
+        $left = max(0, (int) floor(Contact::CONTACT_TTL - Pokes::pokeAge($record, $now, $this->clocks()[1])));
         [$held, $full] = $this->contactHold($postId, 'answerer', 'An answer on the local network goes to a contact, so nothing was sent.', ['key' => $key, 'lan' => $reach, 'ttl' => $left]);
         if ($held === null) {
             throw new CodedRuntime('contacts_full', (string) $full);
@@ -3585,7 +3591,7 @@ final class Runtime
     }
 
     /** The calendar clock, the steady clock and the name of this start of the machine, as a contact is held to them. */
-    private function clocks(): array
+    public function clocks(): array
     {
         return $this->contactClock !== null ? ($this->contactClock)() : [time(), hrtime(true) / 1e9, self::bootId()];
     }

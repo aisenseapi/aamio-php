@@ -109,6 +109,8 @@ echo "pokes: the shared vectors\n";
 
         return $json($post) === $json($v->post) ? null : 'the post was changed';
     });
+    $section('a kept poke has the time left the vectors give, on the steady clock for one heard on the local network on a machine whose clock is not trusted', $vectors->left,
+        static fn ($v) => Pokes::pokeLeft($v->record, $v->wall, $v->steady, $v->boot) === $v->left ? null : 'gave ' . var_export(Pokes::pokeLeft($v->record, $v->wall, $v->steady, $v->boot), true));
     $section('a poke is told as the vectors say: from a key not met, where it came from and no words', $vectors->view, static function ($v) use ($json, $copy) {
         $record = $copy($v->record);
         $partner = null;
