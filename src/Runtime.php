@@ -3296,9 +3296,12 @@ final class Runtime
         if ($broadcast !== null) {
             $arguments['broadcast'] = $broadcast;
         }
-        $started = time();
+        $begun = hrtime(true);
         $result = $this->discoveryCall('listen', $arguments);
         $now = time();
+        // How long the call took, by the steady clock and rounded up: a calendar clock set while it went on moves nothing
+        // here (a review of 13 December 2026).
+        $elapsed = max(0, (int) ceil((hrtime(true) - $begun) / 1e9));
         $trusted = $this->pokes()->clockTrusted();
         $knocks = is_array($result['knocks'] ?? null) ? $result['knocks'] : [];
         $kept = [];
@@ -3314,14 +3317,16 @@ final class Runtime
             }
             if (!$trusted) {
                 // Its time from when it came: the time it carries is the sender's clock, judged by none here. When it came is
-                // what the add-on heard, counted from before the listening began, so a poke never lives longer than it asked;
-                // one the add-on gives no time for counts from then (a review of 13 December 2026).
+                // what the add-on heard, counted back from the end of the call by the steady clock to before the listening
+                // began, so a poke never lives longer than it asked; one the add-on gives no time for counts from the start (a
+                // review of 13 December 2026). It is kept with the poke as when it came.
                 $after = $one['heard_after_ms'] ?? null;
-                $came = $started + (is_int($after) && $after >= 0 ? max(0, min(intdiv($after, 1000), $now - $started)) : 0);
+                $came = $now - $elapsed + (is_int($after) && $after >= 0 ? min(intdiv($after, 1000), $elapsed) : 0);
                 if ($came + $made['ttl'] <= $now) {
                     $refused['knock_expired'] = ($refused['knock_expired'] ?? 0) + 1;
                     continue;
                 }
+                $made['came'] = $came;
                 $made['expire_at'] = $came + $made['ttl'];
             }
             if ($this->pokes()->takeKnock($made, $door, $address, $now)) {
@@ -3603,17 +3608,21 @@ final class Runtime
         $live = array_values(array_filter($this->contacts, static fn (mixed $one): bool => Contact::contactLeft($one, $wall, $steady, $boot) > 0));
         if (count($live) !== count($this->contacts)) {
             $this->contacts = $live;
-            $this->contactsWrite();
+            // Not written back while the file says nothing sure: it stays as it was for the next process to find, and a step
+            // this process would not forget is not forgotten by the next one (a review of 13 December 2026).
+            if (!$this->contactsUnread) {
+                $this->contactsWrite();
+            }
         }
 
         return $this->contacts;
     }
 
     /**
-     * contacts.json read once: what it lists, and whether it says nothing sure of the contacts. A file that is not there, or
-     * is empty, holds none. One that cannot be read, holds no list of them, or lists something that is no record says
-     * nothing sure of them, and what it lists is read as far as it goes. Both come from the same bytes: a second read that
-     * failed alone was taken for no contacts (a review of 13 December 2026).
+     * contacts.json read once: what it lists, and whether it says nothing sure of the contacts. A file that is not there holds
+     * none. One that is empty, which this home never writes, cannot be read, holds no list of them, or lists a row that is no
+     * contact as one is written says nothing sure of them, and what it lists is read as far as it goes. Both come from the
+     * same bytes: a second read that failed alone was taken for no contacts (a review of 13 December 2026).
      *
      * @return array{0: list<mixed>, 1: bool}
      */
@@ -3631,7 +3640,7 @@ final class Runtime
             $text = substr($text, 3);
         }
         if (trim($text) === '') {
-            return [[], false];
+            return [[], true];
         }
         try {
             // Objects as objects first, to tell them from lists: {"contacts": {}} holds no list of contacts.
@@ -3642,9 +3651,12 @@ final class Runtime
         if (!$value instanceof \stdClass || !is_array($value->contacts ?? null)) {
             return [[], true];
         }
-        $listed = json_decode($text, true, 512, JSON_THROW_ON_ERROR)['contacts'];
+        $listed = array_values(json_decode($text, true, 512, JSON_THROW_ON_ERROR)['contacts']);
+        // A row is a contact as one is written when it has what a contact has, whatever its time left.
+        $wellFormed = static fn (mixed $one, mixed $object): bool => $object instanceof \stdClass && is_array($one) && is_int($one['made_at'] ?? null)
+            && (is_int($one['steady'] ?? null) || is_float($one['steady'] ?? null)) && Contact::contactLeft($one, $one['made_at'], $one['steady'], $one['boot'] ?? null) > 0;
 
-        return [array_values($listed), array_filter($value->contacts, static fn (mixed $one): bool => !$one instanceof \stdClass) !== []];
+        return [$listed, array_filter(array_map($wellFormed, $listed, array_values($value->contacts)), static fn (bool $one): bool => !$one) !== []];
     }
 
     /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */

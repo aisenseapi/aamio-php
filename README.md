@@ -398,13 +398,16 @@ to aamio-lan where the other is reached.
 
 On a machine whose date is wrong, `aamio poke clock untrusted` says so. A poke
 heard on the local network then lives its time from when it came, and a card
-heard there is shown and may be knocked on whatever this clock says of its end:
-the machine that made the card checks the poke against its own clock. The card a
-poke knocks on was made here, by this clock, and still has to be good by it. A
-poke sent from such a machine carries its time, so a machine that trusts its own
-clock takes it only when the two clocks agree: say it on both, or set the clock.
-`aamio poke clock trusted` takes it back, and `aamio poke clock` says which it
-is. It is kept in the home, in `pokes.json`.
+with a place on the local network is shown and may be knocked on there whatever
+this clock says of its end: the machine that made the card checks the poke
+against its own clock. A card with no place there goes through the board, where
+its end is judged by this clock as before, so the advice for one that has ended
+by it says to set the clock. The card a poke knocks on was made here, by this
+clock, and still has to be good by it. A poke sent from such a machine carries
+its time, so a machine that trusts its own clock takes it only when the two
+clocks agree: say it on both, or set the clock. `aamio poke clock trusted` takes
+it back, and `aamio poke clock` says which it is. It is kept in the home, in
+`pokes.json`.
 
 `aamio poke pair ID` makes a contact a partner, when both owners want it:
 `aamio_poke_pair` over MCP. ID is the contact's id, the poke the two met over.

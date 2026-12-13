@@ -369,7 +369,8 @@ echo "a poke on the local network\n";
         $after = time();
         $file = json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'pokes.json'), true);
         $lives = array_map(static fn (\stdClass $one): ?int => $file['pokes'][$one->id]['expire_at'] ?? null, $counted['pokes']);
-        $livesRight = count($lives) === 2 && min($lives) >= $now + 600 && max($lives) <= $after + 600;
+        // The listening's length is rounded up, so a poke never lives longer than it asked: a second less at most.
+        $livesRight = count($lives) === 2 && min($lives) >= $now + 599 && max($lives) <= $after + 600;
         // Every write of pokes.json keeps what the owner said.
         $d->pokeListen(false);
         $kept = json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'pokes.json'), true)['clock'] ?? null;
@@ -437,12 +438,15 @@ echo "a poke on the local network\n";
         $timedSaid = $d->pokeHear('127.0.0.1');
         $timedFile = json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'pokes.json'), true);
         $ends = [];
+        $cames = [];
         foreach ($timedSaid['pokes'] as $one) {
             $ends[$timedFile['pokes'][$one->id]['text'] ?? '?'] = $timedFile['pokes'][$one->id]['expire_at'] ?? null;
+            $cames[$timedFile['pokes'][$one->id]['text'] ?? '?'] = $timedFile['pokes'][$one->id]['came'] ?? null;
         }
         $d->pokeClock('trusted');
-        $check(count($ends) === 3 && ($ends['tidlig'] ?? 0) - ($ends['uten tid'] ?? 0) === 1 && in_array(($ends['for sent'] ?? 0) - ($ends['uten tid'] ?? 0), [3, 4], true),
-            'on a machine whose clock is not trusted a poke counts from when the add-on heard it, from before the listening began', json_encode($ends));
+        $check(count($ends) === 3 && ($ends['tidlig'] ?? 0) - ($ends['uten tid'] ?? 0) === 1 && in_array(($ends['for sent'] ?? 0) - ($ends['uten tid'] ?? 0), [3, 4, 5], true)
+            && array_map(static fn (string $words): ?int => isset($ends[$words]) ? $ends[$words] - 600 : null, ['tidlig', 'uten tid', 'for sent']) === [$cames['tidlig'] ?? -1, $cames['uten tid'] ?? -1, $cames['for sent'] ?? -1],
+            'on a machine whose clock is not trusted a poke counts from when the add-on heard it, from before the listening began, and is kept with when it came', json_encode([$ends, $cames]));
 
         // A step of a pairing from a key that is a partner now is looked at as a step, and is no ordinary message (a review
         // of 13 December 2026).

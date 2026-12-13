@@ -254,12 +254,19 @@ final class Process
         $signature = Card::signature($text, $proof);
         $item = ['card' => $found, 'signature' => $signature, 'heard_from' => $sources, 'note' => self::TRUST[$signature] . self::HEARD];
         // Heard within the skew after its end: shown, and never offered to knock on, since the core turns that down. A core
-        // whose clock is not trusted judges no end, and neither does this.
+        // whose clock is not trusted judges no end of a card with a place on the local network, which is knocked on there and
+        // judged by the machine that made it, and neither does this. One with no place there goes through the board, where
+        // the core judges its end by this clock, trusted or not (a review of 13 December 2026).
         $untrusted = self::clockUntrusted($core);
-        $ended = !$untrusted && ($found['expires_at'] ?? null) !== null && $now >= $found['expires_at'];
-        if ($ended) {
+        $lan = array_filter($found['via'] ?? [], static fn (mixed $one): bool => is_string($one) && str_starts_with($one, 'lan:')) !== [];
+        $judged = !($untrusted && $lan);
+        $ended = $judged && ($found['expires_at'] ?? null) !== null && $now >= $found['expires_at'];
+        if ($ended && $untrusted) {
+            $item['note'] .= " It has ended by this machine's clock, which is not trusted, and with no place on the local network a poke with it goes"
+                . ' through the board, where that clock turns it down: set the clock, or ask for a card with a place on the local network.';
+        } elseif ($ended) {
             $item['note'] .= ' It has ended, so a poke sent with it is turned down.';
-        } elseif (($found['expires_at'] ?? null) !== null && $untrusted) {
+        } elseif (($found['expires_at'] ?? null) !== null && !$judged) {
             $item['note'] .= " This machine's clock is not trusted, so whether it has ended is left to the machine that made it.";
         } elseif (($found['expires_at'] ?? null) !== null) {
             $item['note'] .= ' It is good until ' . self::when((int) $found['expires_at']) . '.';
@@ -270,9 +277,8 @@ final class Process
             if (!$ended && self::knocks($core)) {
                 // On a machine whose clock is not trusted, the poke goes over the local network when the card names a place
                 // there: the machine that made the card judges its end, and through the board it would be judged here.
-                $lan = $untrusted && array_filter($found['via'] ?? [], static fn (mixed $one): bool => is_string($one) && str_starts_with($one, 'lan:')) !== [];
                 $there = 'aamio poke send --card "' . $text . '" --proof ' . $proof . ' --over lan knocks on whoever made the card, on the local network: they see your poke and may answer once, sealed to your key.';
-                $item['knock'] = $lan ? self::by($kind, $there, 'A poke on the local network goes from the command line only: ' . $there)
+                $item['knock'] = $untrusted && $lan ? self::by($kind, $there, 'A poke on the local network goes from the command line only: ' . $there)
                     : self::by($kind,
                         'aamio poke send --card "' . $text . '" --proof ' . $proof . ' knocks on whoever made the card: they see your poke and may answer once, sealed to your key.',
                         'aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key.');

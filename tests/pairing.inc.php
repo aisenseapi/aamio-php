@@ -1346,7 +1346,10 @@ echo "pairing\n";
     // step looked like no pairing's and went, and the next poke pair sent the yes again as a new message (a review of 13
     // December 2026). A file that holds no list of contacts, or lists something that is no record, says nothing sure of them
     // either: {"contacts": {}} is no list, though an array decoded from it looks like one.
-    foreach (['not JSON' => '{not json', 'no list' => '{"version":1,"contacts":{}}', 'no record' => '{"version":1,"contacts":[null]}'] as $about => $damaged) {
+    // A row that is no contact as one is written, or an empty file, which this home never writes, says nothing sure either,
+    // and the file is not cleaned while it does, so the next process refuses as well (the second review that day).
+    foreach (['not JSON' => '{not json', 'no list' => '{"version":1,"contacts":{}}', 'no record' => '{"version":1,"contacts":[null]}',
+        'no contact' => '{"version":1,"contacts":[{}]}', 'empty' => ''] as $about => $damaged) {
     $two = $toTheCode();
     [$a, $postId, $digits] = [$two->sender, $two->postId, $two->code];
     $a->pokePair($postId, $digits, 'kari');
@@ -1358,22 +1361,28 @@ echo "pairing\n";
     $whole = (string) file_get_contents($contactsPath);
     $two->receiver->close();
     file_put_contents($contactsPath, $damaged);
-    $b = $two->receiver = $open($two->receiver->home, $two->clock);
     $unread = [];
-    foreach ([1, 2] as $attempt) {
-        $error = $refusal(static fn () => $b->outboxForget($failed->messageId));
-        $unread[] = $error instanceof Coded ? $error->errorCode() : ($error === null ? null : get_class($error));
+    $stillThere = true;
+    $asItWas = true;
+    foreach ([1, 2] as $process) {
+        $b = $two->receiver = $open($two->receiver->home, $two->clock);
+        foreach ([1, 2] as $attempt) {
+            $error = $refusal(static fn () => $b->outboxForget($failed->messageId));
+            $unread[] = $error instanceof Coded ? $error->errorCode() : ($error === null ? null : get_class($error));
+        }
+        $stillThere = $stillThere && array_key_exists($failed->messageId, $b->outbox);
+        $b->close();
+        $asItWas = $asItWas && file_get_contents($contactsPath) === $damaged;
     }
-    $stillThere = array_key_exists($failed->messageId, $b->outbox);
-    $b->close();
     file_put_contents($contactsPath, $whole);
     $b = $two->receiver = $open($two->receiver->home, $two->clock);
     $again = $b->pokePair($postId);
     $came = $taken($a);
-    $check($heard === ['heard_yes'] && $failed instanceof \Aamio\SendFailed && $unread === ['state_unreadable', 'state_unreadable'] && $stillThere
+    $check($heard === ['heard_yes'] && $failed instanceof \Aamio\SendFailed && $unread === array_fill(0, 4, 'state_unreadable') && $stillThere && $asItWas
         && ($again['contact']['pair']['state'] ?? null) === 'done' && $yesOf($b) === [$failed->messageId] && $came === ['agreed', 'replay']
         && $names($a) === ['kari'] && $names($b) === ['ola'],
-        'a step is not forgotten while contacts.json cannot be read (' . $about . ')', json_encode([$unread, $stillThere, $again['did'] ?? null, $came]));
+        'a step is not forgotten while contacts.json cannot be read, in this process or the next, and the file stays as it was (' . $about . ')',
+        json_encode([$unread, $stillThere, $asItWas, $again['did'] ?? null, $came]));
     }
 
     $two = $inContact();

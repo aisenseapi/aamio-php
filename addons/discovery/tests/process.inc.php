@@ -222,20 +222,38 @@ echo "discovery: the process\n";
     $check(isset($before['knock']) && str_contains($before['note'], 'It is good until') && !str_contains($before['note'], 'ended') && $wrongs === [],
         'a card heard after its end is shown without a way to knock on it', implode(', ', $wrongs));
 
-    // A core whose owner does not trust its clock says so, and the end of a card heard is left to the machine that made it,
-    // which checks a poke sent with it (step 4d of first contact).
+    // A core whose owner does not trust its clock says so. The end of a card with a place on the local network is left to the
+    // machine that made it, which checks a poke sent with it there (step 4d of first contact). One with no place there goes
+    // through the board, where the core judges its end by this clock, so once it has ended by it, it is shown with no way to
+    // knock and what to do instead (a review of 13 December 2026).
     $untrusted = $knocks + ['clock' => 'untrusted'];
+    $whateverKeys = \Aamio\Keys::fromSeedHex(str_repeat('40', 32));
+    $whatever = \Aamio\Cards::text('k7rq2m4xw5tbz3yd6ena', $whateverKeys->public, $now + 600, 'field', ['lan:192.168.1.31:47476']);
+    $whateverNet = $network([['192.168.1.31:51000', $datagram($whatever, \Aamio\Cards::proof($whateverKeys, $whatever))]]);
     $wrongs = [];
-    foreach ([$expires - 1, $expires, $expires + 121, $expires + 10 ** 6] as $at) {
-        $cards = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $untrusted), $cardNet, $at)['result']['cards'];
-        $item = $cards[0] ?? ['note' => ''];
-        if (count($cards) !== 1 || !isset($item['knock']) || !str_contains($item['note'], 'not trusted') || str_contains($item['note'], 'good until') || str_contains($item['note'], 'It has ended')) {
-            $wrongs[] = (string) $at;
+    foreach ([$now + 599, $now + 600, $now + 721, $now + 10 ** 6] as $at) {
+        $cards = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $untrusted), $whateverNet, $at)['result']['cards'];
+        $item = $cards[0] ?? ['note' => '', 'knock' => ''];
+        if (count($cards) !== 1 || !str_contains($item['knock'] ?? '', '--over lan') || !str_contains($item['note'], 'not trusted') || str_contains($item['note'], 'good until') || str_contains($item['note'], 'It has ended')) {
+            $wrongs[] = 'placed ' . $at;
+        }
+    }
+    $before = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $untrusted), $cardNet, $expires - 1)['result']['cards'][0] ?? [];
+    if (!str_starts_with($before['knock'] ?? '', 'aamio poke send') || str_contains($before['knock'] ?? '', '--over lan') || !str_contains($before['note'] ?? '', 'good until')) {
+        $wrongs[] = 'plain before its end';
+    }
+    foreach ([$expires, $expires + 121, $expires + 10 ** 6] as $at) {
+        foreach ([['command', 'listen'], ['tool', 'aamio_addon_discovery_listen']] as [$kind, $call]) {
+            $item = $run($request($kind, $call, ['bind' => '192.168.1.20'], $untrusted), $cardNet, $at)['result']['cards'][0] ?? ['note' => ''];
+            if (isset($item['knock']) || !str_contains($item['note'], "ended by this machine's clock, which is not trusted") || !str_contains($item['note'], 'set the clock')) {
+                $wrongs[] = 'plain ' . $at . ' ' . $kind;
+            }
         }
     }
     $passed = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $knocks), $cardNet, $expires + 121)['result'];
     $check($wrongs === [] && $passed['cards'] === [] && $passed['ignored_reasons'] === ['card_expired' => 1],
-        'a card heard by a machine whose clock is not trusted is shown and offered whatever its end, and passed over long after it by one whose clock is', implode(', ', $wrongs) . ' ' . json_encode($passed));
+        'a card heard by a machine whose clock is not trusted is shown and offered whatever its end where it names a place on the local network, judged by this clock where it names none, and passed over long after it by one whose clock is trusted',
+        implode(', ', $wrongs) . ' ' . json_encode($passed));
 
     // Through the board the end of a card is judged by this clock, so the advice for a card shown whatever its end goes over
     // the local network, where the machine that made the card judges it. Over MCP a poke goes through the board.

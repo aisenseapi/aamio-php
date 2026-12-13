@@ -316,8 +316,8 @@ final class Pokes
                 . 'are checked against it. aamio poke clock untrusted on a machine whose date is wrong, until it is set.'];
         }
 
-        return ['clock' => 'untrusted', 'note' => "This machine's clock is not trusted: a poke heard on the local network lives its time from when it came, and a card heard "
-            . 'there is shown and may be knocked on whatever this clock says of its end, which the machine that made it checks. A poke sent from here carries this '
+        return ['clock' => 'untrusted', 'note' => "This machine's clock is not trusted: a poke heard on the local network lives its time from when it came, and a card with a "
+            . 'place there is shown and may be knocked on there whatever this clock says of its end, which the machine that made it checks. A poke sent from here carries this '
             . "clock's time, so a machine that trusts its own clock takes it only when the two agree. aamio poke clock trusted when the clock is right."];
     }
 
@@ -483,7 +483,9 @@ final class Pokes
         }
         $state->pokes->{$read['id']} = (object) [
             'id' => $read['id'], 'key' => $read['key'], 'places' => [$door], 'origins' => [(object) ['kind' => 'lan', 'name' => $door, 'address' => $address]], 'w' => null,
-            'reach' => $read['reach'], 'expire_at' => $read['expire_at'], 'title' => $read['title'], 'text' => $read['text'], 'tags' => [], 'came' => $now,
+            // When it came: on a machine whose clock is not trusted, what the add-on heard, counted back from the end of the
+            // listening; else when it was taken in.
+            'reach' => $read['reach'], 'expire_at' => $read['expire_at'], 'title' => $read['title'], 'text' => $read['text'], 'tags' => [], 'came' => is_int($read['came'] ?? null) ? $read['came'] : $now,
         ];
         $this->save($state, $now);
         if ($onPoke !== null) {
