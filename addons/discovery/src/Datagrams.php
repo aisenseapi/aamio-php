@@ -236,6 +236,7 @@ final class Datagrams
         }
         $sockets = [];
         $heard = [];
+        $after = [];
         $reasons = [];
         $received = 0;
         try {
@@ -253,7 +254,8 @@ final class Datagrams
             if ($ready !== null) {
                 $ready();
             }
-            $until = hrtime(true) / 1e9 + $seconds;
+            $start = hrtime(true);
+            $until = $start / 1e9 + $seconds;
             while (($left = $until - hrtime(true) / 1e9) > 0) {
                 $read = $sockets;
                 $write = null;
@@ -288,6 +290,8 @@ final class Datagrams
                         continue;
                     }
                     $heard[] = [$from, $data];
+                    // The milliseconds from the start of the listening to when it came.
+                    $after[] = max(0, intdiv(hrtime(true) - $start, 1000000));
                 }
             }
         } finally {
@@ -296,7 +300,7 @@ final class Datagrams
             }
         }
 
-        return ['bound' => array_map(static fn (array $one): string => $one[0] . ':' . $one[1], $addresses), 'heard' => $heard, 'received' => $received,
+        return ['bound' => array_map(static fn (array $one): string => $one[0] . ':' . $one[1], $addresses), 'heard' => $heard, 'after_ms' => $after, 'received' => $received,
             'ignored' => array_sum($reasons), 'reasons' => $reasons];
     }
 }

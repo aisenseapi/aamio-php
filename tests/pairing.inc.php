@@ -1344,7 +1344,9 @@ echo "pairing\n";
 
     // The yes stored at the service with its answer lost. With contacts.json unreadable for the process that forgot it, the
     // step looked like no pairing's and went, and the next poke pair sent the yes again as a new message (a review of 13
-    // December 2026).
+    // December 2026). A file that holds no list of contacts, or lists something that is no record, says nothing sure of them
+    // either: {"contacts": {}} is no list, though an array decoded from it looks like one.
+    foreach (['not JSON' => '{not json', 'no list' => '{"version":1,"contacts":{}}', 'no record' => '{"version":1,"contacts":[null]}'] as $about => $damaged) {
     $two = $toTheCode();
     [$a, $postId, $digits] = [$two->sender, $two->postId, $two->code];
     $a->pokePair($postId, $digits, 'kari');
@@ -1355,7 +1357,7 @@ echo "pairing\n";
     $contactsPath = $two->receiver->home . DIRECTORY_SEPARATOR . 'contacts.json';
     $whole = (string) file_get_contents($contactsPath);
     $two->receiver->close();
-    file_put_contents($contactsPath, '{not json');
+    file_put_contents($contactsPath, $damaged);
     $b = $two->receiver = $open($two->receiver->home, $two->clock);
     $unread = [];
     foreach ([1, 2] as $attempt) {
@@ -1371,7 +1373,8 @@ echo "pairing\n";
     $check($heard === ['heard_yes'] && $failed instanceof \Aamio\SendFailed && $unread === ['state_unreadable', 'state_unreadable'] && $stillThere
         && ($again['contact']['pair']['state'] ?? null) === 'done' && $yesOf($b) === [$failed->messageId] && $came === ['agreed', 'replay']
         && $names($a) === ['kari'] && $names($b) === ['ola'],
-        'a step is not forgotten while contacts.json cannot be read', json_encode([$unread, $stillThere, $again['did'] ?? null, $came]));
+        'a step is not forgotten while contacts.json cannot be read (' . $about . ')', json_encode([$unread, $stillThere, $again['did'] ?? null, $came]));
+    }
 
     $two = $inContact();
     [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];

@@ -271,10 +271,11 @@ final class Process
                 // On a machine whose clock is not trusted, the poke goes over the local network when the card names a place
                 // there: the machine that made the card judges its end, and through the board it would be judged here.
                 $lan = $untrusted && array_filter($found['via'] ?? [], static fn (mixed $one): bool => is_string($one) && str_starts_with($one, 'lan:')) !== [];
-                $item['knock'] = self::by($kind,
-                    'aamio poke send --card "' . $text . '" --proof ' . $proof . ($lan ? ' --over lan knocks on whoever made the card, on the local network' : ' knocks on whoever made the card')
-                        . ': they see your poke and may answer once, sealed to your key.',
-                    'aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key.');
+                $there = 'aamio poke send --card "' . $text . '" --proof ' . $proof . ' --over lan knocks on whoever made the card, on the local network: they see your poke and may answer once, sealed to your key.';
+                $item['knock'] = $lan ? self::by($kind, $there, 'A poke on the local network goes from the command line only: ' . $there)
+                    : self::by($kind,
+                        'aamio poke send --card "' . $text . '" --proof ' . $proof . ' knocks on whoever made the card: they see your poke and may answer once, sealed to your key.',
+                        'aamio_poke_send with the card and the proof in signed knocks on whoever made the card: they see your poke and may answer once, sealed to your key.');
             }
         }
 
@@ -315,9 +316,19 @@ final class Process
         $reasons = $got['reasons'];
         $cards = [];
         $knocks = [];
-        foreach ($got['heard'] as [$source, $data]) {
+        // When each came, from the start of the listening: the core counts a poke's time from it where its clock is not
+        // trusted. A receiver that does not say it gives none.
+        $after = is_array($got['after_ms'] ?? null) && array_is_list($got['after_ms']) && count($got['after_ms']) === count($got['heard']) ? $got['after_ms'] : null;
+        $first = [];
+        foreach ($got['heard'] as $index => [$source, $data]) {
             $knock = Datagrams::knockOf($data);
             if ($knock !== null) {
+                if (!isset($knocks[$knock])) {
+                    $at = $after !== null ? ($after[$index] ?? null) : null;
+                    if (is_int($at) && $at >= 0) {
+                        $first[$knock] = $at;
+                    }
+                }
                 $knocks[$knock] ??= [];
                 if (!in_array($source, $knocks[$knock], true)) {
                     $knocks[$knock][] = $source;
@@ -359,7 +370,7 @@ final class Process
         if ($knocks !== []) {
             $result['knocks'] = [];
             foreach ($knocks as $knock => $from) {
-                $result['knocks'][] = ['knock' => (string) $knock, 'heard_from' => $from];
+                $result['knocks'][] = ['knock' => (string) $knock, 'heard_from' => $from] + (isset($first[$knock]) ? ['heard_after_ms' => $first[$knock]] : []);
             }
             $result['knocks_note'] = self::KNOCKS;
         }

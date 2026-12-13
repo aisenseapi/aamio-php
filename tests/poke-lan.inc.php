@@ -411,6 +411,49 @@ echo "a poke on the local network\n";
             && ($sentLan['post']['over'] ?? null) === 'lan' && str_contains($sentLan['poke']['note'] ?? '', 'clock is not trusted'),
             'a card ended by this clock is knocked on over the local network only when the clock is not trusted, and through the board it is judged here',
             json_encode([$lanTrusted, $callsTrusted, $boardUntrusted, $callsBoard, $sentCalls, $sentLan['post'] ?? null]));
+
+        // A machine with no clock starts at 1970, and its card ends at a time of a few digits: written as nine, which every
+        // reader takes (a review of 13 December 2026).
+        require_once dirname(__DIR__) . '/addons/discovery/autoload.php';
+        $early = \Aamio\Cards::text('k7rq2m4xw5tbz3yd6ena', $d->keys->public, 3605, null, ['lan:127.0.0.1:' . $portB]);
+        $earlyProof = \Aamio\Cards::proof($d->keys, $early);
+        $check(str_contains($early, '?t=000003605&') && (\Aamio\Cards::read($early)['expires_at'] ?? null) === 3605
+            && \Aamio\Cards::check($early, $earlyProof, null) === 'verified' && \Aamio\Cards::check($early, $earlyProof, 3605) === 'expired'
+            && \Aamio\Discovery\Card::read($early)['expires_at'] === 3605,
+            'a card that ends at a time of a few digits is written as nine, read by the core and the add-on alike, and judged by its end', $early);
+
+        // A poke heard at the start of a long listening is not given the time the listening ended: it counts from when the
+        // add-on heard it, from before the listening began, and one the add-on gives no time for counts from then. A time
+        // the add-on gives beyond the listening counts no further than its end (a review of 13 December 2026).
+        $d->pokeClock('untrusted');
+        $timedMade = static fn (string $words): string => Knock::make($c->keys, $dCard['card'], 'lan:127.0.0.1:' . $portA, 'Hei', $words, time(), 600);
+        $timedKnocks = [[$timedMade('tidlig'), 1000], [$timedMade('uten tid'), null], [$timedMade('for sent'), 900000]];
+        $d->discoveryRun = static function () use ($timedKnocks): array {
+            sleep(3);
+
+            return ['result' => ['status' => 'heard', 'cards' => [], 'bound' => ['127.0.0.1:1'], 'seconds' => 3, 'knocks' => array_map(static fn (array $one): array => ['knock' => $one[0], 'heard_from' => ['127.0.0.1:1']]
+                + ($one[1] !== null ? ['heard_after_ms' => $one[1]] : []), $timedKnocks)], 'exit_code' => 0, 'is_error' => false];
+        };
+        $timedSaid = $d->pokeHear('127.0.0.1');
+        $timedFile = json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'pokes.json'), true);
+        $ends = [];
+        foreach ($timedSaid['pokes'] as $one) {
+            $ends[$timedFile['pokes'][$one->id]['text'] ?? '?'] = $timedFile['pokes'][$one->id]['expire_at'] ?? null;
+        }
+        $d->pokeClock('trusted');
+        $check(count($ends) === 3 && ($ends['tidlig'] ?? 0) - ($ends['uten tid'] ?? 0) === 1 && in_array(($ends['for sent'] ?? 0) - ($ends['uten tid'] ?? 0), [3, 4], true),
+            'on a machine whose clock is not trusted a poke counts from when the add-on heard it, from before the listening began', json_encode($ends));
+
+        // A step of a pairing from a key that is a partner now is looked at as a step, and is no ordinary message (a review
+        // of 13 December 2026).
+        $d->partnerAdd('kari', $c->keys->public);
+        $late = ['id' => 'late-step', 'from_key' => $c->keys->public, 'channel' => 'lan', 'mark' => 'late-mark', 'encrypted' => true,
+            'body' => ['from' => $c->keys->public, 'text' => 'aamio pairing', 'data' => ['aamio_pair' => ['v' => 1, 'id' => 'not-a-contact', 'step' => 'yes']]]];
+        $plain = ['id' => 'plain', 'from_key' => $c->keys->public, 'channel' => 'lan', 'mark' => 'plain-mark', 'encrypted' => true, 'body' => ['text' => 'Hei']];
+        $readied = (new \ReflectionMethod(Runtime::class, 'carriedReady'))->invoke($d, [$late, $plain]);
+        $check(count($readied) === 2 && is_string($readied[0]['body']['data']['aamio_pair']['taken'] ?? null) && is_string($readied[0]['body']['data']['aamio_pair']['note'] ?? null)
+            && $readied[1] === $plain,
+            'a step of a pairing from a partner is said as a step, and an ordinary message from one is handed over as it came', json_encode($readied));
         $c->close();
         $d->close();
 

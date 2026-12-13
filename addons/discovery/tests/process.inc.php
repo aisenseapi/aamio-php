@@ -38,8 +38,8 @@ echo "discovery: the process\n";
     $request = static fn (string $kind, string $call, array $arguments = [], ?array $core = null): array => ['aamio_addon' => 2, 'kind' => $kind, 'name' => $call, 'arguments' => $arguments,
         'subject' => null, 'own_key' => null, 'state_dir' => null, 'deadline_seconds' => 90, 'aamio' => $core ?? ['version' => '0.4.8', 'runtime' => 'php']];
     // The network as the process sees it: what was sent, and what a listening hears.
-    $network = static function (array $heard = [], ?\Throwable $error = null): \stdClass {
-        $net = (object) ['sent' => [], 'listened' => [], 'heard' => $heard, 'error' => $error];
+    $network = static function (array $heard = [], ?\Throwable $error = null, ?array $afterMs = null): \stdClass {
+        $net = (object) ['sent' => [], 'listened' => [], 'heard' => $heard, 'error' => $error, 'afterMs' => $afterMs];
         $net->send = static function (string $data, string $host, int $port, ?string $source = null, bool $broadcast = false, int $repeat = 1, int $interval = 1) use ($net): int {
             if ($net->error !== null) {
                 throw $net->error;
@@ -54,7 +54,8 @@ echo "discovery: the process\n";
             }
             $net->listened[] = [$bind, $port, $seconds, $within === null ? null : $within['address'] . '/' . $within['prefix']];
 
-            return ['bound' => [$bind . ':' . $port], 'heard' => $net->heard, 'received' => count($net->heard), 'ignored' => 0, 'reasons' => []];
+            return ['bound' => [$bind . ':' . $port], 'heard' => $net->heard, 'received' => count($net->heard), 'ignored' => 0, 'reasons' => []]
+                + ($net->afterMs !== null ? ['after_ms' => $net->afterMs] : []);
         };
 
         return $net;
@@ -194,6 +195,21 @@ echo "discovery: the process\n";
         && str_contains($result['knocks_note'] ?? '', 'aamio poke hear') && $result['ignored_reasons'] === ['not_a_card' => 2] && !isset($plain['knocks']) && !isset($plain['knocks_note']),
         'knocks heard come back as text for the core, and count as heard', json_encode($result));
 
+    // A core whose clock is not trusted counts a poke's time from when it came, so the add-on says it: the milliseconds from
+    // the start of the listening to the first time each poke was heard. A receiver that gives no times gives none, and neither
+    // does one whose times do not fit what it heard (a review of 13 December 2026).
+    $timedHeard = [['192.168.1.31:51000', $knock], ['192.168.1.40:52000', $knock], ['192.168.1.31:51000', $datagram()]];
+    $timed = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $network($timedHeard, null, [1250, 4000, 4100]))['result'];
+    $wrongs = [];
+    foreach ([null, [1250, 4000], [-1, 4000, 4100], ['1250', 4000, 4100], [true, 4000, 4100], [1.5, 4000, 4100]] as $times) {
+        $untimed = $run($request('command', 'listen', ['bind' => '192.168.1.20']), $network($timedHeard, null, $times))['result'];
+        if (($untimed['knocks'] ?? null) !== [['knock' => $knock, 'heard_from' => ['192.168.1.31:51000', '192.168.1.40:52000']]]) {
+            $wrongs[] = json_encode($times);
+        }
+    }
+    $check(($timed['knocks'] ?? null) === [['knock' => $knock, 'heard_from' => ['192.168.1.31:51000', '192.168.1.40:52000'], 'heard_after_ms' => 1250]] && $wrongs === [],
+        'the add-on says when each poke was first heard, counted from the start of the listening, and nothing where it cannot tell', json_encode([$timed['knocks'] ?? null, $wrongs]));
+
     $cardNet = $network([['192.168.1.31:51000', $datagram()]]);
     $before = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $knocks), $cardNet, $expires - 1)['result']['cards'][0];
     $wrongs = [];
@@ -233,9 +249,9 @@ echo "discovery: the process\n";
     $heardPlain = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $untrusted), $cardNet, $now)['result']['cards'][0] ?? [];
     $check(str_starts_with($heardThere['knock'] ?? '', 'aamio poke send --card "' . $placed . '" --proof ' . $placedProof . ' --over lan knocks on whoever made the card, on the local network')
         && str_starts_with($heardTrusted['knock'] ?? '', 'aamio poke send --card "' . $placed . '" --proof ' . $placedProof . ' knocks')
-        && str_starts_with($heardTool['knock'] ?? '', 'aamio_poke_send') && !str_contains($heardTool['knock'] ?? '', '--over lan')
+        && ($heardTool['knock'] ?? null) === 'A poke on the local network goes from the command line only: ' . ($heardThere['knock'] ?? '')
         && isset($heardPlain['knock']) && !str_contains($heardPlain['knock'], '--over lan'),
-        'on a machine whose clock is not trusted the advice knocks over the local network where the card names a place, and nowhere else', json_encode([$heardThere['knock'] ?? null, $heardTrusted['knock'] ?? null, $heardTool['knock'] ?? null, $heardPlain['knock'] ?? null]));
+        'on a machine whose clock is not trusted the advice knocks over the local network where the card names a place, on the command line also over MCP, and nowhere else', json_encode([$heardThere['knock'] ?? null, $heardTrusted['knock'] ?? null, $heardTool['knock'] ?? null, $heardPlain['knock'] ?? null]));
 
     $wrongs = [];
     foreach ([['announce', ['card' => $signed['card'], 'proof' => $signed['proof'], 'to' => '192.168.1.31']], ['knock', ['knock' => $knock, 'to' => '192.168.1.31']]] as [$call, $arguments]) {
@@ -289,6 +305,10 @@ echo "discovery: the process\n";
     fclose($pipes[2]);
     proc_close($child);
     $cards = array_values(array_filter($got['heard'], static fn (array $one): bool => $one[1] === $datagram()));
+    $after = $got['after_ms'] ?? null;
+    $check(is_array($after) && count($after) === count($got['heard']) && array_filter($after, static fn (mixed $one): bool => !is_int($one) || $one < 0 || $one > 3500) === []
+        && $after === array_values(array_map('intval', $after)) && ($after === [] || $after == (static function (array $all): array { sort($all); return $all; })($after)),
+        'a listening says when each datagram it keeps came, in milliseconds from its start and in the order they came', json_encode($after));
     $check(($sent['exit_code'] ?? null) === 0 && ($sent['result']['datagrams'] ?? null) === 2 && $got['received'] === 3 && $got['reasons'] === ['too_large' => 1] && count($cards) === 2
         && str_starts_with($cards[0][0], '127.0.0.1:'), 'a card announced on the loopback is heard, and a datagram larger than the most is counted and passed over', json_encode([$sent, $got['reasons'], $got['received']]));
 

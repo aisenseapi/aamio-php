@@ -63,7 +63,9 @@ final class Cards
      */
     public static function text(string $address, string $key, int $expires, ?string $name = null, ?array $via = null): string
     {
-        $parts = array_merge($name !== null && $name !== '' ? ['n=' . $name] : [], ['t=' . $expires], $via !== null && $via !== [] ? ['v=' . implode(',', $via)] : [], ['k=' . $key]);
+        // t has nine digits at least: every reader takes 9 to 11, and a machine with no clock that starts at 1970 makes a
+        // card that ends at a time of a few digits (a review of 13 December 2026).
+        $parts = array_merge($name !== null && $name !== '' ? ['n=' . $name] : [], [sprintf('t=%09d', $expires)], $via !== null && $via !== [] ? ['v=' . implode(',', $via)] : [], ['k=' . $key]);
 
         return self::PREFIX . $address . '?' . implode('&', $parts);
     }

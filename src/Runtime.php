@@ -3296,6 +3296,7 @@ final class Runtime
         if ($broadcast !== null) {
             $arguments['broadcast'] = $broadcast;
         }
+        $started = time();
         $result = $this->discoveryCall('listen', $arguments);
         $now = time();
         $trusted = $this->pokes()->clockTrusted();
@@ -3312,8 +3313,16 @@ final class Runtime
                 continue;
             }
             if (!$trusted) {
-                // Its time from when it came: the time it carries is the sender's clock, judged by none here.
-                $made['expire_at'] = $now + $made['ttl'];
+                // Its time from when it came: the time it carries is the sender's clock, judged by none here. When it came is
+                // what the add-on heard, counted from before the listening began, so a poke never lives longer than it asked;
+                // one the add-on gives no time for counts from then (a review of 13 December 2026).
+                $after = $one['heard_after_ms'] ?? null;
+                $came = $started + (is_int($after) && $after >= 0 ? max(0, min(intdiv($after, 1000), $now - $started)) : 0);
+                if ($came + $made['ttl'] <= $now) {
+                    $refused['knock_expired'] = ($refused['knock_expired'] ?? 0) + 1;
+                    continue;
+                }
+                $made['expire_at'] = $came + $made['ttl'];
             }
             if ($this->pokes()->takeKnock($made, $door, $address, $now)) {
                 $kept[] = $made['id'];
@@ -3587,9 +3596,7 @@ final class Runtime
         if ($this->contacts === null) {
             // No file the home is kept by: one that cannot be read is read as not there, and written over. That it could
             // not be read is kept, for what must not take that for no contacts.
-            $this->contactsUnread = $this->contactsUnreadable();
-            $kept = $this->loadJson('contacts.json', null);
-            $this->contacts = is_array($kept) && is_array($kept['contacts'] ?? null) && array_is_list($kept['contacts']) ? $kept['contacts'] : [];
+            [$this->contacts, $this->contactsUnread] = $this->contactsRead();
             $this->lanRoutesHeld();
         }
         [$wall, $steady, $boot] = $this->clocks();
@@ -3603,32 +3610,41 @@ final class Runtime
     }
 
     /**
-     * Whether contacts.json is there and cannot be read: one that is not there, or is empty, holds no contacts, and one
-     * that cannot be read or holds no list of them says nothing of them.
+     * contacts.json read once: what it lists, and whether it says nothing sure of the contacts. A file that is not there, or
+     * is empty, holds none. One that cannot be read, holds no list of them, or lists something that is no record says
+     * nothing sure of them, and what it lists is read as far as it goes. Both come from the same bytes: a second read that
+     * failed alone was taken for no contacts (a review of 13 December 2026).
+     *
+     * @return array{0: list<mixed>, 1: bool}
      */
-    private function contactsUnreadable(): bool
+    private function contactsRead(): array
     {
         $path = $this->home . DIRECTORY_SEPARATOR . 'contacts.json';
         if (!file_exists($path)) {
-            return false;
+            return [[], false];
         }
         $text = @file_get_contents($path);
         if (!is_string($text)) {
-            return true;
+            return [[], true];
         }
         if (substr($text, 0, 3) === chr(0xEF) . chr(0xBB) . chr(0xBF)) {
             $text = substr($text, 3);
         }
         if (trim($text) === '') {
-            return false;
+            return [[], false];
         }
         try {
-            $value = json_decode($text, true, 512, JSON_THROW_ON_ERROR);
+            // Objects as objects first, to tell them from lists: {"contacts": {}} holds no list of contacts.
+            $value = json_decode($text, false, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
-            return true;
+            return [[], true];
         }
+        if (!$value instanceof \stdClass || !is_array($value->contacts ?? null)) {
+            return [[], true];
+        }
+        $listed = json_decode($text, true, 512, JSON_THROW_ON_ERROR)['contacts'];
 
-        return !(is_array($value) && is_array($value['contacts'] ?? null) && array_is_list($value['contacts']));
+        return [array_values($listed), array_filter($value->contacts, static fn (mixed $one): bool => !$one instanceof \stdClass) !== []];
     }
 
     /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */
@@ -8238,7 +8254,12 @@ final class Runtime
         $ready = [];
         foreach ($entries as $entry) {
             if ($this->partnerByKey($entry['from_key']) !== null) {
-                $ready[] = $entry;
+                // A step of a pairing from a key that is a partner now is a late one: looked at as a step, so it is said as
+                // such and is no ordinary message (a review of 13 December 2026).
+                $data = is_array($entry['body'] ?? null) ? ($entry['body']['data'] ?? null) : null;
+                if (!is_array($data) || !array_key_exists('aamio_pair', $data) || $this->carriedContact($entry)) {
+                    $ready[] = $entry;
+                }
             } elseif (array_key_exists($entry['from_key'], $this->lanRoutesNow())) {
                 if ($this->carriedContact($entry)) {
                     $ready[] = $entry;
