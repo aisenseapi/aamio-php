@@ -485,7 +485,10 @@ return new ThrowsInCommands();
     mkdir($folder, 0700, true);
     $quiet = static function (string $line): void {
     };
-    $manifestFor = static function (string $name, int $contract = 2, string $version = '0.0.2', int $deadline = 2, ?array $environment = null): array {
+    // The deadline of an add-on that names none: the probe and the calls that answer at once are never meant to reach it,
+    // and on a busy machine a process took longer than two seconds to start (12 December 2026). A test of the deadline
+    // itself shortens it with $deadlineOf for the one call that is meant to reach it.
+    $manifestFor = static function (string $name, int $contract = 2, string $version = '0.0.2', int $deadline = AddonProcess::DEADLINE_DEFAULT, ?array $environment = null): array {
         return ($environment === null ? [] : ['environment' => $environment]) + [
             'aamio_addon' => $contract,
             'name' => $name,
@@ -666,10 +669,21 @@ if (!class_exists(InstalledVersions::class, false)) {
     $got = json_decode($out, true) ?? [];
     $check($code === 0 && array_key_exists('state_dir', $got) && $got['state_dir'] === null && ($got['arguments'] ?? null) === ['path' => 'somewhere'], 'a command that needs no home runs in the process too, with no directory');
 
+    // The installed manifest with a deadline of seconds from the next call on, read again as the core reads it: only the
+    // call that is meant to reach its deadline gets a short one.
+    $deadlineOf = static function (string $path, int $seconds): void {
+        $file = $path . DIRECTORY_SEPARATOR . 'aamio-addon.json';
+        $data = json_decode((string) file_get_contents($file), true);
+        $data['deadline_seconds'] = $seconds;
+        file_put_contents($file, json_encode($data));
+        Addons::reset();
+    };
+    $deadlineOf($two['path'], 2);
     $started = microtime(true);
     [$code, $out] = $cli(['addon', 'demo2', 'sleep']);
     $said = json_decode($out, true) ?? [];
     $check($code === 5 && ($said['status'] ?? null) === 'unreachable' && ($said['reason'] ?? null) === 'addon_timeout' && str_contains($said['fix'] ?? '', '2 seconds') && ($said['addon'] ?? null) === 'demo2' && microtime(true) - $started < 15, 'a process that never answers is stopped at the deadline');
+    $deadlineOf($two['path'], AddonProcess::DEADLINE_DEFAULT);
     [$code, $out] = $cli(['addon', 'demo2', 'crash']);
     $said = json_decode($out, true) ?? [];
     $check($code === 5 && ($said['reason'] ?? null) === 'addon_failed' && str_contains($said['fix'] ?? '', 'code 3'), 'one that crashes is an unreachable answer with the code');
@@ -679,8 +693,10 @@ if (!class_exists(InstalledVersions::class, false)) {
     // at its deadline, and the same server answers the next request.
     $runtime = new Runtime($home, 'https://fake.test', null, false, $quiet);
     $server = new McpServer($runtime);
+    $deadlineOf($two['path'], 2);
     $reply = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo2_sleep', 'arguments' => []]]);
     $check(($reply['result']['isError'] ?? null) === true && ($reply['result']['structuredContent']['reason'] ?? null) === 'addon_timeout', 'over MCP a tool that hangs is stopped at the deadline');
+    $deadlineOf($two['path'], AddonProcess::DEADLINE_DEFAULT);
     $listed = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list']);
     $pong = $server->handle(['jsonrpc' => '2.0', 'id' => 3, 'method' => 'tools/call', 'params' => ['name' => 'aamio_addon_demo2_ping', 'arguments' => []]]);
     $check(count($listed['result']['tools']) === 37 && ($pong['result']['isError'] ?? null) === false && ($pong['result']['structuredContent']['pong'] ?? null) === true, 'and the same server answers the next request');
@@ -710,8 +726,8 @@ if (!class_exists(InstalledVersions::class, false)) {
     AddonProcess::$maxStderrBytes = AddonProcess::MAX_STDERR_BYTES;
 
     // The environment: only what the manifest declares, on top of the short list.
-    $passthru = $pkg('demo-env', 'acme/demo-env', 'demoenv', $manifestFor('demoenv', 2, '0.0.2', 2, ['AAMIO_TEST_PASSTHRU']));
-    $bad = $pkg('demo-bad', 'acme/demo-bad', 'demobad', $manifestFor('demobad', 2, '0.0.2', 2, ['AAMIO_HOME']));
+    $passthru = $pkg('demo-env', 'acme/demo-env', 'demoenv', $manifestFor('demoenv', environment: ['AAMIO_TEST_PASSTHRU']));
+    $bad = $pkg('demo-bad', 'acme/demo-bad', 'demobad', $manifestFor('demobad', environment: ['AAMIO_HOME']));
     Addons::useInstalled([$two, $passthru, $bad]);
     Addons::reset();
     putenv('AAMIO_TEST_PASSTHRU=yes please');
