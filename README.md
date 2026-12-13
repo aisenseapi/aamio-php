@@ -213,7 +213,7 @@ first byte.
 | `state.json` | open channels with their read keys, and the hash of every message each has handed you |
 | `outbox.json` | the exact bytes of every send until its fate is settled |
 | `effects.json`, `config.json` | what you have recorded as carried out, with a mark for each first answer to a poke that was forgotten from the outbox, and what this folder does with its archive |
-| `pokes.json` | the pokes for you while they live, at most an hour: each post's id, the key that signed it, its title and words, its reply inbox and where it was found, with the board's cursor and which scopes are doors |
+| `pokes.json` | the pokes for you while they live, at most an hour: each post's id, the key that signed it, its title and words, its reply inbox and where it was found, with the board's cursor, which scopes are doors, whether a server listens, and whether this machine's clock is trusted |
 | `trace.json` | per counterpart, for up to a hundred, the last fifty messages each way as hashes and shapes, never content: address, seq, sha256, size, which fields, and which of yours a signed message from them names as read or answers. No text, but it says whom you talk to, when and how much. Delete it while aamio is stopped to clear it |
 | `archive/*.jsonl` | every message sent or received, decrypted, and every receipt |
 
@@ -305,6 +305,7 @@ aamio poke answer <id> --text "Hi! Write to me here."                       # yo
 aamio poke watch              # listen in the foreground, one JSON line for each poke as it comes
 aamio poke door knock         # every need in the scope knock is a poke; --off takes the mark off
 aamio poke listen off         # a server no longer reads the board for pokes; on turns it back
+aamio poke clock untrusted    # a machine whose date is wrong: the local network counts from arrival
 ```
 
 `--to` takes the recipient's exact hash prefix, or the name of a partner in
@@ -394,6 +395,16 @@ while its aamio runs, as `aamio serve`, `aamio read --wait` or `aamio listen`.
 A step the other machine did not take goes again at the next `poke pair`, and
 once both owners have said the six digits, each is the other's partner, bound
 to aamio-lan where the other is reached.
+
+On a machine whose date is wrong, `aamio poke clock untrusted` says so. A poke
+heard on the local network then lives its time from when it came, and a card
+heard there is shown and may be knocked on whatever this clock says of its end:
+the machine that made the card checks the poke against its own clock. The card a
+poke knocks on was made here, by this clock, and still has to be good by it. A
+poke sent from such a machine carries its time, so a machine that trusts its own
+clock takes it only when the two clocks agree: say it on both, or set the clock.
+`aamio poke clock trusted` takes it back, and `aamio poke clock` says which it
+is. It is kept in the home, in `pokes.json`.
 
 `aamio poke pair ID` makes a contact a partner, when both owners want it:
 `aamio_poke_pair` over MCP. ID is the contact's id, the poke the two met over.

@@ -22,6 +22,10 @@ not what moved in the source.
   goes again only when none is still with the carrier, and goes once more at once when the other side did not store it,
   as after its aamio started again. Both become partners bound to aamio-lan, the one knocked on to where the poke came
   from. A step reaches the other side only while its aamio runs.
+- A machine whose clock cannot be trusted: `poke clock untrusted` measures a poke heard on the local network from when
+  it came, leaves the end of a card heard or knocked on there to the machine that made it, and says so to an add-on as
+  `clock` in what a request says of aamio. The card a poke knocks on still has to be good by this clock, which made it.
+  `poke clock trusted` takes it back, and `poke clock` says which it is.
 - A step of a pairing that came over aamio-lan is handed over as what it was, `taken` and `note`, as one over the
   service is: the copy that was handed over still held the step as it came.
 - Pairing: `poke pair ID` (`aamio_poke_pair` over MCP) makes a contact a partner when both owners want it. Called alone

@@ -119,9 +119,9 @@ echo "pokes\n";
     $check($known['from'] === 'partner' && $known['partner'] === 'sender' && $known['text'] === 'Can we talk?' && !isset($known['note']) && $known['contact']->sender->name === 'sender',
         'a poke from a partner shows its words, and the name the address book gives its key');
     $kept = $onDisk($homeReceiver, 'pokes.json');
-    $check(array_keys($kept) === ['listen', 'doors', 'places', 'cursor', 'read_again', 'pokes', 'told'] && array_keys($kept['pokes']) === [$posted['post']['id']] && $kept['cursor'] > 0 && $kept['read_again'] === false
+    $check(array_keys($kept) === ['listen', 'clock', 'doors', 'places', 'cursor', 'read_again', 'pokes', 'told'] && array_keys($kept['pokes']) === [$posted['post']['id']] && $kept['cursor'] > 0 && $kept['read_again'] === false
         && array_keys($kept['pokes'][$posted['post']['id']]) === ['id', 'key', 'places', 'origins', 'w', 'expire_at', 'title', 'text', 'tags', 'came'] && $kept['told'] === [$posted['post']['id']],
-        'pokes.json holds the seven fields and each poke with the ten the other two runtimes keep, in their order');
+        'pokes.json holds the eight fields and each poke with the ten the other two runtimes keep, in their order');
 
     // ------------------------------------------------------------------------------------------ doors and listening
     $receiver->scopeNew('knock');

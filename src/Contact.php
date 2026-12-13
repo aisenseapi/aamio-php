@@ -548,7 +548,7 @@ final class Contact
      *
      * @return array{address: string, key: string, hash_prefix: string, tag: string, via: list<string>, name: ?string, expires_at: ?int}
      */
-    public static function cardKnock(mixed $card, mixed $proof, int|float $now, string $ownKey): array
+    public static function cardKnock(mixed $card, mixed $proof, int|float|null $now, string $ownKey): array
     {
         $status = Cards::check($card, $proof, $now);
         if ($status !== 'verified') {

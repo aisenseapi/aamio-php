@@ -206,6 +206,37 @@ echo "discovery: the process\n";
     $check(isset($before['knock']) && str_contains($before['note'], 'It is good until') && !str_contains($before['note'], 'ended') && $wrongs === [],
         'a card heard after its end is shown without a way to knock on it', implode(', ', $wrongs));
 
+    // A core whose owner does not trust its clock says so, and the end of a card heard is left to the machine that made it,
+    // which checks a poke sent with it (step 4d of first contact).
+    $untrusted = $knocks + ['clock' => 'untrusted'];
+    $wrongs = [];
+    foreach ([$expires - 1, $expires, $expires + 121, $expires + 10 ** 6] as $at) {
+        $cards = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $untrusted), $cardNet, $at)['result']['cards'];
+        $item = $cards[0] ?? ['note' => ''];
+        if (count($cards) !== 1 || !isset($item['knock']) || !str_contains($item['note'], 'not trusted') || str_contains($item['note'], 'good until') || str_contains($item['note'], 'It has ended')) {
+            $wrongs[] = (string) $at;
+        }
+    }
+    $passed = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $knocks), $cardNet, $expires + 121)['result'];
+    $check($wrongs === [] && $passed['cards'] === [] && $passed['ignored_reasons'] === ['card_expired' => 1],
+        'a card heard by a machine whose clock is not trusted is shown and offered whatever its end, and passed over long after it by one whose clock is', implode(', ', $wrongs) . ' ' . json_encode($passed));
+
+    // Through the board the end of a card is judged by this clock, so the advice for a card shown whatever its end goes over
+    // the local network, where the machine that made the card judges it. Over MCP a poke goes through the board.
+    $placeKeys = \Aamio\Keys::fromSeedHex(str_repeat('40', 32));
+    $placed = \Aamio\Cards::text('k7rq2m4xw5tbz3yd6ena', $placeKeys->public, $now + 600, 'field', ['lan:192.168.1.31:47476']);
+    $placedProof = \Aamio\Cards::proof($placeKeys, $placed);
+    $placedNet = $network([['192.168.1.31:51000', $datagram($placed, $placedProof)]]);
+    $heardThere = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $untrusted), $placedNet, $now + 10 ** 6)['result']['cards'][0] ?? [];
+    $heardTrusted = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $knocks), $placedNet, $now)['result']['cards'][0] ?? [];
+    $heardTool = $run($request('tool', 'aamio_addon_discovery_listen', ['bind' => '192.168.1.20'], $untrusted), $placedNet, $now + 10 ** 6)['result']['cards'][0] ?? [];
+    $heardPlain = $run($request('command', 'listen', ['bind' => '192.168.1.20'], $untrusted), $cardNet, $now)['result']['cards'][0] ?? [];
+    $check(str_starts_with($heardThere['knock'] ?? '', 'aamio poke send --card "' . $placed . '" --proof ' . $placedProof . ' --over lan knocks on whoever made the card, on the local network')
+        && str_starts_with($heardTrusted['knock'] ?? '', 'aamio poke send --card "' . $placed . '" --proof ' . $placedProof . ' knocks')
+        && str_starts_with($heardTool['knock'] ?? '', 'aamio_poke_send') && !str_contains($heardTool['knock'] ?? '', '--over lan')
+        && isset($heardPlain['knock']) && !str_contains($heardPlain['knock'], '--over lan'),
+        'on a machine whose clock is not trusted the advice knocks over the local network where the card names a place, and nowhere else', json_encode([$heardThere['knock'] ?? null, $heardTrusted['knock'] ?? null, $heardTool['knock'] ?? null, $heardPlain['knock'] ?? null]));
+
     $wrongs = [];
     foreach ([['announce', ['card' => $signed['card'], 'proof' => $signed['proof'], 'to' => '192.168.1.31']], ['knock', ['knock' => $knock, 'to' => '192.168.1.31']]] as [$call, $arguments]) {
         foreach ([[0, 'not_sent'], [2, 'partial_send']] as [$went, $reason]) {

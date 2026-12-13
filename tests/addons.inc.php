@@ -668,6 +668,18 @@ if (!class_exists(InstalledVersions::class, false)) {
     [$code, $out] = $cli(['addon', 'demo2', 'local', 'somewhere']);
     $got = json_decode($out, true) ?? [];
     $check($code === 0 && array_key_exists('state_dir', $got) && $got['state_dir'] === null && ($got['arguments'] ?? null) === ['path' => 'somewhere'], 'a command that needs no home runs in the process too, with no directory');
+    // The owner says this machine's clock is not trusted: every call says so, also one that runs with no home (step 4d).
+    [$clockCode] = $cli(['poke', 'clock', 'untrusted']);
+    $told = [];
+    foreach ([['local', 'somewhere'], ['where']] as $words) {
+        [$code, $out] = $cli(array_merge(['addon', 'demo2'], $words));
+        $told[] = [$code, json_decode($out, true)['aamio'] ?? null];
+    }
+    [$backCode] = $cli(['poke', 'clock', 'trusted']);
+    [$code, $out] = $cli(['addon', 'demo2', 'local', 'somewhere']);
+    $core = ['version' => \Aamio\Http::VERSION, 'runtime' => 'php', 'contact' => 1];
+    $check($clockCode === 0 && $told === [[0, $core + ['clock' => 'untrusted']], [0, $core + ['clock' => 'untrusted']]] && $backCode === 0 && $code === 0 && (json_decode($out, true)['aamio'] ?? null) === $core,
+        "every call says when the owner does not trust this machine's clock, also one that needs no home, and nothing when it is trusted", json_encode([$clockCode, $told, $backCode, $out]));
 
     // The installed manifest with a deadline of seconds from the next call on, read again as the core reads it: only the
     // call that is meant to reach its deadline gets a short one.

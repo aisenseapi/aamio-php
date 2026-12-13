@@ -36,7 +36,8 @@ declare(strict_types=1);
  *   (a key given to scope add stays in the shell history, so scope share from runtime to runtime is better)
  *   scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA] [--once]   (the signed card of a scope made here, and its proof)
  *   (scope card: --name is a name the readers may keep the scope under, --valid-for how many seconds the signed card is good, 60 to 86400, 3600 if left out, and --via the media you prefer answers over, alone and in order, separated by commas, as lan,internet: where you are reached on each comes from this machine's transports)
- *   poke list | poke show ID | poke watch | poke door SCOPE [--off] | poke listen on|off
+ *   poke list | poke show ID | poke watch | poke door SCOPE [--off] | poke listen on|off | poke clock [trusted|untrusted]
+ *   (poke clock: untrusted, on a machine whose date is wrong, measures a poke heard on the local network from when it came, and leaves the end of a card heard there to the machine that made it; left out, it says which it is)
  *   poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--card CARD --proof PROOF [--over lan]] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
  *   poke hear --bind IP [--broadcast IP/PREFIX] [--port PORT] [--seconds N]
  *   (--over lan sends the poke as a datagram on the local network to the place the card names there, with
@@ -299,6 +300,7 @@ if ($command !== 'addon') {
         'poke watch' => [[], 0, [], []],
         'poke door' => [['scope'], 0, [], ['off']],
         'poke listen' => [['state'], 0, [], []],
+        'poke clock' => [['state'], 1, [], []],
         'poke send' => [[], 0, ['to', 'scope', 'door', 'card', 'proof', 'title', 'text', 'ttl', 'lang', 'over'], []],
         'poke hear' => [[], 0, ['bind', 'broadcast', 'port', 'seconds'], []],
         'poke answer' => [['id'], 0, ['text'], []],
@@ -489,6 +491,11 @@ if ($command !== 'addon') {
         case 'poke listen':
             if (!in_array($given[0], ['on', 'off'], true)) {
                 fail('poke listen takes on or off.', 2);
+            }
+            break;
+        case 'poke clock':
+            if (isset($given[0]) && !in_array($given[0], ['trusted', 'untrusted'], true)) {
+                fail('poke clock takes trusted or untrusted, or nothing to say which it is.', 2);
             }
             break;
         case 'poke send':
@@ -784,6 +791,9 @@ try {
                     break;
                 case 'listen':
                     out($runtime->pokeListen($args[2] === 'on'));
+                    break;
+                case 'clock':
+                    out($runtime->pokeClock(isset($args[2]) ? (string) $args[2] : null));
                     break;
                 case 'send':
                     // An hour unless less is asked for, as aamio-python's command line gives it.

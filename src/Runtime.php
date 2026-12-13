@@ -2894,6 +2894,24 @@ final class Runtime
     }
 
     /**
+     * Whether this machine's clock is trusted, or, given trusted or untrusted, its owner saying so (step 4d of first
+     * contact): on a machine whose clock is not, what comes over the local network is measured from when it came.
+     *
+     * @return array{clock: string, note: string}
+     */
+    public function pokeClock(?string $state = null): array
+    {
+        if ($state === null) {
+            return Pokes::clockSaid($this->pokes()->clockTrusted());
+        }
+        if ($state !== 'trusted' && $state !== 'untrusted') {
+            throw new CodedInvalidArgument('invalid_clock', 'the clock is trusted or untrusted');
+        }
+
+        return $this->pokes()->setClock($state === 'trusted');
+    }
+
+    /**
      * The pokes nobody was told of yet, each once, for a read to carry. A fault is said, and never breaks the read.
      *
      * A read asks the board nothing for them, unless $listening: a server has nothing in the background here that
@@ -2963,7 +2981,10 @@ final class Runtime
             if ($to !== null || $scope !== null || $door !== null) {
                 throw new CodedInvalidArgument('invalid_poke', 'a poke sent with a card goes through the door on the card: give card and proof alone, with no to, scope or door');
             }
-            $knock = Contact::cardKnock($card, $proof, time(), $this->keys->public);
+            // On a machine whose clock its owner does not trust, the end of a card a poke goes to on the local network is
+            // left to the machine that made it, which checks the poke against its own clock (step 4d of first contact).
+            $judged = $over !== 'lan' || $this->pokes()->clockTrusted();
+            $knock = Contact::cardKnock($card, $proof, $judged ? time() : null, $this->keys->public);
             $full = $this->contactsFull('Nothing was posted: a poke sent with a card is sent to be in contact.');
             if ($full !== null) {
                 throw new CodedRuntime('contacts_full', $full);
@@ -3123,10 +3144,12 @@ final class Runtime
                 . ' start per minute here, so nothing was done. Try again shortly');
         }
         try {
-            $said = $this->discoveryRun !== null ? ($this->discoveryRun)($manifest, $name, $arguments)
+            // The add-on is told whether this machine's clock is trusted: it judges the end of a card it hears only when it is.
+            $untrusted = !$this->pokes()->clockTrusted();
+            $said = $this->discoveryRun !== null ? ($this->discoveryRun)($manifest, $name, $arguments, $untrusted)
                 : AddonProcess::run($manifest, 'command', $name, $arguments, null, null, null, function (string $text): void {
                     $this->logged('discovery: ' . trim($text));
-                });
+                }, clockUntrusted: $untrusted);
         } finally {
             AddonProcess::giveBack($manifest->name);
         }
@@ -3199,7 +3222,8 @@ final class Runtime
             'post' => ['id' => $made['id'], 'over' => 'lan', 'to' => $sent['to'] ?? null, 'made_at' => $made['made_at'], 'expire_at' => $made['expire_at']],
             'poke' => [
                 'card' => ['address' => $knock['address'], 'key' => $knock['key'], 'hash_prefix' => $knock['hash_prefix'], 'name' => $knock['name'], 'via' => $knock['via']], 'over' => 'lan', 'reach' => $reach,
-                'note' => "A contact invitation on the local network. Whoever made the card hears it with aamio poke hear and may answer once, over the local network; the answer comes to this home's transport there, and read shows it.",
+                'note' => "A contact invitation on the local network. Whoever made the card hears it with aamio poke hear and may answer once, over the local network; the answer comes to this home's transport there, and read shows it."
+                    . ($this->pokes()->clockTrusted() ? '' : " This machine's clock is not trusted, and the poke carries its time: a machine that trusts its own clock takes it only when the two agree."),
             ],
             'contact' => $held,
         ];
@@ -3207,12 +3231,13 @@ final class Runtime
 
     /**
      * The door a knock heard here is for, [name, address], or NotAKnock with why not: its card is one this home made, for
-     * a scope that is a door here, and the knock is good now and was made while the card was.
+     * a scope that is a door here, and the knock is good now and was made while the card was. On a machine whose clock is not
+     * trusted, the time the knock carries is not judged, and the card, made here by this clock, must not have ended by it.
      *
      * @param array<string, mixed> $made
      * @return array{0: string, 1: string}
      */
-    private function knockDoor(array $made, int $now): array
+    private function knockDoor(array $made, int $now, bool $trusted = true): array
     {
         try {
             $found = Cards::read($made['card']);
@@ -3234,6 +3259,13 @@ final class Runtime
         }
         if ($made['key'] === $this->keys->public) {
             throw new NotAKnock('own_knock');
+        }
+        if (!$trusted) {
+            if (($found['expires_at'] ?? null) !== null && $now >= $found['expires_at']) {
+                throw new NotAKnock('card_expired');
+            }
+
+            return [(string) $entry['name'], (string) $entry['address']];
         }
         if ($made['expire_at'] <= $now) {
             throw new NotAKnock('knock_expired');
@@ -3266,6 +3298,7 @@ final class Runtime
         }
         $result = $this->discoveryCall('listen', $arguments);
         $now = time();
+        $trusted = $this->pokes()->clockTrusted();
         $knocks = is_array($result['knocks'] ?? null) ? $result['knocks'] : [];
         $kept = [];
         $refused = [];
@@ -3273,10 +3306,14 @@ final class Runtime
             $text = is_array($one) && is_string($one['knock'] ?? null) ? $one['knock'] : '';
             try {
                 $made = Knock::read($text);
-                [$door, $address] = $this->knockDoor($made, $now);
+                [$door, $address] = $this->knockDoor($made, $now, $trusted);
             } catch (NotAKnock $why) {
                 $refused[$why->reason] = ($refused[$why->reason] ?? 0) + 1;
                 continue;
+            }
+            if (!$trusted) {
+                // Its time from when it came: the time it carries is the sender's clock, judged by none here.
+                $made['expire_at'] = $now + $made['ttl'];
             }
             if ($this->pokes()->takeKnock($made, $door, $address, $now)) {
                 $kept[] = $made['id'];
@@ -3294,8 +3331,10 @@ final class Runtime
             $said['cards'] = $result['cards'];
         }
         $said['note'] = $shown !== []
-            ? count($shown) . ' new poke' . (count($shown) === 1 ? '' : 's') . ' kept, each checked here: its signature, the card it knocks on and its time. aamio poke show ID shows one, '
-                . 'and aamio poke answer ID --text TEXT answers it once, over the local network.'
+            ? count($shown) . ' new poke' . (count($shown) === 1 ? '' : 's') . ' kept, '
+                . ($trusted ? 'each checked here: its signature, the card it knocks on and its time. '
+                    : "each checked here: its signature and the card it knocks on, and its time counted from when it came, since this machine's clock is not trusted. ")
+                . 'aamio poke show ID shows one, and aamio poke answer ID --text TEXT answers it once, over the local network.'
             : "No new poke for this home was heard. Whoever knocks sends to this machine's address on port " . $arguments['port'] . ' with aamio poke send --card --over lan.';
 
         return $said;

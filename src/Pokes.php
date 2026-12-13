@@ -233,6 +233,9 @@ final class Pokes
 
         return (object) [
             'listen' => ($raw->listen ?? null) !== false,
+            // Whether this machine's clock is trusted, as its owner says with aamio poke clock: what comes over the local
+            // network to a machine whose clock is not is measured from when it came (step 4d of first contact).
+            'clock' => ($raw->clock ?? null) === 'untrusted' ? 'untrusted' : 'trusted',
             'doors' => Contact::isList($raw->doors ?? null) ? array_values(array_filter($raw->doors, 'is_string')) : [],
             'places' => is_string($raw->places ?? null) ? $raw->places : '',
             'cursor' => is_int($cursor) && $cursor >= 0 ? $cursor : 0,
@@ -283,6 +286,58 @@ final class Pokes
         return $on
             ? ['listening' => true, 'note' => 'serve listens for pokes from its next start.']
             : ['listening' => false, 'note' => 'serve no longer listens for pokes from its next start. aamio poke list and aamio_pokes still read them when asked.'];
+    }
+
+    /** Whether this machine's clock is trusted: yes unless its owner said with aamio poke clock untrusted that it is not. */
+    public function clockTrusted(): bool
+    {
+        return $this->state()->clock !== 'untrusted';
+    }
+
+    /** @return array{clock: string, note: string} */
+    public function setClock(bool $trusted): array
+    {
+        $state = $this->state();
+        $state->clock = $trusted ? 'trusted' : 'untrusted';
+        $this->save($state, time());
+
+        return self::clockSaid($trusted);
+    }
+
+    /**
+     * What aamio poke clock answers: whether this machine's clock is trusted, and what that does.
+     *
+     * @return array{clock: string, note: string}
+     */
+    public static function clockSaid(bool $trusted): array
+    {
+        if ($trusted) {
+            return ['clock' => 'trusted', 'note' => "This machine's clock is trusted: the time a poke heard on the local network was made, and the end of a card heard there, "
+                . 'are checked against it. aamio poke clock untrusted on a machine whose date is wrong, until it is set.'];
+        }
+
+        return ['clock' => 'untrusted', 'note' => "This machine's clock is not trusted: a poke heard on the local network lives its time from when it came, and a card heard "
+            . 'there is shown and may be knocked on whatever this clock says of its end, which the machine that made it checks. A poke sent from here carries this '
+            . "clock's time, so a machine that trusts its own clock takes it only when the two agree. aamio poke clock trusted when the clock is right."];
+    }
+
+    /**
+     * Whether the owner of the home in this directory said its clock is not trusted. Read without the home's lock, for an
+     * add-on's command that runs beside a running server: a file that is not there or cannot be read says nothing was said.
+     */
+    public static function clockUntrustedIn(string $home): bool
+    {
+        $path = $home . DIRECTORY_SEPARATOR . self::FILE;
+        $text = is_file($path) ? @file_get_contents($path) : false;
+        if (!is_string($text)) {
+            return false;
+        }
+        if (str_starts_with($text, chr(0xEF) . chr(0xBB) . chr(0xBF))) {
+            $text = substr($text, 3);
+        }
+        $raw = json_decode($text);
+
+        return $raw instanceof \stdClass && ($raw->clock ?? null) === 'untrusted';
     }
 
     public function setDoor(string $name, bool $on): array

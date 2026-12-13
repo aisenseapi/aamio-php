@@ -337,6 +337,80 @@ echo "a poke on the local network\n";
         (new \ReflectionMethod(Runtime::class, 'contactHold'))->invoke($d, str_repeat('s', 32), 'answerer', '', ['key' => $c->keys->public, 'lan' => 'lan:127.0.0.1:' . $portA]);
         $pk = Codec::unb64url($c->keys->public);
         $check(($service->routeOf($pk)['contact'] ?? null) === true && $service->profileFor($pk)['mode'] === 'sealed', 'a contact is sealed whatever a profile here of that name says');
+
+        // ------------------------------------------------------------------ a machine whose clock is not trusted (step 4d)
+        // With aamio poke clock untrusted, the time a poke carries is the sender's clock and judged by none here, so the poke
+        // lives its time from when it came. The card it knocks on was made here, by this clock, and must not have ended by it.
+        $codeOf = static function (callable $act): ?string {
+            try {
+                $act();
+
+                return null;
+            } catch (\Aamio\Coded $error) {
+                return $error->errorCode();
+            }
+        };
+        $now = time();
+        $clockMade = static fn (int $at, string $on): string => Knock::make($c->keys, $on, 'lan:127.0.0.1:' . $portA, 'Hei', 'Klokke', $at, 600);
+        $clockTexts = [$clockMade($now - 4000, $dCard['card']), $clockMade($now + 3600, $dCard['card'])];
+        $toldClock = [];
+        $d->discoveryRun = static function (mixed $manifest, string $name, array $arguments, bool $untrusted = false) use (&$clockTexts, &$toldClock): array {
+            $toldClock[] = [$name, $untrusted];
+
+            return ['result' => ['status' => 'heard', 'cards' => [], 'knocks' => array_map(static fn (string $text): array => ['knock' => $text, 'heard_from' => ['127.0.0.1:1']], $clockTexts),
+                'bound' => ['127.0.0.1:1'], 'seconds' => 1], 'exit_code' => 0, 'is_error' => false];
+        };
+        $judged = (array) $d->pokeHear('127.0.0.1')['refused'];
+        ksort($judged);
+        $shownBefore = $d->pokeClock()['clock'];
+        $set = $d->pokeClock('untrusted');
+        $wrongClock = $codeOf(static fn () => $d->pokeClock('sometimes'));
+        $counted = $d->pokeHear('127.0.0.1');
+        $after = time();
+        $file = json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'pokes.json'), true);
+        $lives = array_map(static fn (\stdClass $one): ?int => $file['pokes'][$one->id]['expire_at'] ?? null, $counted['pokes']);
+        $livesRight = count($lives) === 2 && min($lives) >= $now + 600 && max($lives) <= $after + 600;
+        // Every write of pokes.json keeps what the owner said.
+        $d->pokeListen(false);
+        $kept = json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'pokes.json'), true)['clock'] ?? null;
+        $d->pokeListen(true);
+        $readBack = $d->pokeClock()['clock'];
+        // The same scope's card, made by this clock with an end that has passed: no poke comes through it, whatever it says.
+        $hall = \Aamio\Cards::read($dCard['card']);
+        $ended = \Aamio\Cards::text($hall['address'], $d->keys->public, time() - 5, $hall['name'], $hall['via'] ?? null);
+        $clockTexts = [$clockMade(time() - 30, $ended)];
+        $endedRefused = (array) $d->pokeHear('127.0.0.1')['refused'];
+        $d->pokeClock('trusted');
+        $clockTexts = [$clockMade($now - 4000, $dCard['card']), $clockMade($now + 3600, $dCard['card'])];
+        $again = (array) $d->pokeHear('127.0.0.1')['refused'];
+        ksort($again);
+        $check($judged === ['knock_ahead' => 1, 'knock_expired' => 1] && $shownBefore === 'trusted' && $set['clock'] === 'untrusted' && str_contains($set['note'], 'from when it came')
+            && $wrongClock === 'invalid_clock' && (array) $counted['refused'] === [] && count($counted['pokes']) === 2 && str_contains($counted['note'], "since this machine's clock is not trusted")
+            && $livesRight && $kept === 'untrusted' && $readBack === 'untrusted' && $endedRefused === ['card_expired' => 1] && $again === ['knock_ahead' => 1, 'knock_expired' => 1]
+            && $toldClock === [['listen', false], ['listen', true], ['listen', true], ['listen', false]],
+            'a machine whose clock is not trusted counts a poke from when it came, keeps saying so in pokes.json, takes none through a card ended by its clock, and tells the add-on',
+            json_encode([$judged, $shownBefore, $set, $wrongClock, $counted['refused'], count($counted['pokes']), $lives, $now, $after, $kept, $readBack, $endedRefused, $again, $toldClock]));
+
+        // The machine that made the card judges its end by its own clock, so one whose owner does not trust its clock leaves
+        // it to that machine on the local network. Through the board the card is judged here as before.
+        $sentCalls = [];
+        $c->discoveryRun = static function (mixed $manifest, string $name, array $arguments) use (&$sentCalls, $portB): array {
+            $sentCalls[] = $name;
+
+            return ['result' => ['status' => 'sent', 'to' => '127.0.0.1:' . $portB, 'datagrams' => 3], 'exit_code' => 0, 'is_error' => false];
+        };
+        $endedProof = \Aamio\Cards::proof($d->keys, $ended);
+        $lanTrusted = $codeOf(static fn () => $c->pokeSend(null, null, null, null, 'Hei', 3600, null, $ended, $endedProof, 'lan'));
+        $callsTrusted = $sentCalls;
+        $c->pokeClock('untrusted');
+        $boardUntrusted = $codeOf(static fn () => $c->pokeSend(null, null, null, null, 'Hei', 3600, null, $ended, $endedProof));
+        $callsBoard = $sentCalls;
+        $sentLan = $c->pokeSend(null, null, null, null, 'Hei', 3600, null, $ended, $endedProof, 'lan');
+        $c->pokeClock('trusted');
+        $check($lanTrusted === 'card_expired' && $callsTrusted === [] && $boardUntrusted === 'card_expired' && $callsBoard === [] && $sentCalls === ['knock']
+            && ($sentLan['post']['over'] ?? null) === 'lan' && str_contains($sentLan['poke']['note'] ?? '', 'clock is not trusted'),
+            'a card ended by this clock is knocked on over the local network only when the clock is not trusted, and through the board it is judged here',
+            json_encode([$lanTrusted, $callsTrusted, $boardUntrusted, $callsBoard, $sentCalls, $sentLan['post'] ?? null]));
         $c->close();
         $d->close();
 
@@ -344,6 +418,13 @@ echo "a poke on the local network\n";
         [$code, $said] = $finish($start(['poke', 'hear'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
         [$sendCode, $sendSaid] = $finish($start(['poke', 'send', '--to', 'a1b2c3d4', '--over', 'lan'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
         $check($code === 2 && $sendCode === 1 && ($sendSaid['error_code'] ?? null) === 'invalid_poke', 'on the command line: poke hear takes --bind, and --over lan goes with a card', json_encode($sendSaid));
+        [$clockCode, $clockSaid] = $finish($start(['poke', 'clock'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
+        [$setCode, $setSaid] = $finish($start(['poke', 'clock', 'untrusted'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
+        [$readCode, $readSaid] = $finish($start(['poke', 'clock'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
+        [$wrongCode] = $finish($start(['poke', 'clock', 'sometimes'], $pRoot . DIRECTORY_SEPARATOR . 'e', $portA));
+        $check($clockCode === 0 && ($clockSaid['clock'] ?? null) === 'trusted' && $setCode === 0 && ($setSaid['clock'] ?? null) === 'untrusted' && str_contains($setSaid['note'] ?? '', 'from when it came')
+            && $readCode === 0 && ($readSaid['clock'] ?? null) === 'untrusted' && $wrongCode === 2,
+            "on the command line: poke clock says whether this machine's clock is trusted, and its owner says so", json_encode([$clockCode, $clockSaid, $setCode, $setSaid, $readCode, $readSaid, $wrongCode]));
     } finally {
         foreach ($opened as $runtime) {
             $runtime->close();

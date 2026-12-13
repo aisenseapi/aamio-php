@@ -157,12 +157,12 @@ echo "pokes: the shared vectors\n";
     $check(Pokes::consider($kept, $post, [0], $case->where, $case->now, $case->own->key, $case->own->hash) === false && get_object_vars($kept) === [],
         'a post whose id starts with a zero byte, which no member of an object here can be called, is no poke');
 
-    // pokes.json as it is read: a value of the wrong shape is read as not there, and the seven fields come in their order.
+    // pokes.json as it is read: a value of the wrong shape is read as not there, and the eight fields come in their order.
     $empty = Pokes::stateOf(null);
-    $check($json($empty) === '{"listen":true,"doors":[],"places":"","cursor":0,"read_again":false,"pokes":{},"told":[]}', 'a home with no pokes.json has the seven fields, with nothing kept');
-    $odd = json_decode('{"listen":0,"doors":{"a":1},"places":7,"cursor":-1,"read_again":"yes","pokes":[{"expire_at":1,"key":"k"}],"told":"x"}', false);
+    $check($json($empty) === '{"listen":true,"clock":"trusted","doors":[],"places":"","cursor":0,"read_again":false,"pokes":{},"told":[]}', 'a home with no pokes.json has the eight fields, with nothing kept');
+    $odd = json_decode('{"listen":0,"clock":"Untrusted","doors":{"a":1},"places":7,"cursor":-1,"read_again":"yes","pokes":[{"expire_at":1,"key":"k"}],"told":"x"}', false);
     $check($json(Pokes::stateOf($odd)) === $json($empty), 'and a file whose values are of the wrong shape is read as that home');
-    $held = json_decode('{"listen":false,"doors":["knock",5,"side"],"places":"abc","cursor":41,"read_again":true,"pokes":{"p1":{"id":"p1","key":"k","expire_at":99},"p2":{"key":"k","expire_at":"soon"},"p3":[1],"7":{"key":"k","expire_at":5}},"told":["p1",null,"7"]}', false);
-    $check($json(Pokes::stateOf($held)) === '{"listen":false,"doors":["knock","side"],"places":"abc","cursor":41,"read_again":true,"pokes":{"p1":{"id":"p1","key":"k","expire_at":99},"7":{"key":"k","expire_at":5}},"told":["p1","7"]}',
+    $held = json_decode('{"listen":false,"clock":"untrusted","doors":["knock",5,"side"],"places":"abc","cursor":41,"read_again":true,"pokes":{"p1":{"id":"p1","key":"k","expire_at":99},"p2":{"key":"k","expire_at":"soon"},"p3":[1],"7":{"key":"k","expire_at":5}},"told":["p1",null,"7"]}', false);
+    $check($json(Pokes::stateOf($held)) === '{"listen":false,"clock":"untrusted","doors":["knock","side"],"places":"abc","cursor":41,"read_again":true,"pokes":{"p1":{"id":"p1","key":"k","expire_at":99},"7":{"key":"k","expire_at":5}},"told":["p1","7"]}',
         'what is kept is kept as it is, and what is no poke, no door and no id is left out');
 })();

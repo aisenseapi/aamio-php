@@ -288,7 +288,7 @@ final class Cards
      * What a card and the proof beside it are in format 1, the first that applies: invalid_card, unverified when $proof is
      * null, invalid_proof, expired when $now is at or past t, or verified. Verified says that whoever holds the key on the card made this card. It does not say whose key that is.
      */
-    public static function check(mixed $text, mixed $proof, int|float $now): string
+    public static function check(mixed $text, mixed $proof, int|float|null $now): string
     {
         if (!is_string($text) || strlen($text) > self::MAX_BYTES || preg_match(self::PRINTABLE, $text) !== 1) {
             return 'invalid_card';
@@ -304,7 +304,8 @@ final class Cards
         if (self::signature($text, $proof) !== 'verified') {
             return 'invalid_proof';
         }
-        if ($found['expires_at'] !== null && $now >= $found['expires_at']) {
+        // now null leaves the end unjudged: a machine whose clock is not trusted leaves it to the machine that made the card.
+        if ($now !== null && $found['expires_at'] !== null && $now >= $found['expires_at']) {
             return 'expired';
         }
 

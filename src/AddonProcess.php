@@ -466,7 +466,8 @@ final class AddonProcess
      * @param list<array{transport: string, medium: string}>|null $media which transports this machine has, for a call that needs it
      * @return array<string, mixed>
      */
-    public static function run(AddonManifest $manifest, string $kind, string $name, array $arguments, ?array $subject = null, ?string $ownKey = null, ?string $stateDir = null, ?callable $stderr = null, ?int $deadline = null, bool $declared = true, ?array $here = null, ?array $media = null): array
+    public static function run(AddonManifest $manifest, string $kind, string $name, array $arguments, ?array $subject = null, ?string $ownKey = null, ?string $stateDir = null, ?callable $stderr = null, ?int $deadline = null, bool $declared = true, ?array $here = null, ?array $media = null,
+        bool $clockUntrusted = false): array
     {
         $deadline ??= $manifest->deadline;
         $request = [
@@ -483,7 +484,9 @@ final class AddonProcess
             // contact says what this core does with a card: 1 from the version that knocks on a signed one (aamio poke send
             // --card) and pairs a contact (aamio poke pair). An add-on that reads cards names those two only to a core that
             // says it, so its advice never names a command the core beside it does not have.
-            'aamio' => ['version' => Http::VERSION, 'runtime' => 'php', 'contact' => self::CONTACT_MODEL],
+            // clock is there only when the owner said with aamio poke clock untrusted that this machine's clock is not to be
+            // trusted: an add-on then leaves the end of a card it hears on the local network to the machine that made it.
+            'aamio' => ['version' => Http::VERSION, 'runtime' => 'php', 'contact' => self::CONTACT_MODEL] + ($clockUntrusted ? ['clock' => 'untrusted'] : []),
         ];
         $script = $manifest->dir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $manifest->script);
         $stop = 'Reinstall it, or aamio addon disable ' . $manifest->name . ' to go on without it.';
@@ -918,9 +921,10 @@ final class AddonProcess
             return 5;
         }
         try {
+            // Read from the file, without the home's lock, also for a command that runs with no runtime, beside a running server.
             $answer = self::run($manifest, 'command', $name, $arguments, $subject, $ownKey, $directory, static function (string $text): void {
                 fwrite(STDERR, $text);
-            }, here: $here, media: $media);
+            }, here: $here, media: $media, clockUntrusted: Pokes::clockUntrustedIn($runtime !== null ? $runtime->home : Addons::home()));
         } finally {
             self::giveBack($manifest->name);
         }
@@ -1036,7 +1040,7 @@ final class AddonProcess
             return McpServer::resultOf(self::refusal(new AddonRefused($busy, 'At most ' . self::MAX_AT_ONCE . ' calls of the add-on ' . $manifest->name . ' run at once and ' . self::MAX_PER_WINDOW . ' start per minute here. Nothing was done. Try again shortly.', 'unreachable'), $host), true);
         }
         try {
-            $answer = self::run($manifest, 'tool', $name, $arguments, $subject, $ownKey, $directory, here: $here, media: $media);
+            $answer = self::run($manifest, 'tool', $name, $arguments, $subject, $ownKey, $directory, here: $here, media: $media, clockUntrusted: Pokes::clockUntrustedIn($runtime->home));
         } finally {
             self::giveBack($manifest->name);
         }
