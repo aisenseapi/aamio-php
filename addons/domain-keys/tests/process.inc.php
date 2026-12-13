@@ -250,10 +250,29 @@ const DOMAIN_SITE = 'leverandor.example';
 
     [$home, $bobKey] = $homeWithPartner();
     $host = 'no-such-host-aamio-test.invalid';
-    $cli(['addon', 'domain', 'allow', $host], $home);
-    [$code, $out] = $cli(['addon', 'domain', 'check', $host, '--partner', 'bob'], $home);
+    [$allowCode] = $cli(['addon', 'domain', 'allow', $host], $home);
+    $beganNs = hrtime(true);
+    [$code, $out, $checkErr] = $cli(['addon', 'domain', 'check', $host, '--partner', 'bob'], $home);
+    $elapsedMs = (int) round((hrtime(true) - $beganNs) / 1e6);
     $said = json_decode($out, true) ?? [];
-    $check($code === 5 && ($said['status'] ?? null) === 'unreachable' && ($said['reason'] ?? null) === 'dns' && ($said['key'] ?? null) === $bobKey && ($said['partner'] ?? null) === 'bob' && ($said['statement'] ?? null) === Policy::STATEMENTS['unreachable'] && is_dir($home . '/addons/domain'), 'a check through the core reaches the process and comes back, the name unresolved');
+    $jsonError = json_last_error();
+    // Record which condition failed without logging the key, partner, paths or raw process output.
+    $matches = [
+        'exit' => $code === 5,
+        'status' => ($said['status'] ?? null) === 'unreachable',
+        'reason' => ($said['reason'] ?? null) === 'dns',
+        'key' => ($said['key'] ?? null) === $bobKey,
+        'partner' => ($said['partner'] ?? null) === 'bob',
+        'statement' => ($said['statement'] ?? null) === Policy::STATEMENTS['unreachable'],
+        'directory' => is_dir($home . '/addons/domain'),
+    ];
+    $status = $said['status'] ?? null;
+    $reason = $said['reason'] ?? null;
+    $known = ['dns', 'dns_unavailable', 'timeout', 'addon_timeout', 'addon_failed', 'host_not_allowed', 'target_not_public', 'tls', 'connect'];
+    $check(!in_array(false, $matches, true), 'a check through the core reaches the process and comes back, the name unresolved',
+        json_encode(['allow_exit' => $allowCode, 'exit' => $code, 'status' => in_array($status, array_keys(Policy::EXIT_CODES), true) ? $status : null,
+            'reason' => in_array($reason, $known, true) ? $reason : null,
+            'failed' => array_keys($matches, false, true), 'json_error' => $jsonError, 'stderr_bytes' => strlen($checkErr), 'elapsed_ms' => $elapsedMs], JSON_THROW_ON_ERROR));
     putenv('AAMIO_DOMAIN_DENY=not a network');
     $cli(['addon', 'domain', 'allow', DOMAIN_SITE], $home);
     [$code, $out] = $cli(['addon', 'domain', 'check', DOMAIN_SITE, '--partner', 'bob'], $home);
