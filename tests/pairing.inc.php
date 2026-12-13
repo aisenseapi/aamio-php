@@ -1295,6 +1295,84 @@ echo "pairing\n";
         && $came === ['agreed'] && $names($a) === ['kari'] && $names($b) === ['ola'],
         'a yes that reached them after one that never left is found when its id was not written back', json_encode([$went, $reached, $again['did'] ?? null, $came]));
 
+    // The first try of the yes left by a stop before its post, and the second stored at the service with its answer lost and
+    // a stop before its id was written: the first in the outbox as sending and never tried, in the same second as the second
+    // or one before it, and the pairing still naming the first. Opened again, the first was read as open beside the second,
+    // and in the same second the pairing went on with the first: the yes went a third time as a new message (a review of 13
+    // December 2026).
+    foreach ([0, 1] as $apart) {
+        $two = $toTheCode();
+        [$a, $postId, $digits] = [$two->sender, $two->postId, $two->code];
+        $a->pokePair($postId, $digits, 'kari');
+        $heard = $taken($two->receiver);
+        $fake->silent = true;
+        $first = $refusal(static fn () => $two->receiver->pokePair($postId, $digits, 'ola'));
+        $fake->silent = false;
+        $two->receiver->close();
+        $rewrite($two->receiver->home, 'outbox.json', static function (array $outbox) use ($first): array {
+            $outbox[$first->messageId] = array_diff_key(array_merge($outbox[$first->messageId], ['status' => 'stopped', 'last_status' => null]), ['ever_open' => true, 'posting' => true]);
+
+            return $outbox;
+        });
+        $b = $two->receiver = $open($two->receiver->home, $two->clock);
+        $fake->lost = true;
+        $second = $refusal(static fn () => $b->pokePair($postId));
+        $fake->lost = false;
+        $b->close();
+        $rewrite($b->home, 'outbox.json', static function (array $outbox) use ($first, $second, $apart): array {
+            $outbox[$first->messageId] = array_diff_key(array_merge($outbox[$first->messageId], ['status' => 'sending', 'attempts' => 0, 'last_status' => null,
+                'created_at' => $outbox[$second->messageId]['created_at'] - $apart]), ['ever_open' => true, 'posting' => true]);
+
+            return $outbox;
+        });
+        $rewrite($b->home, 'contacts.json', static function (array $file) use ($first): array {
+            $file['contacts'][0]['pair']['out'] = ['step' => 'yes', 'id' => $first->messageId];
+
+            return $file;
+        });
+        $b = $two->receiver = $open($b->home, $two->clock);
+        $forgot = $refusal(static fn () => $b->outboxForget($second->messageId));
+        $again = $b->pokePair($postId);
+        $came = $taken($a);
+        $check($heard === ['heard_yes'] && $first instanceof \Aamio\SendFailed && $second instanceof \Aamio\SendFailed
+            && $forgot instanceof Coded && $forgot->errorCode() === 'pair_step_open' && $yesOf($b) === [$first->messageId, $second->messageId]
+            && ($kept($b, $postId)['out']['id'] ?? null) === $second->messageId && ($again['contact']['pair']['state'] ?? null) === 'done'
+            && $came === ['agreed', 'replay'] && $names($a) === ['kari'] && $names($b) === ['ola'],
+            'a yes whose second try was stored with its answer lost goes on as that try (' . $apart . ' s apart)',
+            json_encode([$forgot instanceof Coded ? $forgot->errorCode() : null, $yesOf($b), $kept($b, $postId)['out'] ?? null, $came]));
+    }
+
+    // The yes stored at the service with its answer lost. With contacts.json unreadable for the process that forgot it, the
+    // step looked like no pairing's and went, and the next poke pair sent the yes again as a new message (a review of 13
+    // December 2026).
+    $two = $toTheCode();
+    [$a, $postId, $digits] = [$two->sender, $two->postId, $two->code];
+    $a->pokePair($postId, $digits, 'kari');
+    $heard = $taken($two->receiver);
+    $fake->lost = true;
+    $failed = $refusal(static fn () => $two->receiver->pokePair($postId, $digits, 'ola'));
+    $fake->lost = false;
+    $contactsPath = $two->receiver->home . DIRECTORY_SEPARATOR . 'contacts.json';
+    $whole = (string) file_get_contents($contactsPath);
+    $two->receiver->close();
+    file_put_contents($contactsPath, '{not json');
+    $b = $two->receiver = $open($two->receiver->home, $two->clock);
+    $unread = [];
+    foreach ([1, 2] as $attempt) {
+        $error = $refusal(static fn () => $b->outboxForget($failed->messageId));
+        $unread[] = $error instanceof Coded ? $error->errorCode() : ($error === null ? null : get_class($error));
+    }
+    $stillThere = array_key_exists($failed->messageId, $b->outbox);
+    $b->close();
+    file_put_contents($contactsPath, $whole);
+    $b = $two->receiver = $open($two->receiver->home, $two->clock);
+    $again = $b->pokePair($postId);
+    $came = $taken($a);
+    $check($heard === ['heard_yes'] && $failed instanceof \Aamio\SendFailed && $unread === ['state_unreadable', 'state_unreadable'] && $stillThere
+        && ($again['contact']['pair']['state'] ?? null) === 'done' && $yesOf($b) === [$failed->messageId] && $came === ['agreed', 'replay']
+        && $names($a) === ['kari'] && $names($b) === ['ola'],
+        'a step is not forgotten while contacts.json cannot be read', json_encode([$unread, $stillThere, $again['did'] ?? null, $came]));
+
     $two = $inContact();
     [$sender, $receiver, $postId] = [$two->sender, $two->receiver, $two->postId];
     $sender->pokePair($postId);

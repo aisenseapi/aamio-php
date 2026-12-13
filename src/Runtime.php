@@ -344,6 +344,15 @@ final class Runtime
         // Whether it reached aamio is unknown, and it stays unknown until
         // somebody looks. Retrying is a decision, not a default.
         foreach ($this->outbox as &$entry) {
+            // A step of a pairing written to the outbox and never handed to deliver, which counts the attempt and writes
+            // the entry again before the post: nothing left this machine, as the Node runtime reads it. Read as unknown, it
+            // stood open beside a later try of the same step, and the pairing could take it for the one to send again, as a
+            // new message (a review of 13 December 2026).
+            if (is_array($entry) && is_string($entry['pair_id'] ?? null) && ($entry['status'] ?? null) === 'sending' && ($entry['attempts'] ?? null) === 0
+                && empty($entry['posting']) && empty($entry['ever_open'])) {
+                $entry['status'] = 'stopped';
+                $entry['note'] = 'the process stopped after the message was written to the outbox and before it was sent, so nothing left this machine';
+            }
             if (($entry['status'] ?? null) === 'sending') {
                 $entry['status'] = 'unknown';
                 $entry['note'] = 'the process stopped while this was in flight';
@@ -3496,6 +3505,9 @@ final class Runtime
     /** The live contacts, read from contacts.json when they are first asked for. */
     private ?array $contacts = null;
 
+    /** Whether contacts.json was there and could not be read when this process read its contacts. */
+    private bool $contactsUnread = false;
+
     private static ?string $boot = null;
 
     private static bool $bootAsked = false;
@@ -3534,7 +3546,9 @@ final class Runtime
     private function contactsHeld(): array
     {
         if ($this->contacts === null) {
-            // No file the home is kept by: one that cannot be read is read as not there, and written over.
+            // No file the home is kept by: one that cannot be read is read as not there, and written over. That it could
+            // not be read is kept, for what must not take that for no contacts.
+            $this->contactsUnread = $this->contactsUnreadable();
             $kept = $this->loadJson('contacts.json', null);
             $this->contacts = is_array($kept) && is_array($kept['contacts'] ?? null) && array_is_list($kept['contacts']) ? $kept['contacts'] : [];
             $this->lanRoutesHeld();
@@ -3547,6 +3561,35 @@ final class Runtime
         }
 
         return $this->contacts;
+    }
+
+    /**
+     * Whether contacts.json is there and cannot be read: one that is not there, or is empty, holds no contacts, and one
+     * that cannot be read or holds no list of them says nothing of them.
+     */
+    private function contactsUnreadable(): bool
+    {
+        $path = $this->home . DIRECTORY_SEPARATOR . 'contacts.json';
+        if (!file_exists($path)) {
+            return false;
+        }
+        $text = @file_get_contents($path);
+        if (!is_string($text)) {
+            return true;
+        }
+        if (substr($text, 0, 3) === chr(0xEF) . chr(0xBB) . chr(0xBF)) {
+            $text = substr($text, 3);
+        }
+        if (trim($text) === '') {
+            return false;
+        }
+        try {
+            $value = json_decode($text, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return true;
+        }
+
+        return !(is_array($value) && is_array($value['contacts'] ?? null) && array_is_list($value['contacts']));
     }
 
     /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */
@@ -3879,9 +3922,10 @@ final class Runtime
                 }
             }
         }
+        // The latest by when it was made, and of two made in the same second the one written to the outbox last: a second is
+        // no order, and the id the pairing names may be the earlier try (a review of 13 December 2026).
         $time = static fn (array $one): float => is_int($one['created_at'] ?? null) || is_float($one['created_at'] ?? null) ? (float) $one['created_at'] : 0.0;
-        $later = static fn (array $one, array $best): bool => $time($one) > $time($best)
-            || ($time($one) === $time($best) && ($one['id'] ?? null) === $id && ($best['id'] ?? null) !== $id);
+        $later = static fn (array $one, array $best): bool => $time($one) >= $time($best);
         foreach ([
             array_filter($same, static fn (array $one): bool => self::outboxOutcome($one) === 'delivered'),
             array_filter($same, static fn (array $one): bool => self::outboxOpen($one) || ($one['status'] ?? null) === 'working'),
@@ -4006,6 +4050,13 @@ final class Runtime
     {
         $postId = $entry['pair_id'];
         $at = $this->contactAt($postId);
+        if ($this->contactsUnread) {
+            // Whether the pairing needs it cannot be told: read as no contacts, it was forgotten, and the next aamio poke pair
+            // sent the step again as a new message (a review of 13 December 2026).
+            throw new CodedRuntime('state_unreadable', 'message ' . ($entry['id'] ?? '?') . ' is a step of the pairing with the contact ' . $postId . ', and contacts.json '
+                . 'could not be read, so whether the pairing still needs it cannot be told, and it was not forgotten. Check that ' . $this->home . DIRECTORY_SEPARATOR
+                . 'contacts.json can be read, then do it again');
+        }
         $pair = $at === null ? null : Pair::of($this->contacts[$at]);
         $sent = $pair === null || Pair::message($pair, $postId) === null ? null : $this->pairSent($at, $postId, $pair);
         if ($sent === null || ($sent['id'] ?? null) !== ($entry['id'] ?? null)) {
