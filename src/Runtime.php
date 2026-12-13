@@ -2985,6 +2985,7 @@ final class Runtime
             // left to the machine that made it, which checks the poke against its own clock (step 4d of first contact).
             $judged = $over !== 'lan' || $this->pokes()->clockTrusted();
             $knock = Contact::cardKnock($card, $proof, $judged ? time() : null, $this->keys->public);
+            $this->requireContacts();
             $full = $this->contactsFull('Nothing was posted: a poke sent with a card is sent to be in contact.');
             if ($full !== null) {
                 throw new CodedRuntime('contacts_full', $full);
@@ -3407,6 +3408,7 @@ final class Runtime
      */
     private function answerOverLan(string $postId, \stdClass $record, string $text, string $action, string $digest): array
     {
+        $this->requireContacts();
         $key = (string) $record->key;
         $reach = Knock::reachOf($record->reach ?? null);
         try {
@@ -3605,8 +3607,8 @@ final class Runtime
     private function contactsHeld(): array
     {
         if ($this->contacts === null) {
-            // No file the home is kept by: one that cannot be read is read as not there, and written over. That it could
-            // not be read is kept, for what must not take that for no contacts.
+            // A broken file can still hold the only link between a pairing and a pending delivery.
+            // Keep it unchanged, also while a different poke is sent or answered.
             [$this->contacts, $this->contactsUnread] = $this->contactsRead();
             $this->lanRoutesHeld();
         }
@@ -3665,9 +3667,23 @@ final class Runtime
         return [$listed, array_filter(array_map($wellFormed, $listed, array_values($value->contacts)), static fn (bool $one): bool => !$one) !== []];
     }
 
+    private const CONTACTS_UNREAD = 'contacts.json could not be read. Restore it and reopen this home before changing its contacts.';
+
+    /** A signed card, a local answer and a pairing all need a contact. Check before sending anything. */
+    private function requireContacts(): void
+    {
+        if ($this->contacts === null) {
+            $this->contactsHeld();
+        }
+        if ($this->contactsUnread) {
+            throw new CodedRuntime('state_unreadable', self::CONTACTS_UNREAD);
+        }
+    }
+
     /** contacts.json, written whole, or the reason it could not be: for what a read takes into a contact, which is not taken when it cannot be kept. */
     private function contactsKeep(): void
     {
+        $this->requireContacts();
         $this->saveJson('contacts.json', ['version' => 1, 'contacts' => array_values($this->contacts ?? [])]);
         $this->lanRoutesHeld();
     }
@@ -3692,10 +3708,12 @@ final class Runtime
      */
     private function contactsWrite(): void
     {
-        $this->lanRoutesHeld();
+        $this->requireContacts();
         try {
-            $this->saveJson('contacts.json', ['version' => 1, 'contacts' => array_values($this->contacts ?? [])]);
+            $this->contactsKeep();
         } catch (\Throwable $error) {
+            // Fresh routes must remain available in this process even on a transient write failure.
+            $this->lanRoutesHeld();
             $this->logged('contacts.json could not be written (' . $error->getMessage() . '), so the contacts of this home are held by this process alone');
         }
     }
@@ -3739,6 +3757,10 @@ final class Runtime
     private function contactHold(string $postId, string $role, string $then, array $who = [], int|float|null $since = null): array
     {
         $held = $this->contactsHeld();
+        if ($this->contactsUnread) {
+            // An ordinary board poke or answer still goes, as when the home is full.
+            return [null, self::CONTACTS_UNREAD . ' ' . $then];
+        }
         [$wall, $steady, $boot] = $this->clocks();
         foreach ($held as $one) {
             if (($one['id'] ?? null) === $postId && ($one['role'] ?? null) === $role) {
@@ -3876,7 +3898,7 @@ final class Runtime
         $before = $this->contacts[$at];
         $this->contacts[$at]['pair'] = $pair;
         try {
-            $this->saveJson('contacts.json', ['version' => 1, 'contacts' => array_values($this->contacts)]);
+            $this->contactsKeep();
         } catch (\Throwable $error) {
             $this->contacts[$at] = $before;
             [$reason, $advice] = $this->writeFailure((string) (error_get_last()['message'] ?? ''));
@@ -4522,6 +4544,7 @@ final class Runtime
         if ($name !== null && (!is_string($name) || preg_match('/^[^\x00-\x1f\x7f]{1,64}$/uD', $name) !== 1)) {
             throw new CodedInvalidArgument('invalid_name', self::NEW_PARTNER_NAME);
         }
+        $this->requireContacts();
         $this->pairsFinish();
         $this->lanAnswerRefresh($postId);
         $again = $refuse ? null : $this->pairDeliverPending($postId);
@@ -4752,7 +4775,11 @@ final class Runtime
     {
         try {
             $due = [];
-            foreach ($this->contactsHeld() as $one) {
+            $held = $this->contactsHeld();
+            if ($this->contactsUnread) {
+                return;
+            }
+            foreach ($held as $one) {
                 if ((Pair::of($one)['state'] ?? null) === 'agreed') {
                     $due[] = $one['id'];
                 }

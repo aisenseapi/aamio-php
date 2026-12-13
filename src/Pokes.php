@@ -575,8 +575,14 @@ final class Pokes
             $state->pokes->{$read['id']}->boot = $read['boot'] ?? null;
         }
         $this->save($state, $now);
+        // A whole second may have passed on the steady clock while saving. The sweep can
+        // remove this record or keep it solely for a pairing. Neither is a new live poke.
+        $kept = $state->pokes->{$read['id']} ?? null;
+        if (!$kept instanceof \stdClass || $this->left($kept, $now) <= 0) {
+            return false;
+        }
         if ($onPoke !== null) {
-            $onPoke($this->shown($state->pokes->{$read['id']}));
+            $onPoke($this->shown($kept));
         }
 
         return true;
@@ -601,9 +607,15 @@ final class Pokes
     }
 
     /** In the order they came, and by id among the ones that came together. */
-    private static function byArrival(array $records): array
+    private function byArrival(array $records, int $now): array
     {
-        usort($records, static fn (\stdClass $a, \stdClass $b): int => ((int) ($a->came ?? 0) <=> (int) ($b->came ?? 0)) ?: strcmp((string) ($a->id ?? ''), (string) ($b->id ?? '')));
+        // Compare all ages at one instant, including across listening windows with a calendar jump.
+        // Keep calendar-only records in their original order even when their time lies ahead.
+        [, $steady] = method_exists($this->rt, 'clocks') ? $this->rt->clocks() : [$now, hrtime(true) / 1e9];
+        $age = static fn (\stdClass $one): int|float => property_exists($one, 'steady')
+            ? self::pokeAge($one, $now, $steady)
+            : $now - (int) ($one->came ?? 0);
+        usort($records, static fn (\stdClass $a, \stdClass $b): int => ($age($b) <=> $age($a)) ?: strcmp((string) ($a->id ?? ''), (string) ($b->id ?? '')));
 
         return $records;
     }
@@ -615,7 +627,7 @@ final class Pokes
         $now = time();
         $found = array_values(array_filter(get_object_vars($state->pokes), fn ($one) => $this->left($one, $now) > 0));
 
-        return array_map(fn ($one) => $this->shown($one), self::byArrival($found));
+        return array_map(fn ($one) => $this->shown($one), $this->byArrival($found, $now));
     }
 
     public function show(string $postId): \stdClass
@@ -646,7 +658,7 @@ final class Pokes
         }
         $this->save($state, $now);
 
-        return array_map(fn ($one) => $this->shown($one), self::byArrival($found));
+        return array_map(fn ($one) => $this->shown($one), $this->byArrival($found, $now));
     }
 
     // ------------------------------------------------------------- reading --

@@ -498,9 +498,64 @@ echo "contacts\n";
         $again = $restarted($two, 'sender');
         $empty[] = $again->contactList() === [] && $again->pokeList()['contacts'] === [];
     }
-    $again = $two->sender->pokeSend($two->receiver->keys->hashPrefix, null, null, null, 'once more');
-    $check($empty === [true, true, true, true, true, true] && $again['contact']['id'] === $again['post']['id'] && $ids($onDisk($two->homeSender)['contacts']) === [$again['post']['id']],
-        'contacts.json that cannot be read is no contacts, and stops nothing: the next contact is written over it', json_encode($empty));
+    $before = count($fake->posts);
+    [$postId, $again] = $invited($two, 'once more');
+    $check($empty === [true, true, true, true, true, true] && $again['contact'] === null && str_contains($again['contact_note'] ?? '', 'contacts.json')
+        && count($fake->posts) === $before + 1 && file_get_contents($path) === $broken,
+        'a board poke goes without a contact and leaves unreadable contacts.json intact');
+    $two->receiver->scopeNew('door');
+    $two->receiver->pokeDoor('door');
+    $card = $two->receiver->scopeCard('door');
+    $rejected = $refusal(static fn () => $two->sender->pokeSend(card: $card['card'], proof: $card['proof']));
+    $pairError = $refusal(static fn () => $two->sender->pokePair($postId));
+    $check($code($rejected) === 'state_unreadable' && $code($pairError) === 'state_unreadable'
+        && count($fake->posts) === $before + 1 && file_get_contents($path) === $broken,
+        'a signed card and a pairing require readable contacts before they send');
+    $receiverFile = $two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json';
+    $two->receiver->close();
+    file_put_contents($receiverFile, $broken);
+    $receiver = $restarted($two, 'receiver');
+    $answer = $receiver->pokeAnswer($postId, 'Still here');
+    $check($answer['outcome'] === 'delivered' && str_contains($answer['contact_note'] ?? '', 'contacts.json')
+        && file_get_contents($receiverFile) === $broken, 'a board reply still goes without overwriting a damaged contact file');
+
+    // Two windows of one boot. The calendar moved back ten minutes after the first.
+    $two = $pair();
+    $pokes = $two->receiver->pokes();
+    $now = time();
+    $two->clock->wall = $now;
+    $knock = ['key' => $two->sender->keys->public, 'title' => 'Hello', 'text' => 'Hi', 'reach' => 'lan:127.0.0.1:47474', 'boot' => $two->clock->boot];
+    $observed = [];
+    $tell = static function (\stdClass $one) use (&$observed): void {
+        $observed[] = $one->id;
+    };
+    $short = $knock + ['id' => 'short', 'came' => $now, 'steady' => 4998.9, 'expire_at' => $now + 1];
+    $noCallback = $pokes->takeKnock($short, 'hall', 'here', $now);
+    $accepted = null;
+    $withCallback = $refusal(static function () use ($pokes, $short, $now, $tell, &$accepted): void {
+        $accepted = $pokes->takeKnock($short, 'hall', 'here', $now, $tell);
+    });
+    $first = $knock + ['id' => 'older', 'came' => $now + 600, 'steady' => 4995.0, 'expire_at' => $now + 900];
+    $last = $knock + ['id' => 'newer', 'came' => $now, 'steady' => 4999.0, 'expire_at' => $now + 300];
+    $check($pokes->takeKnock($first, 'hall', 'here', $now, $tell) && $pokes->takeKnock($last, 'hall', 'here', $now, $tell)
+        && !$noCallback && $withCallback === null && $accepted === false && $observed === ['older', 'newer'],
+        'a knock swept on save is neither accepted nor announced, and the next ones still arrive');
+    $check(array_column($pokes->live(), 'id') === ['older', 'newer'] && array_column($pokes->taken(), 'id') === ['older', 'newer']
+        && $pokes->taken() === [], 'a backwards clock step between windows leaves list and one-time notifications in arrival order');
+
+    // An expired record retained just for the door of a pairing is no more eligible for a callback.
+    $sent = $two->receiver->pokeSend($two->sender->keys->hashPrefix);
+    $short['id'] = $sent['contact']['id'];
+    $check(!$pokes->takeKnock($short, 'hall', 'here', $now, $tell)
+        && $pokes->record($short['id'], false) !== null && $pokes->record($short['id']) === null
+        && $observed === ['older', 'newer'], 'an expired knock kept only for a contact is not announced');
+    $two->receiver->close();
+    $receiverFile = $two->homeReceiver . DIRECTORY_SEPARATOR . 'contacts.json';
+    file_put_contents($receiverFile, $broken);
+    $receiver = $restarted($two, 'receiver');
+    $lanError = $refusal(static fn () => $receiver->pokeAnswer('older', 'Hello'));
+    $check($code($lanError) === 'state_unreadable' && file_get_contents($receiverFile) === $broken && $receiver->outbox === [],
+        'a LAN reply requires readable contacts before opening a transport or writing the outbox');
 
     $two = $pair();
     // A folder where the file being written should be: nothing can be written there.

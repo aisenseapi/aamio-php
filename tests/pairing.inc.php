@@ -1369,6 +1369,11 @@ echo "pairing\n";
         foreach ([1, 2] as $attempt) {
             $error = $refusal(static fn () => $b->outboxForget($failed->messageId));
             $unread[] = $error instanceof Coded ? $error->errorCode() : ($error === null ? null : get_class($error));
+            if ($process === 1 && $attempt === 1) {
+                $different = $b->pokeSend($a->keys->hashPrefix, text: 'An independent invitation');
+                $asItWas = $asItWas && $different['contact'] === null && isset($different['contact_note'])
+                    && file_get_contents($contactsPath) === $damaged;
+            }
         }
         $stillThere = $stillThere && array_key_exists($failed->messageId, $b->outbox);
         $b->close();
