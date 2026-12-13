@@ -811,7 +811,7 @@ final class TransportService
      * receipt came within $wait, queued when the message waits in the outbox for room, and unknown when its tries are
      * used without a receipt. A partner that gives no challenge within $wait gets nothing: carry_not_sent.
      */
-    public function send(string $pk, string $content, ?int $wait = null, bool $stretch = false): array
+    public function send(string $pk, string $content, ?int $wait = null, bool $stretch = false, ?\Closure $queued = null): array
     {
         $wait ??= Transports::$waitDefault;
         $route = $this->routeOf($pk);
@@ -863,6 +863,11 @@ final class TransportService
         // What went, as the outbox keeps it: the envelope, and its sha256.
         $written = $this->carry()->durable['outbox'][$key];
         $envelope = (string) hex2bin((string) $written['envelope']);
+        // The caller that keeps which message carried what is told the mark before the receipt is waited for: a stop while
+        // it waits loses nothing of it.
+        if ($queued !== null) {
+            $queued($key);
+        }
         $state = $this->carry();
         $this->wait(static fn (): bool => $state->outcome($key) !== 'waiting', $until);
         $outcome = $state->outcome($key);
@@ -876,6 +881,51 @@ final class TransportService
 
         return ['via' => $name, 'profile' => $route['profile'], 'mark' => $key, 'status' => $outcome, 'sha256' => $written['sha256'],
             'bytes' => strlen($envelope), 'sealed' => ord($envelope[strlen(Carry::MAGIC)]) === Carry::SEALED, 'waited' => (int) ($until - $began), 'ended' => $ended];
+    }
+
+    /**
+     * How far a message sent over a transport has come, by the mark send gave it: status as send says it (confirmed,
+     * handed_over, queued or unknown), and ended, why it is over before its receipt when a receipt of kind 3 or 4 ended it
+     * in this process, else null. A mark nothing is known of is unknown.
+     *
+     * @return array{status: string, ended: ?string}
+     */
+    public function outcome(string $mark): array
+    {
+        $status = $this->carry()->outcome($mark);
+        $handed = false;
+        $ended = null;
+        foreach ($this->running as $entry) {
+            $carrier = $entry['carrier'] ?? null;
+            if ($carrier === null) {
+                continue;
+            }
+            $handed = $handed || $carrier->handedOver($mark);
+            if ($status === 'unknown' && $ended === null) {
+                $ended = $carrier->endedBy($mark);
+            }
+        }
+        if ($status === 'waiting') {
+            $status = $handed ? 'handed_over' : 'queued';
+        }
+
+        return ['status' => $status, 'ended' => $ended];
+    }
+
+    /**
+     * How far a message sent over a transport has come, as outcome says it, after up to wait seconds with the transports
+     * running: a message in the outbox goes again only while its carrier runs, as after the process that sent it stopped,
+     * so a caller that goes on with it later starts them here and waits for its receipt.
+     *
+     * @return array{status: string, ended: ?string}
+     */
+    public function settle(string $mark, ?int $wait = null): array
+    {
+        $this->start();
+        $state = $this->carry();
+        $this->wait(static fn (): bool => $state->outcome($mark) !== 'waiting', self::now() + ($wait ?? Transports::$waitDefault));
+
+        return $this->outcome($mark);
     }
 
     /**

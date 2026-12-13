@@ -3872,8 +3872,14 @@ final class Runtime
      *
      * @param array<string, mixed> $message
      */
-    private function pairSend(string $postId, string $key, string $w, array $message): void
+    private function pairSend(string $postId, string $key, ?string $w, array $message): void
     {
+        // A contact with no reply address at the service is one from the local network: the step goes over aamio-lan.
+        if ($w === null) {
+            $this->pairSendLan($postId, $key, $message);
+
+            return;
+        }
         $failed = null;
         $extra = ['pair_id' => $postId, 'pair_step' => $message['step'], 'pair_digest' => Pair::stepDigest($message)];
         try {
@@ -3894,6 +3900,161 @@ final class Runtime
         }
         if ($failed !== null) {
             throw $failed;
+        }
+    }
+
+    /** How long a step over aamio-lan waits for its receipt: as a message to a partner over a transport, held to a work budget where one is set. */
+    private function pairWait(): int
+    {
+        $budget = $this->client->workBudget;
+
+        return $budget === null ? Transports::$waitDefault : max(1, min(Transports::$waitDefault, (int) $budget));
+    }
+
+    /**
+     * One step to a contact from the local network, over aamio-lan, sealed by the carrier (step 4c of first contact). Every
+     * try of the step is kept: the mark the carrier gave it is written into the pairing as soon as the message is in the
+     * carrier's outbox, before its receipt is waited for, and how far it came once the send returns. A step whose mark was
+     * lost to a stop between the two goes again as a new message, which the other side takes as the same step. What the
+     * transport refused before anything went leaves the pairing as it was, and aamio poke pair sends the step again.
+     *
+     * @param array<string, mixed> $message
+     */
+    private function pairSendLan(string $postId, string $key, array $message): void
+    {
+        $service = $this->transportService();
+        if ($service->lanTransport() === null) {
+            throw new CodedRuntime('lan_not_here', 'the contact ' . $postId . ' is on the local network, and this home has no transport there, so the step was not sent. aamio addon enable lan');
+        }
+        $content = Codec::json(['from' => $this->keys->hashPrefix, 'text' => Pair::TEXT, 'data' => ['aamio_pair' => $message]] + $this->conversation($key));
+        // A receipt for any try is the step delivered, a late one for an earlier try as well (a review of 13 December 2026).
+        $tried = static function (array $out, string $mark, string $status): array {
+            $tries = ($out['over'] ?? null) === 'lan' && is_array($out['tries'] ?? null) ? array_values(array_filter($out['tries'], 'is_string')) : [];
+            if (!in_array($mark, $tries, true)) {
+                $tries[] = $mark;
+            }
+
+            return array_merge($out, ['id' => $mark, 'over' => 'lan', 'tries' => $tries, 'status' => $status]);
+        };
+        $write = function (callable $change) use ($postId, $message): void {
+            $at = $this->contactAt($postId);
+            $pair = $at === null ? null : Pair::of($this->contacts[$at]);
+            if ($pair === null || !is_array($pair['out']) || ($pair['out']['step'] ?? null) !== $message['step']) {
+                return;
+            }
+            $out = $change($pair['out']);
+            if ($out !== null && $out !== $pair['out']) {
+                $this->contacts[$at]['pair'] = array_merge($pair, ['out' => $out]);
+                $this->contactsWrite();
+            }
+        };
+        // Told by the transport once the message is in the carrier's outbox: it goes from here on, also after a restart, so
+        // the pairing knows which one carries its step before the receipt is waited for.
+        $queued = function (string $mark) use ($write, $tried, $message, $postId): void {
+            try {
+                $write(static fn (array $out): array => $tried($out, $mark, 'queued'));
+            } catch (\Throwable $error) {
+                $this->logged('contacts: the step ' . $message['step'] . ' of the pairing with ' . $postId . ' is in the carrier\'s outbox as ' . $mark
+                    . ', and that could not be written down: ' . $error->getMessage());
+            }
+        };
+        $stretch = $this->client->workBudget === null;
+        $pk = Codec::unb64url($key);
+        try {
+            $result = $service->send($pk, $content, $this->pairWait(), $stretch, $queued);
+            if (($result['status'] ?? null) === 'unknown' && ($result['ended'] ?? null) !== null) {
+                // The other side said it did not store it, as when its aamio started again after the session was opened:
+                // the carrier asks for it to go again as a new message, in a new session, and so it does here, once.
+                $first = (string) $result['mark'];
+                $write(static fn (array $out): array => $tried($out, $first, 'unknown'));
+                $result = $service->send($pk, $content, $this->pairWait(), $stretch, $queued);
+            }
+        } catch (Coded $error) {
+            // Each of these is raised before the bytes are in the carrier's outbox: nothing went.
+            throw new CodedRuntime($error->errorCode(), rtrim($error->getMessage()) . ' The step of the pairing with the contact ' . $postId . ' did not go. Their aamio has '
+                . 'to run on the local network, as aamio serve, aamio read --wait or aamio listen, and aamio poke pair ' . $postId . ' sends it again.');
+        }
+        $mark = (string) $result['mark'];
+        $status = (string) $result['status'];
+        $write(static fn (array $out): ?array => ($out['id'] ?? null) === null || ($out['id'] ?? null) === $mark || ($out['over'] ?? null) === 'lan'
+            ? array_merge($tried($out, $mark, $status), $status === 'confirmed' ? ['delivered' => true] : []) : null);
+    }
+
+    /**
+     * How far the step this side sent last on the local network has come, asked of the carrier for each of its tries and
+     * written into the pairing. With push, a step still in the carrier's outbox goes again with the transports running here,
+     * and its receipt is waited for, since a message in the outbox goes only while a carrier runs.
+     */
+    private function pairLanRefresh(string $postId, bool $push = false): void
+    {
+        $triesOf = static fn (array $out): array => array_values(array_filter(is_array($out['tries'] ?? null) ? $out['tries'] : [$out['id'] ?? null], 'is_string'));
+        $at = $this->contactAt($postId);
+        $pair = $at === null ? null : Pair::of($this->contacts[$at]);
+        $out = $pair !== null ? $pair['out'] : null;
+        if (!is_array($out) || ($out['over'] ?? null) !== 'lan' || ($out['delivered'] ?? null) === true) {
+            return;
+        }
+        $tries = $triesOf($out);
+        if ($tries === []) {
+            return;
+        }
+        $service = $this->transportService();
+        $said = [];
+        foreach ($tries as $mark) {
+            $said[$mark] = $service->outcome($mark)['status'];
+        }
+        $waitingOf = static fn (): array => array_values(array_filter($tries, static fn (string $mark): bool => in_array($said[$mark], ['handed_over', 'queued'], true)));
+        $waiting = $waitingOf();
+        if ($push && !in_array('confirmed', $said, true) && $waiting !== []) {
+            $last = $waiting[count($waiting) - 1];
+            $said[$last] = $service->settle($last, $this->pairWait())['status'];
+            $waiting = array_values(array_filter($tries, static fn (string $mark): bool => in_array($said[$mark], ['handed_over', 'queued'], true)));
+        }
+        // Delivered once any try has its receipt; under way while any is still with the carrier, which sends it again itself;
+        // else every try is used up or was not stored, and the step goes again as a new message.
+        $status = in_array('confirmed', $said, true) ? 'confirmed' : ($waiting !== [] ? $said[$waiting[count($waiting) - 1]] : 'unknown');
+        $at = $this->contactAt($postId);
+        $held = $at === null ? null : Pair::of($this->contacts[$at]);
+        if ($held === null || !is_array($held['out']) || ($held['out']['over'] ?? null) !== 'lan' || $triesOf($held['out']) !== $tries) {
+            return;
+        }
+        $next = array_merge($held['out'], ['status' => $status], $status === 'confirmed' ? ['delivered' => true] : []);
+        if ($next !== $held['out']) {
+            $this->contacts[$at]['pair'] = array_merge($held, ['out' => $next]);
+            $this->contactsWrite();
+        }
+    }
+
+    /**
+     * The first answer from here to a poke heard on the local network, when how it went was open when it was sent: asked of
+     * the carrier again, and pushed with the transports running when it is still in the carrier's outbox. Its mark becomes
+     * delivered once the receipt has come. A pairing waits for that answer, and over aamio-lan a receipt can come long after
+     * the answer was sent.
+     */
+    private function lanAnswerRefresh(string $postId): void
+    {
+        $at = $this->contactAt($postId);
+        if ($at === null || ($this->contacts[$at]['role'] ?? null) !== 'answerer') {
+            return;
+        }
+        $action = Contact::actionKey($this->keys->hash, $this->boardIdentity(), $postId);
+        $mark = $this->contactAction($action);
+        if ($mark === null || array_key_exists('envelope', $mark) || ($mark['over'] ?? null) !== 'lan' || !in_array($mark['outcome'] ?? null, ['unknown', 'attempted'], true)
+            || !is_string($mark['message_id'] ?? null)) {
+            return;
+        }
+        $service = $this->transportService();
+        $said = $service->outcome($mark['message_id']);
+        if (in_array($said['status'], ['handed_over', 'queued'], true)) {
+            $said = $service->settle($mark['message_id'], $this->pairWait());
+        }
+        if ($said['status'] !== 'confirmed') {
+            return;
+        }
+        try {
+            $this->lanMark($action, array_merge($mark, ['outcome' => 'delivered', 'at' => time()]));
+        } catch (CodedRuntime $error) {
+            $this->logged('contacts: ' . $error->getMessage());
         }
     }
 
@@ -3969,6 +4130,22 @@ final class Runtime
         }
         if (array_key_exists('refused', $out)) {
             return ['refused', null];
+        }
+        if (($out['over'] ?? null) === 'lan') {
+            // Over aamio-lan the carrier keeps the message: how far it came is what the pairing last heard of it, which
+            // pairLanRefresh asks the carrier for. The carrier sends it again itself while its outcome is open; used up or
+            // not stored, the step goes again as a new message.
+            if (!is_string($out['id'] ?? null)) {
+                return ['unsent', null];
+            }
+            if (($out['status'] ?? null) === 'confirmed') {
+                $this->contacts[$at]['pair'] = array_merge($pair, ['out' => array_merge($out, ['delivered' => true])]);
+                $this->contactsWrite();
+
+                return ['delivered', null];
+            }
+
+            return in_array($out['status'] ?? null, ['handed_over', 'queued'], true) ? ['sending', null] : ['unsent', null];
         }
         $entry = $this->pairSent($at, $postId, $pair);
         if ($entry === null) {
@@ -4098,6 +4275,9 @@ final class Runtime
      */
     private function pairDeliverPending(string $postId): ?string
     {
+        // Over aamio-lan, a step still in the carrier's outbox goes with the transports running here, and its receipt is
+        // waited for.
+        $this->pairLanRefresh($postId, true);
         $at = $this->contactAt($postId);
         $pair = $at === null ? null : Pair::of($this->contacts[$at]);
         if ($pair === null || $pair['state'] === 'done') {
@@ -4121,10 +4301,11 @@ final class Runtime
         $record = $this->contacts[$at];
         $key = $record['key'] ?? null;
         $w = Contact::replyAddress($record['w'] ?? null);
+        $lan = $w === null ? Knock::reachOf($record['lan'] ?? null) : null;
         $message = $state === 'unsent' ? Pair::message(Pair::of($record), $postId) : null;
         if ($state === 'retry') {
             $this->outboxRetry($entry['id']);
-        } elseif ($message !== null && is_string($key) && $key !== '' && $w !== null) {
+        } elseif ($message !== null && is_string($key) && $key !== '' && ($w !== null || $lan !== null)) {
             $this->pairSend($postId, $key, $w, $message);
         } else {
             return null;
@@ -4161,6 +4342,11 @@ final class Runtime
         $outcome = $kept ? self::outboxOutcome($entry) : ($entry['outcome'] ?? null);
         if ($outcome === 'delivered') {
             return;
+        }
+        if (!$kept && ($entry['over'] ?? null) === 'lan') {
+            throw new CodedInvalidArgument('pair_not_open', 'your answer to poke ' . $postId . ' has not reached them on the local network yet (its outcome is ' . $outcome . '), and a step '
+                . 'of the pairing must not reach them before it, so nothing was sent. Their aamio has to run there, as aamio serve, aamio read --wait or aamio listen, and aamio poke pair '
+                . $postId . ' asks again');
         }
         $messageId = $kept ? ($entry['id'] ?? null) : ($entry['message_id'] ?? null);
         $retry = $kept && self::outboxRetryable($entry) ? 'aamio outbox retry --id ' . $messageId . ' sends it again.' : 'A new pairing needs a new poke.';
@@ -4264,6 +4450,7 @@ final class Runtime
             throw new CodedInvalidArgument('invalid_name', self::NEW_PARTNER_NAME);
         }
         $this->pairsFinish();
+        $this->lanAnswerRefresh($postId);
         $again = $refuse ? null : $this->pairDeliverPending($postId);
         $at = $this->contactAt($postId);
         if ($at === null) {
@@ -4275,10 +4462,11 @@ final class Runtime
         $todo = Pair::next($pair);
         $key = is_string($record['key'] ?? null) && $record['key'] !== '' ? $record['key'] : null;
         $w = Contact::replyAddress($record['w'] ?? null);
+        $lan = $w === null ? Knock::reachOf($record['lan'] ?? null) : null;
         $message = null;
         $did = $again ?? 'nothing';
         if ($todo !== 'done' && $todo !== 'over') {
-            if ($key === null || $w === null) {
+            if ($key === null || ($w === null && $lan === null)) {
                 throw new CodedInvalidArgument('pair_not_open', 'poke ' . $postId . ' has not been answered yet, so there is nobody to pair with. A read brings the answer in when it has come');
             }
             if (!Pair::isId($postId)) {
@@ -4368,6 +4556,14 @@ final class Runtime
         [$wall, $steady, $boot] = $this->clocks();
         $shown = Contact::contactSummary($record, Contact::contactLeft($record, $wall, $steady, $boot));
         $answer = ['contact' => $shown, 'did' => $did, 'note' => Pair::said($postId, $shown['pair'] ?? null, $yes)];
+        $out = $pair !== null && is_array($pair['out'] ?? null) ? $pair['out'] : null;
+        if ($out !== null && ($out['over'] ?? null) === 'lan' && in_array($state, ['sending', 'unsent'], true)) {
+            // The step this side sent last on the local network has not reached them: nothing goes on until it has.
+            $answer['lan'] = ['marks' => array_values(array_filter(is_array($out['tries'] ?? null) ? $out['tries'] : [$out['id'] ?? null], 'is_string')), 'status' => $out['status'] ?? null,
+                'note' => $state === 'sending' ? 'The last step from this side is in the carrier\'s outbox and goes again while a transport runs here: aamio poke pair ' . $postId . ' waits for its receipt.'
+                    : 'The last step from this side has not reached them on the local network. Their aamio has to run there, as aamio serve, aamio read --wait or aamio listen, and aamio poke pair '
+                    . $postId . ' sends it again.'];
+        }
         if ($entry !== null && in_array($state, ['retry', 'sending', 'unsent'], true)) {
             // The step this side sent last has not reached them: nothing goes on until it has.
             $answer['outbox'] = ['message_id' => $entry['id'], 'outcome' => self::outboxOutcome($entry),
@@ -4518,6 +4714,7 @@ final class Runtime
      */
     private function pairFinish(string $postId): ?string
     {
+        $this->pairLanRefresh($postId);
         $at = $this->contactAt($postId);
         $pair = $at === null ? null : Pair::of($this->contacts[$at]);
         if ($pair === null || $pair['state'] !== 'agreed') {
@@ -4578,8 +4775,9 @@ final class Runtime
                 }
             }
             // Where the card said its owner is reached on that medium, for the one who knocked on it. The other side
-            // learns where the knocker is from the first envelope that comes over the transport.
-            $address = null;
+            // learns where the knocker is from the first envelope that comes over the transport, or, met on the local
+            // network, from the place the poke came from, which the contact holds (step 4c of first contact).
+            $address = $role !== 'knocker' && $medium === 'lan' ? Knock::reachOf($record['lan'] ?? null) : null;
             if ($role === 'knocker') {
                 foreach ($cardVia as $one) {
                     if (str_contains($one, ':') && explode(':', $one, 2)[0] === $medium) {
@@ -8019,9 +8217,10 @@ final class Runtime
     /**
      * A message from a live contact that came over the transport that carries lan: looked at as one over the service is,
      * for the contact it opens and the pairing it moves. false when contacts.json could not be written, and the message
-     * waits.
+     * waits. The message is taken by reference: what a step of a pairing was is put in its place, as over the service, and
+     * a copy handed the step over as it came (step 4c of first contact).
      */
-    private function carriedContact(array $entry): bool
+    private function carriedContact(array &$entry): bool
     {
         if (!is_array($entry['body'] ?? null)) {
             return true;

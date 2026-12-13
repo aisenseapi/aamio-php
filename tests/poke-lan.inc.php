@@ -137,6 +137,105 @@ echo "a poke on the local network\n";
         $check(($again['reused'] ?? null) === true && $conflict === 'contact_conflict', 'one first answer: the same words again are the same answer, and other words are refused');
         $a->close();
 
+        // ------------------------------------------------------------------ the pairing over aamio-lan (step 4c)
+        // The steps of poke pair go over aamio-lan to a contact with no reply address at the service. PHP does one thing at a
+        // time, so each step is sent by a command of its own while the other home reads in another, as two machines do: the
+        // read gives its receipt back before it ends.
+        $lanTaken = static function (array $messages): array {
+            $found = [];
+            foreach ($messages as $one) {
+                $one = json_decode((string) json_encode($one), true);
+                if (is_array($one['body']['data']['aamio_pair'] ?? null)) {
+                    $found[] = $one['body']['data']['aamio_pair']['taken'] ?? null;
+                }
+            }
+
+            return $found;
+        };
+        $keptPair = static function (string $home, string $postId): ?array {
+            $file = json_decode((string) file_get_contents($home . DIRECTORY_SEPARATOR . 'contacts.json'), true);
+            foreach ($file['contacts'] ?? [] as $one) {
+                if (($one['id'] ?? null) === $postId) {
+                    return $one['pair'] ?? null;
+                }
+            }
+
+            return null;
+        };
+        $setPairOut = static function (string $home, string $postId, callable $change): void {
+            $path = $home . DIRECTORY_SEPARATOR . 'contacts.json';
+            $file = json_decode((string) file_get_contents($path), true);
+            foreach ($file['contacts'] as $index => $one) {
+                if (($one['id'] ?? null) === $postId) {
+                    $file['contacts'][$index]['pair']['out'] = $change($one['pair']['out']);
+                }
+            }
+            file_put_contents($path, json_encode($file));
+        };
+        $exchange = static function (array $words, string $fromHome, int $fromPort, string $toHome, int $toPort, string $wait = '25') use ($start, $finish, $lanTaken): array {
+            $reading = $start(['read', '--wait', $wait], $toHome, $toPort);
+            [$code, $said, $err] = $finish($start($words, $fromHome, $fromPort));
+            [, $read, $readErr] = $finish($reading);
+
+            return [$code, $said ?? [], $lanTaken($read['messages'] ?? []), $err . ' ' . $readErr];
+        };
+        $bHome = $b->home;
+        $bKey = $b->keys->public;
+        $b->close();
+        $id = (string) $postId;
+        [$code, $asked, $took, $said] = $exchange(['poke', 'pair', $id], $aHome, $portA, $bHome, $portB);
+        $out = $keptPair($aHome, $id)['out'] ?? [];
+        $check($code === 0 && ($asked['did'] ?? null) === 'asked' && !array_key_exists('lan', $asked) && $took === ['asked']
+            && [$out['step'] ?? null, $out['over'] ?? null, $out['delivered'] ?? null, $out['status'] ?? null, count($out['tries'] ?? [])] === ['commit', 'lan', true, 'confirmed', 1],
+            'a step of poke pair goes over aamio-lan to a contact from the local network, and its mark is kept with its receipt', json_encode([$asked, $took, $out]) . ' ' . $said);
+
+        // A step the other machine did not take: with nothing running at a, nothing went, and the next poke pair sends it.
+        $b = $opened[] = $open('b', $portB);
+        $b->client->workBudget = 3.0;
+        try {
+            $b->pokePair($id);
+            $refused = null;
+        } catch (\Throwable $error) {
+            $refused = $error instanceof \Aamio\Coded ? [$error->errorCode(), str_contains($error->getMessage(), 'aamio poke pair ' . $id . ' sends it again')] : get_class($error);
+        }
+        $b->close();
+        $unsent = $keptPair($bHome, $id)['out'] ?? null;
+        [$code, $joined, $took, $said] = $exchange(['poke', 'pair', $id], $bHome, $portB, $aHome, $portA);
+        $check($refused === ['carry_not_sent', true] && $unsent === ['step' => 'number', 'id' => null] && $code === 0 && ($joined['did'] ?? null) === 'sent_again' && $took === ['answered'],
+            'a step over aamio-lan the other machine did not take goes again at the next poke pair', json_encode([$refused, $unsent, $joined['did'] ?? null, $took]) . ' ' . $said);
+
+        [$code, $shown, $took, $said] = $exchange(['poke', 'pair', $id], $aHome, $portA, $bHome, $portB);
+        $digits = $shown['contact']['pair']['code'] ?? null;
+        $check($code === 0 && ($shown['did'] ?? null) === 'showed' && is_string($digits) && $took === ['code'], 'the number goes over aamio-lan, and the digits are shown', json_encode([$shown, $took]) . ' ' . $said);
+
+        // As a stop leaves it, the carrier's outbox holding the step: with no mark written in the pairing, it goes once more as
+        // a new message, which the other side takes as the same; with its mark written and its receipt come, nothing more goes.
+        $setPairOut($aHome, $id, static fn (array $out): array => ['step' => $out['step'], 'id' => null]);
+        [$code, $again, $took, $said] = $exchange(['poke', 'pair', $id], $aHome, $portA, $bHome, $portB);
+        $tries = $keptPair($aHome, $id)['out']['tries'] ?? [];
+        $setPairOut($aHome, $id, static fn (array $out): array => array_diff_key(array_merge($out, ['status' => 'queued']), ['delivered' => true]));
+        [$quietCode, $quiet, $none, $quietSaid] = $exchange(['poke', 'pair', $id], $aHome, $portA, $bHome, $portB, '3');
+        $check($code === 0 && ($again['did'] ?? null) === 'sent_again' && $took === ['same'] && count($tries) === 1 && $quietCode === 0 && ($quiet['did'] ?? null) === 'nothing'
+            && $none === [] && ($keptPair($aHome, $id)['out']['delivered'] ?? null) === true,
+            'a stop around a step on the local network sends it once more at most, and the other side takes it as the same', json_encode([$again['did'] ?? null, $took, $tries, $quiet['did'] ?? null, $none]) . ' ' . $said . ' ' . $quietSaid);
+
+        [$code, $yesA, $took, $said] = $exchange(['poke', 'pair', $id, '--code', (string) $digits, '--name', 'kari'], $aHome, $portA, $bHome, $portB);
+        [$codeB, $yesB, $tookB, $saidB] = $exchange(['poke', 'pair', $id, '--code', (string) $digits, '--name', 'ola'], $bHome, $portB, $aHome, $portA);
+        $a = $opened[] = $open('a', $portA);
+        $b = $opened[] = $open('b', $portB);
+        $routesA = $a->transportService()->config->routes($bKey);
+        $routesB = $b->transportService()->config->routes($aKey);
+        $whereA = $a->transportService()->config->addresses()[$bKey]['lan']['address'] ?? null;
+        $whereB = $b->transportService()->config->addresses()[$aKey]['lan']['address'] ?? null;
+        $check($code === 0 && ($yesA['did'] ?? null) === 'said_yes' && $took === ['heard_yes'] && $codeB === 0 && ($yesB['did'] ?? null) === 'said_yes' && $tookB === ['agreed']
+            && array_column($a->partnerList(), 'name') === ['kari'] && array_column($b->partnerList(), 'name') === ['ola']
+            && array_column($routesA, 'transport') === ['lan'] && array_column($routesB, 'transport') === ['lan']
+            && $whereA === 'lan:127.0.0.1:' . $portB && $whereB === 'lan:127.0.0.1:' . $portA,
+            'two homes that met on the local network become partners over it, bound to aamio-lan where each other is reached',
+            json_encode([$yesA['did'] ?? null, $took, $yesB['did'] ?? null, $tookB, $a->partnerList(), $b->partnerList(), $whereA, $whereB]) . ' ' . $said . ' ' . $saidB);
+        $a->close();
+        $b->close();
+
         // ----------------------------------------------------------------- what hear takes in, the add-on in a test's hands
         $c = $opened[] = $open('c', $portA);
         $d = $opened[] = $open('d', $portB);
