@@ -410,7 +410,9 @@ clock, and still has to be good by it. A poke sent from such a machine carries
 its time, so a machine that trusts its own clock takes it only when the two
 clocks agree: say it on both, or set the clock. `aamio poke clock trusted` takes
 it back, and `aamio poke clock` says which it is. It is kept in the home, in
-`pokes.json`. A poke heard while the clock is not trusted lives its time on the
+`pokes.json`. An aamio-python older than 0.7.10 does not know the setting, and
+takes it out when it writes the pokes of the same home: say it again after one
+has run there. A poke heard while the clock is not trusted lives its time on the
 steady clock of this start of the machine, kept in `pokes.json` with where that
 clock stood and the name of the start: setting the clock neither ends it nor
 brings it back, and a new start of the machine ends it. Where the machine gives
