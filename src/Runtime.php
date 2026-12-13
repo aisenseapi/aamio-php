@@ -8273,9 +8273,14 @@ final class Runtime
         foreach ($entries as $entry) {
             if ($this->partnerByKey($entry['from_key']) !== null) {
                 // A step of a pairing from a key that is a partner now is a late one: looked at as a step, so it is said as
-                // such and is no ordinary message (a review of 13 December 2026).
-                $data = is_array($entry['body'] ?? null) ? ($entry['body']['data'] ?? null) : null;
-                if (!is_array($data) || !array_key_exists('aamio_pair', $data) || $this->carriedContact($entry)) {
+                // such and is no ordinary message (a review of 13 December 2026). One that names a poke, as the answer to it
+                // does, is looked at for the contact as over the service: an answer from a key that was a partner already
+                // was handed over as any message from that partner, and the contact of the poke it answered waited on (the
+                // field test of 13 December 2026).
+                $body = is_array($entry['body'] ?? null) ? $entry['body'] : null;
+                $data = $body['data'] ?? null;
+                $step = (is_array($data) && array_key_exists('aamio_pair', $data)) || is_string($body['post'] ?? null);
+                if (!$step || $this->carriedContact($entry)) {
                     $ready[] = $entry;
                 }
             } elseif (array_key_exists($entry['from_key'], $this->lanRoutesNow())) {

@@ -499,6 +499,20 @@ echo "a poke on the local network\n";
         $check(count($readied) === 2 && is_string($readied[0]['body']['data']['aamio_pair']['taken'] ?? null) && is_string($readied[0]['body']['data']['aamio_pair']['note'] ?? null)
             && $readied[1] === $plain,
             'a step of a pairing from a partner is said as a step, and an ordinary message from one is handed over as it came', json_encode($readied));
+
+        // An answer from a key that is a partner already opens the contact of its poke. It came over the transport bound to
+        // the partner, was handed over as any message from that partner, and the contact of the poke waited on, so poke pair
+        // said it had not been answered (the field test of 13 December 2026).
+        (new \ReflectionMethod(Runtime::class, 'contactHold'))->invoke($d, 'partner-poke', 'knocker', 'test',
+            ['key' => $c->keys->public, 'expect' => ['key' => $c->keys->public], 'pending_lan' => 'lan:127.0.0.1:' . $portA, 'card' => true]);
+        $partnerAnswer = ['id' => 'partner-answer', 'from_key' => $c->keys->public, 'channel' => 'lan', 'mark' => 'answer-mark', 'encrypted' => true,
+            'body' => ['post' => 'partner-poke', 'from' => $c->keys->hashPrefix, 'text' => 'Ja igjen']];
+        $answeredReady = (new \ReflectionMethod(Runtime::class, 'carriedReady'))->invoke($d, [$partnerAnswer]);
+        $heldNow = array_values(array_filter($d->contactList(), static fn (array $one): bool => ($one['id'] ?? null) === 'partner-poke'));
+        $openedSaid = array_values(array_filter($d->attentionTaken(), static fn ($one): bool => str_starts_with((string) (is_array($one) ? ($one['what'] ?? '') : ($one->what ?? '')), 'Poke partner-poke was answered')));
+        $check(count($answeredReady) === 1 && ($answeredReady[0]['body']['text'] ?? null) === 'Ja igjen' && count($heldNow) === 1 && ($heldNow[0]['role'] ?? null) === 'knocker'
+            && ($heldNow[0]['state'] ?? null) === 'open' && count($openedSaid) === 1,
+            'an answer from a key that is a partner already opens the contact of its poke, and is handed over', json_encode([$answeredReady, $heldNow, $openedSaid]));
         $c->close();
         $d->close();
 
