@@ -465,9 +465,15 @@ echo "a poke on the local network\n";
         $aSteady = 5100.0;
         $aliveA = array_map(static fn (\stdClass $one): ?string => $one->id ?? null, $d->pokes()->live());
         $endsIn = null;
+        $contactEnds = 'missing';
         foreach ($d->pokes()->live() as $one) {
             if (($one->id ?? null) === $waitingId) {
                 $endsIn = $one->expire_at - time();
+                // The contact in the view ends where the poke does: in aamio-python it kept the end by the clock as it
+                // stood when the poke came, and a field test with the clock set 26 hours forward showed it a day in the
+                // past (13 December 2026).
+                $contact = $one->contact ?? null;
+                $contactEnds = (is_object($contact) ? ($contact->expires_at ?? null) : (is_array($contact) ? ($contact['expires_at'] ?? null) : null)) === $one->expire_at;
             }
         }
         $ageA = \Aamio\Pokes::pokeAge($d->pokes()->record($waitingId), time(), 5100.0);
@@ -479,9 +485,9 @@ echo "a poke on the local network\n";
         $d->contactClock = null;
         $d->pokeClock('trusted');
         // PHP writes a whole number with no fraction, so the steady clock kept as 5000.0 is read back as 5000.
-        $check($steadyKept == [5000, 'boot-one'] && in_array($waitingId, $aliveA, true) && in_array($endsIn, [499, 500], true) && $ageA == 100 && $overA === null && $newStartA === null,
+        $check($steadyKept == [5000, 'boot-one'] && in_array($waitingId, $aliveA, true) && in_array($endsIn, [499, 500], true) && $contactEnds === true && $ageA == 100 && $overA === null && $newStartA === null,
             'a poke heard while the clock is not trusted lives its time on the steady clock, and a new start of the machine ends it',
-            json_encode([$steadyKept, $aliveA, $endsIn, $ageA, $overA, $newStartA]));
+            json_encode([$steadyKept, $aliveA, $endsIn, $contactEnds, $ageA, $overA, $newStartA]));
 
         // A step of a pairing from a key that is a partner now is looked at as a step, and is no ordinary message (a review
         // of 13 December 2026).
