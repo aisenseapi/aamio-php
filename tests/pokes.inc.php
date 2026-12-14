@@ -437,6 +437,96 @@ echo "pokes\n";
     $check($reused['message_id'] === $first['message_id'] && $reused['reused'] === true && $code($refusal(static fn () => $receiver->pokeAnswer($postId, 'Something else.'))) === 'contact_conflict' && count($bodies($sent['inbox'])) === $before + 1,
         'and the next start finds the same answer, never a second');
 
+    // ------------------------------------------------------------------------- the same board under another name
+    // A review of 14 December 2026. The key of the action holds the board's address as the process was given it, so a
+    // process that was given the same board with its port written out found no first answer, sealed a second one, and
+    // both were delivered. A post id is made from the sender's key and the exact post: the same id is the same
+    // invitation wherever it was read.
+    // The same home in a new process that was given the same board under another name.
+    $renamed = static function (Runtime $runtime, string $path, string $board) use ($open): Runtime {
+        $runtime->close();
+        putenv('AAMIO_BOARD=' . $board);
+        try {
+            return $open($path);
+        } finally {
+            putenv('AAMIO_BOARD');
+        }
+    };
+    $boardOf = new \ReflectionMethod(Runtime::class, 'boardIdentity');
+    $actionOf = new \ReflectionMethod(Runtime::class, 'contactAction');
+    $otherNames = ['https://board.aamio.at:443', 'https://board.AAMIO.at', 'https://board.another-name.test'];
+    foreach ($otherNames as $board) {
+        [$sender, $receiver, , $homeReceiver, $asked] = $pair('open');
+        [$postId, $sent] = $invited($sender, $receiver, $asked);
+        $first = $receiver->pokeAnswer($postId, 'Hi.');
+        $receiver = $renamed($receiver, $homeReceiver, $board);
+        $own = Contact::actionKey($receiver->keys->hash, $boardOf->invoke($receiver), $postId);
+        $same = $receiver->pokeAnswer($postId, 'Hi.');
+        $conflict = $refusal(static fn () => $receiver->pokeAnswer($postId, 'Something else.'));
+        $check($boardOf->invoke($receiver) === $board && $own !== $first['action_id']
+            && [$same['message_id'], $same['action_id'], $same['reused'], $same['outcome']] === [$first['message_id'], $first['action_id'], true, 'delivered']
+            && $code($conflict) === 'contact_conflict' && str_contains($conflict->getMessage(), 'message ' . $first['message_id'])
+            && count($bodies($sent['inbox'])) === 1 && array_keys($receiver->outbox) === [$first['message_id']],
+            'a board given under another name is the same invitation: ' . $board, json_encode([$same, $code($conflict), count($bodies($sent['inbox']))]));
+    }
+
+    [$sender, $receiver, , $homeReceiver, $asked] = $pair('open');
+    [$postId, $sent] = $invited($sender, $receiver, $asked);
+    $first = $receiver->pokeAnswer($postId, 'Hi.');
+    $receiver->outboxForget($first['message_id']);
+    $receiver = $renamed($receiver, $homeReceiver, $otherNames[0]);
+    $reused = $receiver->pokeAnswer($postId, 'Hi.');
+    $conflict = $refusal(static fn () => $receiver->pokeAnswer($postId, 'Something else.'));
+    $check([$reused['message_id'], $reused['outcome'], $reused['reused'], $reused['action_id']] === [$first['message_id'], 'delivered', true, $first['action_id']]
+        && $code($conflict) === 'contact_conflict' && count($bodies($sent['inbox'])) === 1 && array_keys($onDisk($homeReceiver, 'effects.json')) === [$first['action_id']] && $receiver->outbox === [],
+        'a forgotten answer is found under another name of the board, and no second mark is made', json_encode($reused));
+
+    [$sender, $receiver, , $homeReceiver, $asked] = $pair('scope');
+    [$postId, $sent] = $invited($sender, $receiver, $asked);
+    $fake->lost = true;
+    $first = $receiver->pokeAnswer($postId, 'Hi.');
+    $fake->lost = false;
+    $envelope = $receiver->outbox[$first['message_id']]['envelope'];
+    $receiver = $renamed($receiver, $homeReceiver, $otherNames[0]);
+    $reused = $receiver->pokeAnswer($postId, 'Hi.');
+    $receiver->outboxRetry($first['message_id']);
+    $check($first['outcome'] === 'unknown' && [$reused['message_id'], $reused['reused'], $reused['outcome']] === [$first['message_id'], true, 'unknown']
+        && $bodies($sent['inbox']) === [$envelope, $envelope] && $receiver->pokeAnswer($postId, 'Hi.')['outcome'] === 'delivered' && array_keys($receiver->outbox) === [$first['message_id']],
+        'an answer whose outcome is open goes again as the same bytes under another name of the board', json_encode($reused));
+
+    // The other way round: what is found by the poke's id is that poke's answer and never another's.
+    [$sender, $receiver, , $homeReceiver, $asked] = $pair('open');
+    [$one] = $invited($sender, $receiver, $asked, null, 'The one matter.');
+    [$other] = $invited($sender, $receiver, $asked, null, 'The other matter.');
+    $first = $receiver->pokeAnswer($one, 'An answer to the one.');
+    $receiver = $renamed($receiver, $homeReceiver, $otherNames[0]);
+    $second = $receiver->pokeAnswer($other, 'An answer to the other.');
+    $check($one !== $other && $second['reused'] === false && $second['outcome'] === 'delivered' && $second['message_id'] !== $first['message_id']
+        && $receiver->pokeAnswer($one, 'An answer to the one.')['message_id'] === $first['message_id'] && $receiver->pokeAnswer($other, 'An answer to the other.')['message_id'] === $second['message_id']
+        && count($receiver->outbox) === 2, 'two pokes are two invitations under any name of the board');
+
+    [$sender, $receiver, , $homeReceiver, $asked] = $pair('open');
+    [$postId] = $invited($sender, $receiver, $asked);
+    $outbox = $receiver->outbox;
+    $effects = $receiver->effects;
+    $receiver->outbox['m-other'] = ['id' => 'm-other', 'post_id' => $postId, 'action_kind' => 'another_kind', 'action_key' => 'x-1', 'created_at' => 1];
+    $receiver->effects['x-2'] = ['action_kind' => 'another_kind', 'action_key' => 'x-2', 'post_id' => $postId, 'created_at' => 1];
+    $receiver->effects['its-own'] = ['fingerprint' => "an application's", 'post_id' => $postId, 'at' => 1];
+    $none = [$actionOf->invoke($receiver, 'cr-nothing', $postId), $actionOf->invoke($receiver, 'cr-nothing'), $actionOf->invoke($receiver, 'cr-nothing', '')];
+    // A home the defect has been through: two first answers to one poke, under two keys, and the mark of a third.
+    $receiver->outbox['m-b'] = ['id' => 'm-b', 'post_id' => $postId, 'action_kind' => 'contact_reply', 'action_key' => 'cr-b', 'created_at' => 20, 'envelope' => 'e'];
+    $receiver->outbox['m-a'] = ['id' => 'm-a', 'post_id' => $postId, 'action_kind' => 'contact_reply', 'action_key' => 'cr-a', 'created_at' => 10, 'envelope' => 'e'];
+    $receiver->outbox['m-0'] = ['id' => 'm-0', 'post_id' => $postId, 'action_kind' => 'contact_reply', 'action_key' => 'cr-0', 'created_at' => 10, 'envelope' => 'e'];
+    $receiver->effects['cr-m'] = ['action_kind' => 'contact_reply', 'action_key' => 'cr-m', 'post_id' => $postId, 'created_at' => 1, 'message_id' => 'm-m'];
+    $found = [$actionOf->invoke($receiver, 'cr-b', $postId)['id'] ?? null, $actionOf->invoke($receiver, 'cr-m', $postId)['message_id'] ?? null, $actionOf->invoke($receiver, 'cr-nothing', $postId)['id'] ?? null,
+        $actionOf->invoke($receiver, 'cr-nothing', 'another-poke')];
+    unset($receiver->outbox['m-b'], $receiver->outbox['m-a'], $receiver->outbox['m-0']);
+    $found[] = $actionOf->invoke($receiver, 'cr-nothing', $postId)['message_id'] ?? null;
+    $receiver->outbox = $outbox;
+    $receiver->effects = $effects;
+    $check($none === [null, null, null] && $found === ['m-b', 'm-m', 'm-0', null, 'm-m'],
+        'only a first answer is found by its poke: the exact key first, then an entry before a mark, the one made first, and of two made in one second the first by id', json_encode([$none, $found]));
+
     // An application's own record under the key of the action is not a first answer.
     [$postId, $sent] = $invited($sender, $receiver, $asked, 'A fourth');
     $receiver->effectDone(Contact::actionKey($receiver->keys->hash, 'https://board.aamio.at', $postId), ['message_id' => 'm-not-one', 'outcome' => 'delivered'], 'its own');

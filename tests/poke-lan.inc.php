@@ -279,6 +279,30 @@ echo "a poke on the local network\n";
         $mark = array_values(array_filter($effects, static fn (mixed $one): bool => is_array($one) && ($one['post_id'] ?? null) === $poke))[0] ?? [];
         $check($nowhereCode === 'carry_not_sent' && $d->contactList() === [] && ($mark['outcome'] ?? null) === 'never_sent' && ($mark['over'] ?? null) === 'lan' && array_key_exists('message_id', $mark)
             && $mark['message_id'] === null, 'an answer the other machine does not take goes nowhere and holds no contact', json_encode($mark));
+        // The same under another name of the board (a review of 14 December 2026). The mark is kept under a key that holds
+        // the board's address as the process was given it: a process given the same board with its port written out did
+        // not find it, and made a second answer.
+        $d->close();
+        putenv('AAMIO_BOARD=https://board.aamio.at:443');
+        try {
+            $d = $opened[] = $open('d', $portB);
+        } finally {
+            putenv('AAMIO_BOARD');
+        }
+        unset($d->transportService()->environ['AAMIO_BOARD']);
+        $d->client->workBudget = 3;
+        $said = [];
+        foreach (['Andre ord.', 'Hallo?'] as $words) {
+            try {
+                $d->pokeAnswer($poke, $words);
+                $said[] = null;
+            } catch (\Throwable $error) {
+                $said[] = $error instanceof \Aamio\Coded ? $error->errorCode() : get_class($error);
+            }
+        }
+        $marks = array_keys(array_filter((array) json_decode((string) file_get_contents($d->home . DIRECTORY_SEPARATOR . 'effects.json'), true), static fn (mixed $one): bool => is_array($one) && ($one['post_id'] ?? null) === $poke));
+        $check($d->board->host === 'https://board.aamio.at:443' && $said === ['contact_conflict', 'carry_not_sent'] && $marks === [(string) ($mark['action_key'] ?? '')],
+            'an answer on the local network is the same one when the board has another name: other words are refused, and the same words go under the one mark', json_encode([$said, $marks]));
         // As a home that stopped while its answer was being sent leaves it: the mark says attempted, and nothing more is made.
         foreach ($effects as $action => $one) {
             if (is_array($one) && ($one['post_id'] ?? null) === $poke) {

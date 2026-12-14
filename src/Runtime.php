@@ -4133,11 +4133,13 @@ final class Runtime
             return;
         }
         $action = Contact::actionKey($this->keys->hash, $this->boardIdentity(), $postId);
-        $mark = $this->contactAction($action);
+        $mark = $this->contactAction($action, $postId);
         if ($mark === null || array_key_exists('envelope', $mark) || ($mark['over'] ?? null) !== 'lan' || !in_array($mark['outcome'] ?? null, ['unknown', 'attempted'], true)
             || !is_string($mark['message_id'] ?? null)) {
             return;
         }
+        // Written back under the key it was made under, which is another when the board had another name then.
+        $action = self::madeUnder($mark, $action);
         $service = $this->transportService();
         $said = $service->outcome($mark['message_id']);
         if (in_array($said['status'], ['handed_over', 'queued'], true)) {
@@ -4429,7 +4431,7 @@ final class Runtime
         if (($record['role'] ?? null) !== 'answerer') {
             return;
         }
-        $entry = $this->contactAction(Contact::actionKey($this->keys->hash, $this->boardIdentity(), $postId));
+        $entry = $this->contactAction(Contact::actionKey($this->keys->hash, $this->boardIdentity(), $postId), $postId);
         if ($entry === null) {
             return;
         }
@@ -5026,10 +5028,12 @@ final class Runtime
         }
         $action = Contact::actionKey($this->keys->hash, $this->boardIdentity(), $postId);
         $digest = Contact::textDigest($text);
-        $earlier = $this->contactAction($action);
+        $earlier = $this->contactAction($action, $postId);
         if ($earlier !== null) {
             // Before anything is looked up or opened: an answer made earlier has its own kept outcome, also when the
-            // poke has expired since.
+            // poke has expired since. It goes on under the key it was made under, which is another than this process
+            // makes when the board had another name then.
+            $action = self::madeUnder($earlier, $action);
             if (($earlier['request_text_sha256'] ?? null) !== $digest) {
                 throw new CodedInvalidArgument('contact_conflict', 'poke ' . $postId . ' has its first answer already, message ' . ($earlier['id'] ?? $earlier['message_id'] ?? '') . ', with other words, so nothing more was sent. Go on with an ordinary message to the reply address that answer gave');
             }
@@ -5125,8 +5129,8 @@ final class Runtime
     }
 
     /**
-     * The board this home posts to and reads, as it was given: part of a first answer's key, since a post id names a
-     * post on one board.
+     * The board this home posts to and reads, as it was given: part of the key a first answer is kept under. The same
+     * board under another name gives another key, so an answer is looked for by its poke as well (contactAction).
      */
     private function boardIdentity(): string
     {
@@ -5135,8 +5139,17 @@ final class Runtime
         return $board !== '' ? $board : rtrim($this->host, '/');
     }
 
-    /** The first answer already made for this action: its outbox entry, or the mark it left when it was forgotten. */
-    private function contactAction(string $action): ?array
+    /**
+     * The first answer already made for this action: its outbox entry, or the mark it left when it was forgotten.
+     *
+     * With $postId, also one made for the same poke under another key. The key of the action holds the board's address
+     * as this process was given it, so a process that was given the same board with its port written out, in other
+     * letters or under another name made a key of its own, found nothing, and sent a second first answer (a review of
+     * 14 December 2026). A post id is made from the sender's key and the exact post, so the same id is the same
+     * invitation wherever it was read. The answer under the exact key comes first, as it always did; then an entry in
+     * the outbox, then a mark, the one made first of several.
+     */
+    private function contactAction(string $action, ?string $postId = null): ?array
     {
         foreach ($this->outbox as $entry) {
             if (is_array($entry) && ($entry['action_key'] ?? null) === $action) {
@@ -5144,8 +5157,51 @@ final class Runtime
             }
         }
         $kept = $this->effects[$action] ?? null;
+        if (is_array($kept) && ($kept['action_kind'] ?? null) === 'contact_reply') {
+            return $kept;
+        }
+        if ($postId === null || $postId === '') {
+            return null;
+        }
+        foreach ([$this->outbox, $this->effects] as $held) {
+            $first = null;
+            foreach ($held as $one) {
+                if (!is_array($one) || ($one['action_kind'] ?? null) !== 'contact_reply' || ($one['post_id'] ?? null) !== $postId) {
+                    continue;
+                }
+                if ($first === null || self::madeBefore($one, $first)) {
+                    $first = $one;
+                }
+            }
+            if ($first !== null) {
+                return $first;
+            }
+        }
 
-        return is_array($kept) && ($kept['action_kind'] ?? null) === 'contact_reply' ? $kept : null;
+        return null;
+    }
+
+    /** Whether one first answer was made before another: by when, and of two made in one second by its id. */
+    private static function madeBefore(array $one, array $other): bool
+    {
+        $made = static fn (array $entry): float => is_int($entry['created_at'] ?? null) || is_float($entry['created_at'] ?? null) ? (float) $entry['created_at'] : INF;
+        $named = static function (array $entry): string {
+            foreach (['id', 'action_key'] as $field) {
+                if (is_string($entry[$field] ?? null) && $entry[$field] !== '') {
+                    return $entry[$field];
+                }
+            }
+
+            return '';
+        };
+
+        return $made($one) < $made($other) || ($made($one) === $made($other) && strcmp($named($one), $named($other)) < 0);
+    }
+
+    /** The key a first answer was made under, as it holds it itself, or the one this process makes. */
+    private static function madeUnder(array $answer, string $action): string
+    {
+        return is_string($answer['action_key'] ?? null) && $answer['action_key'] !== '' ? $answer['action_key'] : $action;
     }
 
     /** What a first answer was and how it went, as its entry says it, or as the mark of a forgotten one does. */
