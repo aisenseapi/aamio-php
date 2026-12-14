@@ -27,7 +27,7 @@
   },
   "bin": ["bin/aamio"],
   "scripts": {
-    "test": ["php tests/run.php", "php tests/runtime.php"],
+    "test": ["php tests/run.php", "php tests/runtime.php", "php tests/local_status.php"],
     "live": "php tests/live.php",
     "first-exchange": "php tests/first-exchange.php"
   },

@@ -196,6 +196,15 @@ final class Runtime
         $this->archivePolicy = Storage::readPolicy($this->home);
         $this->archiveEnabled = $archive ?? ($this->archivePolicy['mode'] !== 'off');
         $this->takeLock();
+        // The writer of a local status found here is gone, since this process holds the home's lock now. Left as it
+        // was, stopped stood under an owner started without --monitor, and a killed owner's counts read as current
+        // under the one that came after it (a review of 14 December 2026). So it goes, once and only with the lock
+        // held; an owner that monitors writes its own at once. That it could not be removed is trouble for nobody.
+        $snapshot = $this->path(LocalStatus::FILE);
+        clearstatcache(true, $snapshot);
+        if (is_file($snapshot) || is_link($snapshot)) {
+            @unlink($snapshot);
+        }
         try {
             $this->load($tags);
             $this->tidy();
@@ -2797,7 +2806,7 @@ final class Runtime
      */
     public function boardWatch(array $request, int $wait = 0, ?int $timeout = null): array
     {
-        $answer = Http::call('POST', rtrim($this->board->host, '/') . '/watch', Codec::json($request), ['Content-Type' => 'application/json'], $timeout ?? ($wait > 0 ? $wait + 15 : 60), true, true);
+        $answer = Http::call('POST', rtrim($this->board->host, '/') . '/watch', Codec::json($request), ['Content-Type' => 'application/json'], $timeout ?? ($wait > 0 ? $wait + 15 : 60), true, true, $this->monitor);
         $status = (int) ($answer[0] ?? 0);
         $body = $answer[1] ?? null;
         $headers = is_array($answer[2] ?? null) ? $answer[2] : [];
@@ -3150,7 +3159,7 @@ final class Runtime
             $said = $this->discoveryRun !== null ? ($this->discoveryRun)($manifest, $name, $arguments, $untrusted)
                 : AddonProcess::run($manifest, 'command', $name, $arguments, null, null, null, function (string $text): void {
                     $this->logged('discovery: ' . trim($text));
-                }, clockUntrusted: $untrusted);
+                }, clockUntrusted: $untrusted, monitor: $this->monitor);
         } finally {
             AddonProcess::giveBack($manifest->name);
         }
@@ -8010,6 +8019,61 @@ final class Runtime
     ];
 
     private ?TransportService $transports = null;
+    public ?LocalStatus $monitor = null;
+    /** Whether startTransports failed in this process: said in the snapshot as an observation that failed. */
+    private bool $transportsNotStarted = false;
+
+    public function startMonitoring(bool $lan = false): void
+    {
+        if (!$this->ownsHome || $this->homeReleased || $this->monitor !== null) {
+            return;
+        }
+        try {
+            $this->monitor = new LocalStatus($this, $lan);
+            LocalStatus::attach($this->monitor);
+            $this->monitor->tick();
+        } catch (\Throwable) {
+            $this->monitor = null;
+        }
+    }
+
+    /** Local observations only. Never ask a service for fresh information or start a transport here. */
+    public function localObservations(bool $lan): array
+    {
+        $now = time();
+        $presence = 'off';
+        if ($this->presenceFailed) {
+            $presence = 'failed';
+        } elseif ($this->presenceOkAt > 0 && $now >= (int) $this->presenceOkAt && $now - (int) $this->presenceOkAt < self::PRESENCE_TTL) {
+            $presence = 'published';
+        } elseif ($this->presenceAt > 0) {
+            $presence = 'unknown';
+        }
+        $count = static function (\Closure $observe): array|string|null {
+            try {
+                return $observe();
+            } catch (\Throwable) {
+                return 'error';
+            }
+        };
+        $watch = $this->pokesHeld;
+        $board = $watch?->running ? ($watch->retrying ? 'retrying' : 'listening') : 'off';
+
+        return [
+            'listeners' => ['board' => $board, 'lan' => $lan ? 'requested' : 'off'],
+            'presence' => $presence,
+            'pokes' => $count(fn () => $this->pokes()->localCounts($this->boardIdentity(), $now)),
+            'outbox' => $count(function (): array {
+                $pending = $this->outboxPending();
+                $unknown = array_filter($pending, static fn ($e) => in_array(self::outboxOutcome($e), ['attempted', 'unknown'], true));
+
+                return ['pending' => count($pending), 'unknown' => count($unknown)];
+            }),
+            'transports' => $this->transportsNotStarted ? 'error' : $count(fn (): ?array => $this->transports?->localLinkCounts()),
+            'carry' => $this->transportsNotStarted ? 'error' : $count(fn () => $this->transports?->localCarryCounts()),
+            'wake' => null,
+        ];
+    }
     /** When pumpTransports pumps again after a round that failed, on the monotonic clock. */
     private float $transportsRestUntil = 0.0;
 
@@ -8117,6 +8181,7 @@ final class Runtime
     /** For serve: the transports bound to partners, started. Whether any run. */
     public function startTransports(): bool
     {
+        $this->transportsNotStarted = false;
         try {
             $service = $this->transportService();
             if ($service->bound()) {
@@ -8125,6 +8190,7 @@ final class Runtime
                 return $service->isRunning();
             }
         } catch (\Throwable $error) {
+            $this->transportsNotStarted = true;
             $this->noteTrouble('transports', 'not_started', 'the transports could not be started: ' . (new \ReflectionClass($error))->getShortName() . ': ' . $error->getMessage() . '. Nothing goes over them in this process, and partners bound to them are not sent to.');
         }
 
@@ -8620,6 +8686,9 @@ final class Runtime
     {
         if ($this->ownsHome) {
             $this->stopTransports();
+            // The local status says stopped as this owner's last write: after the transports have stopped, so that
+            // a reader who sees it finds the home free a moment later, and while the home is still this process's.
+            $this->monitor?->close();
         }
         // Only what this runtime took. Closed a second time, after another
         // runtime in this process had taken the home, it deleted that one's

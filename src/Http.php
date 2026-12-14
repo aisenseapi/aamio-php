@@ -24,13 +24,32 @@ final class Http
      */
     public static $override = null;
 
+    /** The exit code this process is to end with, once it has been told to end; null until then. */
+    private static ?int $ending = null;
+    /** How many calls are under way. */
+    private static int $under = 0;
+
+    /**
+     * The process ends with $code, as soon as it can: now, unless a call is under way. For Ctrl+C on Windows, whose
+     * handler PHP runs between two steps of its own. During a call that is inside the call's report of its progress,
+     * and an exit from there is held back until the answer has come: for the whole wait of a watch. So the report
+     * gives the call up instead, and the process ends when the call has come back (a review of 14 December 2026).
+     */
+    public static function endWith(int $code): void
+    {
+        self::$ending ??= $code;
+        if (self::$under === 0) {
+            exit(self::$ending);
+        }
+    }
+
     /**
      * With $raw, an answer that came is given as the text it was, undecoded: for a caller that reads its JSON with the
      * objects as objects, where {} and [] are two values.
      *
      * @return array{0:int,1:mixed,2:array<string,string>}
      */
-    public static function call(string $method, string $url, ?string $body = null, array $headers = [], int $timeout = 40, bool $keepStatus = false, bool $raw = false): array
+    public static function call(string $method, string $url, ?string $body = null, array $headers = [], int $timeout = 40, bool $keepStatus = false, bool $raw = false, ?LocalStatus $monitor = null): array
     {
         if (self::$override !== null) {
             return (self::$override)($method, $url, $body, $headers, $timeout);
@@ -70,7 +89,24 @@ final class Http
         if ($body !== null) {
             curl_setopt($handle, CURLOPT_POSTFIELDS, $body);
         }
-        $text = curl_exec($handle);
+        if ($monitor !== null || LocalStatus::beating()) {
+            curl_setopt($handle, CURLOPT_NOPROGRESS, false);
+            curl_setopt($handle, CURLOPT_PROGRESSFUNCTION, static function () use ($monitor): int {
+                $monitor !== null ? $monitor->tick() : LocalStatus::beat();
+
+                // Anything but 0 gives the call up: the process has been told to end.
+                return self::$ending === null ? 0 : 1;
+            });
+        }
+        self::$under++;
+        try {
+            $text = curl_exec($handle);
+        } finally {
+            self::$under--;
+        }
+        if (self::$ending !== null && self::$under === 0) {
+            exit(self::$ending);
+        }
         // The handle goes when it goes out of scope. curl_close() has done
         // nothing since PHP 8.0 and is deprecated from 8.5, where its notice
         // was printed ahead of the JSON the command line answers with (C1 of

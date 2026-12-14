@@ -116,7 +116,7 @@ final class Storage
      * file is in place. A refusal that lasts longer, a refusal on another system and any other failure give false at
      * once, with PHP's message as the last error, as rename alone did.
      */
-    public static function replace(string $source, string $target): bool
+    public static function replace(string $source, string $target, ?int $tries = null): bool
     {
         $rename = self::$replaceWith['rename'] ?? static fn (string $from, string $to): bool => @rename($from, $to);
         $pause = self::$replaceWith['pause'] ?? static function (int $microseconds): void {
@@ -130,7 +130,7 @@ final class Storage
             }
             // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32): a file another program has open.
             $held = preg_match('/\(code: (?:5|32)\)\z/', (string) (error_get_last()['message'] ?? '')) === 1;
-            if (!$windows || !$held || $attempt >= self::REPLACE_TRIES) {
+            if (!$windows || !$held || $attempt >= ($tries ?? self::REPLACE_TRIES)) {
                 return false;
             }
             $pause(self::REPLACE_PAUSE_US);

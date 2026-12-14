@@ -36,10 +36,10 @@ declare(strict_types=1);
  *   (a key given to scope add stays in the shell history, so scope share from runtime to runtime is better)
  *   scope card NAME [--name CARD] [--valid-for SECONDS] [--via MEDIA] [--once]   (the signed card of a scope made here, and its proof)
  *   (scope card: --name is a name the readers may keep the scope under, --valid-for how many seconds the signed card is good, 60 to 86400, 3600 if left out, and --via the media you prefer answers over, alone and in order, separated by commas, as lan,internet: where you are reached on each comes from this machine's transports)
- *   poke list | poke show ID | poke watch | poke door SCOPE [--off] | poke listen on|off | poke clock [trusted|untrusted]
+ *   poke list | poke show ID | poke watch [--monitor] | poke door SCOPE [--off] | poke listen on|off | poke clock [trusted|untrusted]
  *   (poke clock: untrusted, on a machine whose date is wrong, measures a poke heard on the local network from when it came, and leaves the end of a card heard there to the machine that made it; left out, it says which it is)
  *   poke send [--to PREFIX|NAME] [--scope NAME] [--door NAME] [--card CARD --proof PROOF [--over lan]] [--title TEXT] [--text TEXT] [--ttl SECONDS] [--lang TAG]
- *   poke hear --bind IP [--broadcast IP/PREFIX] [--port PORT] [--seconds N]
+ *   poke hear --bind IP [--broadcast IP/PREFIX] [--port PORT] [--seconds N] [--monitor]
  *   (--over lan sends the poke as a datagram on the local network to the place the card names there, with
  *   aamio-discovery, and the answer comes over aamio-lan, with no service between; poke hear hears the pokes sent to
  *   this machine there for a while, checks each one's signature, card and time here, and keeps it as a poke from the
@@ -57,7 +57,8 @@ declare(strict_types=1);
  *   board or in a scope, or through a door they gave out, and lives an hour unless --ttl says less; poke answer is
  *   your one first answer, sealed to its sender: the same words again give the same message and how it went, and
  *   other words are refused)
- *   outbox pending | outbox retry [--id ID] | outbox forget ID | serve
+ *   outbox pending | outbox retry [--id ID] | outbox forget ID | serve [--monitor]
+ *   status [--json]              (read private counts written with --monitor without opening this home)
  *   addon list                   (the add-ons installed beside aamio, and which of them run here)
  *   addon enable NAME            (let an installed add-on run here; disable takes it out again)
  *   addon NAME ...               (an add-on's commands: aamio addon domain --help with Domain Keys)
@@ -90,6 +91,7 @@ use Aamio\CodedInvalidArgument;
 use Aamio\Compat;
 use Aamio\GateStop;
 use Aamio\Http;
+use Aamio\LocalStatus;
 use Aamio\McpServer;
 use Aamio\Runtime;
 use Aamio\SendFailed;
@@ -152,7 +154,15 @@ function csv(?string $text): ?array
     return array_values(array_filter(array_map('trim', explode(',', $text)), static fn (string $t): bool => $t !== ''));
 }
 
-[$args, $opts] = parse(array_slice($argv, 1), ['no-archive', 'anchor', 'all', 'help', 'version', 'readable', 'allow-secret', 'off', 'once', 'no']);
+$everywhere = ['no-archive', 'anchor', 'all', 'help', 'version', 'readable', 'allow-secret', 'off', 'once', 'no'];
+// --monitor and --json are switches of the commands that have them, and of no other: read as switches on every
+// command line, the word after one of them became a word of the command, also for an add-on's command with an option
+// of that name (a review of 14 December 2026). So the line is read with them to see which command it is, and as it
+// always was read when it is another.
+[$args, $opts] = parse(array_slice($argv, 1), [...$everywhere, 'monitor', 'json']);
+if (!(in_array($args[0] ?? null, ['status', 'serve'], true) || (($args[0] ?? null) === 'poke' && in_array($args[1] ?? null, ['watch', 'hear'], true)))) {
+    [$args, $opts] = parse(array_slice($argv, 1), $everywhere);
+}
 // An option that takes a value, given without one, is refused before anything
 // is read or written: `--home` alone would otherwise mean the default home.
 foreach (['home' => 'DIR', 'host' => 'URL', 'tags' => 'a,b'] as $takesValue => $what) {
@@ -161,6 +171,20 @@ foreach (['home' => 'DIR', 'host' => 'URL', 'tags' => 'a,b'] as $takesValue => $
     }
 }
 $command = $args[0] ?? null;
+// Early even when add-ons cannot load. Reading an existing owner must never take its lock.
+if ($command === 'status') {
+    $usage = 'aamio [--home DIR] status [--json]';
+    if (isset($opts['help']) || ($args[1] ?? null) === '-h') {
+        fwrite(STDOUT, $usage . "\n");
+        exit(0);
+    }
+    if (count($args) !== 1 || array_diff(array_keys($opts), ['home', 'json', 'host', 'tags', 'no-archive'])
+        || ($opts['json'] ?? true) !== true) {
+        fail($usage, 2);
+    }
+    out(LocalStatus::read($opts['home'] ?? Runtime::homeDir()));
+    exit(0);
+}
 // As aamio-python and the Node runtime print it. It printed the help instead
 // (a check of 13 November 2026).
 if ($command === null && ($opts['version'] ?? null) === true) {
@@ -260,7 +284,7 @@ if ($command !== 'addon') {
         'init' => [[], 0, ['archive'], []],
         'whoami' => [[], 0, [], []],
         'doctor' => [[], 0, [], []],
-        'serve' => [[], 0, [], []],
+        'serve' => [[], 0, [], ['monitor']],
         'partner add' => [['name', 'key'], 0, [], []],
         'partner list' => [[], 0, [], []],
         'partner remove' => [['name'], 0, [], []],
@@ -297,12 +321,12 @@ if ($command !== 'addon') {
         'transport unbind' => [['partner', 'transport'], 1, [], []],
         'poke list' => [[], 0, [], []],
         'poke show' => [['id'], 0, [], []],
-        'poke watch' => [[], 0, [], []],
+        'poke watch' => [[], 0, [], ['monitor']],
         'poke door' => [['scope'], 0, [], ['off']],
         'poke listen' => [['state'], 0, [], []],
         'poke clock' => [['state'], 1, [], []],
         'poke send' => [[], 0, ['to', 'scope', 'door', 'card', 'proof', 'title', 'text', 'ttl', 'lang', 'over'], []],
-        'poke hear' => [[], 0, ['bind', 'broadcast', 'port', 'seconds'], []],
+        'poke hear' => [[], 0, ['bind', 'broadcast', 'port', 'seconds'], ['monitor']],
         'poke answer' => [['id'], 0, ['text'], []],
         'poke pair' => [['id'], 0, ['code', 'name'], ['no']],
     ];
@@ -609,6 +633,25 @@ try {
 // inside try never reaches finally, so a command that failed on its arguments
 // used to leave the home locked.
 register_shutdown_function([$runtime, 'close']);
+if ($command !== 'addon' && isset($opts['monitor'])) {
+    $runtime->startMonitoring($used === 'poke hear');
+    // Ctrl+C on Windows ends a process where it stands, with no shutdown function run: the local status went on
+    // saying running for half a minute after the only way there is to end a watch (a review of 14 December 2026).
+    // With a handler the process ends through the shutdown function above, which says stopped and lets go of the
+    // home, and with the exit code Windows gives a process ended that way. Only for an owner that monitors, whose
+    // waits are short: PHP runs the handler between two steps of its own, never inside a wait, and a call to the
+    // service that is under way is given up for it (Http::endWith). Where no handler can be set, nothing is
+    // different: the snapshot expires on its clocks, as after any sudden end.
+    if ($runtime->monitor !== null && PHP_OS_FAMILY === 'Windows' && function_exists('sapi_windows_set_ctrl_handler')) {
+        try {
+            @sapi_windows_set_ctrl_handler(static function (int $event): void {
+                // STATUS_CONTROL_C_EXIT, as the system's own handler ends it.
+                Http::endWith(-1073741510);
+            });
+        } catch (\Throwable) {
+        }
+    }
+}
 
 try {
     switch ($command) {

@@ -81,6 +81,32 @@ final class TransportService
     }
 
     /**
+     * For the local status: a transport is up once it has said ready and while it does not say down, and down
+     * otherwise, as one that waits to start again is (a review of 14 December 2026). status() says up from the
+     * moment its process has described itself.
+     */
+    public function localLinkCounts(): array
+    {
+        $up = 0;
+        foreach ($this->running as $entry) {
+            $process = $entry['process'] ?? null;
+            $up += ($entry['carrier'] ?? null) !== null && $process instanceof TransportProcess && $process->readied && !$process->saysDown() ? 1 : 0;
+        }
+
+        return ['up' => $up, 'down' => count($this->running) - $up];
+    }
+
+    public function localCarryCounts(): ?array
+    {
+        if ($this->state === null) {
+            return null;
+        }
+        $counts = array_count_values(array_column($this->outbox(), 'outcome'));
+
+        return ['awaiting_receipt' => $counts['waiting'] ?? 0, 'unknown' => $counts['unknown'] ?? 0];
+    }
+
+    /**
      * Whether some partner in the address book is bound to a transport, or a live contact is reached on the local
      * network; transport_config_unreadable when that cannot be known.
      */
@@ -720,6 +746,7 @@ final class TransportService
             if (self::now() >= $until) {
                 return false;
             }
+            LocalStatus::beat();
             $this->pump(0.05);
             if ($this->running === [] || !$this->isRunning()) {
                 usleep(50000);
@@ -878,6 +905,8 @@ final class TransportService
         if ($outcome === 'waiting') {
             $outcome = $current !== null && $current->handedOver($key) ? 'handed_over' : 'queued';
         }
+
+        $this->runtime->monitor?->sent($name, $outcome, strlen($envelope), (self::now() - $began) * 1000);
 
         return ['via' => $name, 'profile' => $route['profile'], 'mark' => $key, 'status' => $outcome, 'sha256' => $written['sha256'],
             'bytes' => strlen($envelope), 'sealed' => ord($envelope[strlen(Carry::MAGIC)]) === Carry::SEALED, 'waited' => (int) ($until - $began), 'ended' => $ended];

@@ -153,8 +153,11 @@ final class Gate
                 return (string) $n;
             }
             // Every 65536 attempts, a tenth of a second or so here.
-            if ($deadline !== null && ($n & 0xFFFF) === 0xFFFF && microtime(true) > $deadline) {
-                return null;
+            if (($n & 0xFFFF) === 0xFFFF) {
+                LocalStatus::beat();
+                if ($deadline !== null && microtime(true) > $deadline) {
+                    return null;
+                }
             }
         }
     }

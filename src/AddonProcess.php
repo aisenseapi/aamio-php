@@ -467,7 +467,7 @@ final class AddonProcess
      * @return array<string, mixed>
      */
     public static function run(AddonManifest $manifest, string $kind, string $name, array $arguments, ?array $subject = null, ?string $ownKey = null, ?string $stateDir = null, ?callable $stderr = null, ?int $deadline = null, bool $declared = true, ?array $here = null, ?array $media = null,
-        bool $clockUntrusted = false): array
+        bool $clockUntrusted = false, ?LocalStatus $monitor = null): array
     {
         $deadline ??= $manifest->deadline;
         $request = [
@@ -537,6 +537,7 @@ final class AddonProcess
         $stopped = null;
         $exit = null;
         while (true) {
+            $monitor !== null ? $monitor->tick() : LocalStatus::beat();
             $status = proc_get_status($process);
             if ($status['running'] !== true) {
                 $exit = $status['exitcode'];

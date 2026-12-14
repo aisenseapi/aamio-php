@@ -399,6 +399,12 @@ final class TransportProcess
 
     // --------------------------------------------------- room and frames --
 
+    /** Whether the transport said its medium is down and has not said up since. */
+    public function saysDown(): bool
+    {
+        return $this->downSince !== null;
+    }
+
     public function room(): int
     {
         $free = $this->credit - ($this->written - $this->sendsRead);

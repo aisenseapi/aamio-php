@@ -55,6 +55,8 @@ final class Pokes
 
     /** A watch in the foreground runs in this process: poke watch. */
     public bool $running = false;
+    public bool $retrying = false;
+    private bool $boardReady = false;
 
     public function __construct(private readonly Runtime $rt)
     {
@@ -620,6 +622,43 @@ final class Pokes
         return $records;
     }
 
+    /** Count reservations, not just delivered replies. An older home may have a different board spelling. */
+    public function localCounts(string $board, int $now): array
+    {
+        $actions = $reserved = [];
+        foreach ([$this->rt->outbox, $this->rt->effects] as $index => $entries) {
+            foreach ($entries as $id => $entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+                if ($index === 0 && is_string($entry['action_key'] ?? null)) {
+                    $actions[$entry['action_key']] = true;
+                }
+                if (($entry['action_kind'] ?? null) !== 'contact_reply') {
+                    continue;
+                }
+                if ($index === 1) {
+                    $actions[$id] = true;
+                }
+                if (is_string($entry['post_id'] ?? null)) {
+                    $reserved[$entry['post_id']] = true;
+                }
+            }
+        }
+        $live = $unanswered = 0;
+        foreach ($this->state()->pokes as $id => $record) {
+            if ($this->left($record, $now) <= 0) {
+                continue;
+            }
+            ++$live;
+            if (!isset($reserved[$id]) && !isset($actions[Contact::actionKey($this->rt->keys->hash, $board, (string) $id)])) {
+                ++$unanswered;
+            }
+        }
+
+        return ['live' => $live, 'unanswered' => $unanswered];
+    }
+
     /** @return list<\stdClass> */
     public function live(): array
     {
@@ -691,6 +730,7 @@ final class Pokes
      */
     public function takePage(mixed $data, array $where, ?callable $onPoke = null): void
     {
+        $this->boardReady = false;
         $answers = $data instanceof \stdClass ? ($data->places ?? null) : null;
         $next = $data instanceof \stdClass ? ($data->next ?? null) : null;
         if (!Contact::isList($answers) || count($answers) !== count($where) || !is_int($next) || $next < 0) {
@@ -733,6 +773,7 @@ final class Pokes
                 }
             }
         }
+        $this->boardReady = $whole;
     }
 
     // ----------------------------------------------------------- listening --
@@ -747,10 +788,23 @@ final class Pokes
      */
     public function run(callable $stopped, ?callable $onPoke = null, ?callable $pause = null): void
     {
-        $pause ??= static function (float $seconds): void {
-            usleep((int) round($seconds * 1000000));
+        $pause ??= function (float $seconds) use ($stopped): void {
+            if ($this->rt->monitor === null) {
+                usleep((int) round($seconds * 1000000));
+
+                return;
+            }
+            $until = hrtime(true) / 1e9 + $seconds;
+            while (!$stopped() && ($remaining = $until - hrtime(true) / 1e9) > 0) {
+                usleep((int) round(min(1.0, $remaining) * 1000000));
+                $this->rt->monitor->tick();
+            }
         };
         $this->running = true;
+        // A pending connection or an HTTP 200 with an invalid page is not evidence of listening.
+        $this->boardReady = false;
+        $this->retrying = true;
+        $this->rt->monitor?->sample();
         $tries = 0;
         $troubled = false;
         try {
@@ -759,6 +813,13 @@ final class Pokes
                 try {
                     $asked = microtime(true);
                     [$status, $data, $headers] = $this->readOnce(self::WAIT, $onPoke);
+                    $retrying = $status !== 200 || !$this->boardReady;
+                    if ($retrying !== $this->retrying) {
+                        $this->retrying = $retrying;
+                        $this->rt->monitor?->sample();
+                    } else {
+                        $this->rt->monitor?->tick();
+                    }
                     if ($status === 200) {
                         $tries = 0;
                         if ($troubled) {
@@ -784,6 +845,10 @@ final class Pokes
                 } catch (\Throwable $error) {
                     // The listener is what would say that it stopped, so it says so and tries again.
                     $failed = self::said($error);
+                    if (!$this->retrying) {
+                        $this->retrying = true;
+                        $this->rt->monitor?->sample();
+                    }
                 }
                 if ($stopped()) {
                     return;
@@ -798,6 +863,8 @@ final class Pokes
             }
         } finally {
             $this->running = false;
+            $this->retrying = false;
+            $this->boardReady = false;
         }
     }
 }

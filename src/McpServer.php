@@ -93,6 +93,8 @@ final class McpServer
     private bool $transporting = false;
     /** @var resource|null the process that reads standard input on Windows and passes it on, while transports run */
     private $relay = null;
+    /** Whether waiting on standard input failed once: the monitor then gets its turn only while a call is served. */
+    private bool $inputCannotBeWaitedOn = false;
     /** @var array<string, array> The core's tools by name, as mcp-tools.json has them, to check a call's arguments against. */
     private array $core = [];
 
@@ -1337,24 +1339,41 @@ final class McpServer
      * While transports run, the next line is waited for in short waits with a round of the transports between them:
      * nothing runs in the background here, and a partner's ask that came meanwhile is answered without a call. Where
      * standard input cannot be waited on that way, that is said once, and the transports run while a call is served.
+     *
+     * With --monitor the same waits give the monitor its turn, also where no transport runs. With $pump false they
+     * give it its turn and nothing else: while the user is asked something, the transports are not pumped.
      */
-    private function waitForInput(): void
+    private function waitForInput(bool $pump = true): void
     {
-        while ($this->transporting) {
+        while (($pump && $this->transporting) || ($this->runtime->monitor !== null && !$this->inputCannotBeWaitedOn)) {
+            $this->runtime->monitor?->tick();
             $read = [$this->in];
             $write = null;
             $except = null;
-            $ready = @stream_select($read, $write, $except, 0, 20000);
+            try {
+                $ready = @stream_select($read, $write, $except, 0, $pump && $this->transporting ? 20000 : 250000);
+            } catch (\ValueError) {
+                // A stream that is no descriptor is not refused with false: PHP 8 throws, as no stream was passed.
+                $ready = false;
+            }
             if ($ready === false) {
-                $this->transporting = false;
-                $this->runtime->logged('standard input cannot be waited on here, so the transports run only while a call is served');
+                // Said once, and only of transports that run: with the monitor alone it was said at every line,
+                // of transports nobody had bound (a review of 14 December 2026). The monitor then gets its turn
+                // while a call is served, and its snapshot expires on its clocks while nothing comes.
+                $this->inputCannotBeWaitedOn = true;
+                if ($this->transporting) {
+                    $this->transporting = false;
+                    $this->runtime->logged('standard input cannot be waited on here, so the transports run only while a call is served');
+                }
 
                 return;
             }
             if ($ready > 0) {
                 return;
             }
-            $this->runtime->pumpTransports(0.03);
+            if ($pump && $this->transporting) {
+                $this->runtime->pumpTransports(0.03);
+            }
         }
     }
 
@@ -1391,7 +1410,15 @@ final class McpServer
         $this->asked++;
         $id = 'aamio-' . $this->asked;
         $this->send(['jsonrpc' => '2.0', 'id' => $id, 'method' => $method, 'params' => $params]);
-        while (($line = fgets($this->in)) !== false) {
+        while (true) {
+            if ($this->runtime->monitor !== null) {
+                // The monitor gets its turn while the user is asked. The transports do not: they never did here.
+                $this->waitForInput(false);
+            }
+            $line = fgets($this->in);
+            if ($line === false) {
+                break;
+            }
             $message = json_decode($line, true);
             if (!is_array($message) || array_is_list($message)) {
                 if (trim($line) !== '') {
@@ -1457,6 +1484,7 @@ final class McpServer
         $this->out = $out;
         // The owner runs the transports bound to partners for as long as it serves (B2).
         $this->transporting = $this->runtime->startTransports();
+        $this->runtime->monitor?->sample();
         if ($this->transporting && PHP_OS_FAMILY === 'Windows' && $in === STDIN) {
             $this->relayInput();
         }
