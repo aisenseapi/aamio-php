@@ -340,7 +340,10 @@ final class CarryState
             } finally {
                 umask($mask);
             }
-            if ($written === false || !@rename($tmp, $this->path)) {
+            // Tried again on Windows while another program holds the file for a moment, as every other file of the
+            // home is: one refusal ended the command that asked, and nothing more was taken or sent by its process
+            // (a review of 14 December 2026).
+            if ($written === false || !Storage::replace($tmp, $this->path)) {
                 // What is in memory may now hold what the file does not: nothing more is answered from it.
                 $this->broken = true;
                 throw new CarryRefused('carry_storage_failed', $this->path . ' could not be written');

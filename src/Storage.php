@@ -815,7 +815,7 @@ final class Storage
             } finally {
                 umask($mask);
             }
-            if ($written === false || !@rename($path . '.tmp', $path)) {
+            if ($written === false || !self::replace($path . '.tmp', $path)) {
                 throw new \RuntimeException('could not rewrite ' . $path);
             }
         }

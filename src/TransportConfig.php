@@ -63,7 +63,7 @@ final class TransportConfig
         } finally {
             umask($mask);
         }
-        if ($written === false || !@rename($tmp, $path)) {
+        if ($written === false || !Storage::replace($tmp, $path)) {
             throw new CodedRuntime('not_saved', $path . ' could not be written, so it is as it was. Free the disk, or give this user write access to ' . $this->dir . ', and do it again.');
         }
     }
