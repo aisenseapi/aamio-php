@@ -376,7 +376,8 @@ echo "transports: where things are reached\n";
         $try(static fn () => $a->transportService()->send($bPk, 'hei', 4));
         $said = (string) $thrown?->getMessage();
         $check($thrown !== null && Runtime::errorCode($thrown) === 'carry_not_sent'
-            && $said === 'the partner did not answer on lan within 4 seconds, so nothing was sent. Its aamio has to be within reach of lan and running, as aamio serve or aamio read --wait, '
+            && $said === 'no session opened on lan within 4 seconds, so nothing was sent. If you started many sessions, the receiver may have reached its limit of 10 session requests'
+                . ' per minute from one partner. Wait a minute before starting more sessions. Its aamio has to be within reach of lan and running, as aamio serve or aamio read --wait, '
                 . 'with this key bound to lan. lan said of the last frame it could not send: no broadcast and no peers: a frame to nobody in particular has nowhere to go',
             'a send that found nobody says what the transport said of the last frame, and nothing of the same network', $said);
         $a->close();

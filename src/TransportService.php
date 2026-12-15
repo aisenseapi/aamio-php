@@ -878,7 +878,9 @@ final class TransportService
         };
         if (!$this->wait($opened, $until)) {
             $hint = $stretch ? '' : $this->notSentHint($name, $pk, $content, $until - $began);
-            throw new CodedRuntime('carry_not_sent', 'the partner did not answer on ' . $name . ' within ' . (int) ($until - $began) . ' seconds, so nothing was sent.' . $hint
+            throw new CodedRuntime('carry_not_sent', 'no session opened on ' . $name . ' within ' . (int) ($until - $began) . ' seconds, so nothing was sent.' . $hint
+                . ' If you started many sessions, the receiver may have reached its limit of ' . CarryState::ASKS_PER_MINUTE . ' session requests'
+                . ' per minute from one partner. Wait a minute before starting more sessions.'
                 . ' Its aamio has to be within reach of ' . $name . ' and running, as aamio serve or aamio read --wait, with this key bound to ' . $name . $this->transportSaid($name, $began));
         }
         $carrier = $this->carrierOf($name);
