@@ -10,8 +10,8 @@ namespace Aamio;
  * Only the process that owns the home runs them (B2). This runtime has no threads, so nothing pumps the carriers
  * behind the caller's back: whoever waits pumps. A send waits for its challenge and its receipt by pumping, a read
  * that waits pumps between its short waits on the inbox, and aamio serve pumps while it waits for the next line. A
- * transport that stops is started again after 1, 5 and 30 seconds, and left down after three stops in ten minutes;
- * one no partner in the address book is bound to any more is stopped, and one bound meanwhile is started; every
+ * transport that crashes three times in ten minutes is left down. A transport reporting a continuous outage is
+ * retried with a bounded delay, independently of crashes. One no partner is bound to any more is stopped. Every
  * transport stops with the owner. The same as aamio-python's transports.Service.
  *
  * Where things are reached is kept in the home as hints (TransportConfig): where a transport says it is reached, for
@@ -20,9 +20,12 @@ namespace Aamio;
  */
 final class TransportService
 {
+    private const RETRY_DOWN = [1, 5, 30, 60, 120];
+    /** @var callable(): float monotonic time for restart decisions and the corresponding status */
+    private $restartClock;
     public readonly TransportConfig $config;
     private ?CarryState $state = null;
-    /** @var array<string, array{manifest: ?AddonTransport, process: ?TransportProcess, carrier: ?Carrier, crashes: list<float>, next: float, down: ?string}> */
+    /** @var array<string, array{manifest: ?AddonTransport, process: ?TransportProcess, carrier: ?Carrier, crashes: list<float>, next: float, down: ?string, outage?: array{at: float, step: int}, reportedUp?: bool}> */
     public array $running = [];
     /** Whether start has been called and stop has not since: pumped from then on, also while no transport runs for a time. */
     public bool $started = false;
@@ -50,8 +53,9 @@ final class TransportService
     public ?array $environ = null;
     private float $knownAt = 0.0;
 
-    public function __construct(private Runtime $runtime)
+    public function __construct(private Runtime $runtime, ?callable $restartClock = null)
     {
+        $this->restartClock = $restartClock ?? static fn (): float => self::now();
         $this->config = new TransportConfig($runtime->home);
     }
 
@@ -80,20 +84,13 @@ final class TransportService
         return $this->state ??= new CarryState($this->runtime->keys, $this->config->statePath());
     }
 
-    /**
-     * For the local status: a transport is up once it has said ready and while it does not say down, and down
-     * otherwise, as one that waits to start again is (a review of 14 December 2026). status() says up from the
-     * moment its process has described itself.
-     */
+    /** The local snapshot keeps counts only, with the same readiness rule as status(). */
     public function localLinkCounts(): array
     {
-        $up = 0;
-        foreach ($this->running as $entry) {
-            $process = $entry['process'] ?? null;
-            $up += ($entry['carrier'] ?? null) !== null && $process instanceof TransportProcess && $process->readied && !$process->saysDown() ? 1 : 0;
-        }
+        $rows = $this->status();
+        $up = count(array_filter($rows, static fn (string $state): bool => $state === 'up'));
 
-        return ['up' => $up, 'down' => count($this->running) - $up];
+        return ['up' => $up, 'down' => count($rows) - $up];
     }
 
     public function localCarryCounts(): ?array
@@ -555,7 +552,7 @@ final class TransportService
      */
     private function startDue(): void
     {
-        $now = self::now();
+        $now = ($this->restartClock)();
         // Each entry as it is now, not as it was when the round began: a round called from a callback inside this one can
         // have started a transport meanwhile, and a copy taken at the start would start it a second time.
         foreach (array_keys($this->running) as $name) {
@@ -599,10 +596,11 @@ final class TransportService
                 }
                 $this->running[$name]['carrier'] = $carrier;
                 $this->running[$name]['process'] = $process;
+                $this->running[$name]['reportedUp'] = false;
             } catch (TransportFailed $error) {
                 $process->stop();
                 if ($this->owns($name)) {
-                    $this->crashed($name, $error);
+                    $this->failed($name, $error);
                 }
                 continue;
             } catch (\RuntimeException | \InvalidArgumentException $error) {
@@ -616,10 +614,6 @@ final class TransportService
                 continue;
             } finally {
                 unset($this->starting[$name]);
-            }
-            $this->runtime->logged('transport ' . $name . ': up');
-            if (!$this->owns($name)) {
-                continue;
             }
             $this->checkWindows($name, $carrier);
         }
@@ -680,7 +674,7 @@ final class TransportService
         }
     }
 
-    private function crashed(string $name, \Throwable $error): void
+    private function failed(string $name, TransportFailed $error): void
     {
         if ($this->stopped || !isset($this->running[$name])) {
             // Stopped, or no longer wanted, from a callback meanwhile: nothing of it is left to count.
@@ -690,11 +684,22 @@ final class TransportService
         if ($entry['process'] !== null) {
             $entry['process']->stop();
         }
-        $now = self::now();
-        $crashes = array_values(array_filter($entry['crashes'], static fn (float $at): bool => $now - $at < Transports::CRASH_WINDOW));
-        $crashes[] = $now;
+        $now = ($this->restartClock)();
         $this->running[$name]['process'] = null;
         $this->running[$name]['carrier'] = null;
+        if ($error->reportedDown) {
+            // B2: one timer and one bounded step per binding. Do not spend or clear the crash budget.
+            $previous = $entry['outage'] ?? null;
+            $step = $previous !== null && $now - $previous['at'] < Transports::CRASH_WINDOW ? $previous['step'] : 0;
+            $after = self::RETRY_DOWN[$step];
+            $this->running[$name]['outage'] = ['at' => $now, 'step' => min($step + 1, count(self::RETRY_DOWN) - 1)];
+            $this->running[$name]['next'] = $now + $after;
+            $this->runtime->logged('transport ' . $name . ': down: ' . $error->getMessage() . ', retry in ' . $after . ' seconds');
+
+            return;
+        }
+        $crashes = array_values(array_filter($entry['crashes'], static fn (float $at): bool => $now - $at < Transports::CRASH_WINDOW));
+        $crashes[] = $now;
         $this->running[$name]['crashes'] = $crashes;
         if (count($crashes) >= Transports::CRASHES_MOST) {
             $this->running[$name]['down'] = 'it stopped ' . Transports::CRASHES_MOST . ' times in ' . intdiv(Transports::CRASH_WINDOW, 60) . ' minutes, last: ' . $error->getMessage() . '. It stays down until aamio starts again';
@@ -730,7 +735,16 @@ final class TransportService
             try {
                 $entry['carrier']->pump($timeout);
             } catch (TransportFailed $failed) {
-                $this->crashed($name, $failed);
+                $this->failed($name, $failed);
+                continue;
+            }
+            // A describe is not a ready. The pump or a callback inside it can stop or replace this process.
+            $process = $entry['process'] ?? null;
+            if ($process instanceof TransportProcess && ($this->running[$name]['process'] ?? null) === $process
+                && !($this->running[$name]['reportedUp'] ?? false) && $process->readied && !$process->saysDown() && !$process->waitingForReadyAfterDown()) {
+                // Set this before logging since a callback may pump again.
+                $this->running[$name]['reportedUp'] = true;
+                $this->runtime->logged('transport ' . $name . ': up');
             }
         }
         $this->startDue();
@@ -748,7 +762,8 @@ final class TransportService
             }
             LocalStatus::beat();
             $this->pump(0.05);
-            if ($this->running === [] || !$this->isRunning()) {
+            // A pending restart keeps isRunning() true but has no process on which pump can wait.
+            if (array_filter($this->running, static fn (array $entry): bool => $entry['carrier'] !== null) === []) {
                 usleep(50000);
             }
         }
@@ -798,8 +813,22 @@ final class TransportService
     public function status(): array
     {
         $rows = [];
+        $now = ($this->restartClock)();
         foreach ($this->running as $name => $entry) {
-            $rows[$name] = $entry['carrier'] !== null ? 'up' : 'down: ' . ($entry['down'] ?? 'waiting to start again');
+            $process = $entry['process'] ?? null;
+            if (isset($entry['down'])) {
+                $rows[$name] = 'down: ' . $entry['down'];
+            } elseif ($entry['carrier'] === null || !($process instanceof TransportProcess)) {
+                $rows[$name] = ($entry['next'] ?? 0) > 0
+                    ? 'down: retry in ' . max(0, (int) ceil($entry['next'] - $now)) . ' seconds'
+                    : 'down: waiting to start again';
+            } elseif ($process->saysDown()) {
+                $rows[$name] = 'down: reported by transport';
+            } elseif ($process->waitingForReadyAfterDown()) {
+                $rows[$name] = 'down: waiting for ready after reconnect';
+            } else {
+                $rows[$name] = $process->readied ? 'up' : 'down: waiting for first ready';
+            }
         }
 
         return $rows;

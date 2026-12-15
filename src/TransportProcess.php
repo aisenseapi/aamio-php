@@ -405,6 +405,12 @@ final class TransportProcess
         return $this->downSince !== null;
     }
 
+    /** The transport must give a fresh ready after up before it can carry anything. */
+    public function waitingForReadyAfterDown(): bool
+    {
+        return $this->afterDown && !$this->saysDown();
+    }
+
     public function room(): int
     {
         $free = $this->credit - ($this->written - $this->sendsRead);
@@ -486,12 +492,18 @@ final class TransportProcess
         if ($this->timeoutsInARow >= self::HANG_TIMEOUTS) {
             $this->fail(new TransportFailed('transport_hung', $this->timeoutsInARow . ' frames in a row reached their deadline without an answer'));
         }
-        if ($this->waitingForRoomSince !== null && $now - $this->waitingForRoomSince >= self::HANG_ROOM_SECONDS) {
-            $this->fail(new TransportFailed('transport_hung', 'frames waited 60 seconds for room no ready gave'));
+        $reported = $this->downSince !== null && $now - $this->downSince >= self::HANG_ROOM_SECONDS;
+        if ($reported && is_resource($this->process) && !(proc_get_status($this->process)['running'] ?? false)) {
+            // The process may have exited between the last read and this check.
+            $this->fail(new TransportFailed('transport_down', 'the process ended'));
         }
-        if ($this->downSince !== null && $now - $this->downSince >= self::HANG_ROOM_SECONDS) {
-            // Also with nothing to send: a transport that cannot hear is started again (B2), not waited on for good.
-            $this->fail(new TransportFailed('transport_down', 'the transport has said down for 60 seconds'));
+        if ($this->waitingForRoomSince !== null && $now - $this->waitingForRoomSince >= self::HANG_ROOM_SECONDS) {
+            // Preserve the code for a waiting queue. A stall that began before down is still a hang.
+            $this->fail(new TransportFailed('transport_hung', 'frames waited 60 seconds for room no ready gave',
+                reportedDown: $reported && $this->downSince <= $this->waitingForRoomSince));
+        }
+        if ($reported) {
+            $this->fail(new TransportFailed('transport_down', 'the transport has said down for 60 seconds', reportedDown: true));
         }
     }
 
