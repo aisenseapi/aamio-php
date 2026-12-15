@@ -303,6 +303,16 @@ echo "earshot: the process\n";
     $w = $world();
     $said = Process::handle($request('tool', 'aamio_addon_earshot_broadcast', ['address' => $address, 'method' => 'morse']), $w->seams());
     $check(($said['result']['reason'] ?? null) === 'invalid_method' && $w->encoded === [] && $w->played === [], 'a method no edition has is invalid_method, as in the Python edition');
+    $w = $world();
+    $said = Process::handle($request('tool', 'aamio_addon_earshot_broadcast', ['address' => $address, 'method' => '', 'engine' => 'local']), $w->seams());
+    $empty = $said['exit_code'] === 0 && !isset($said['result']['method']) && ($w->sounds[0] ?? '') === Codec::encode($said['result']['card'] ?? '', 'audible');
+    $odd = 0;
+    foreach (['FSK', ' '] as $method) {
+        $w = $world();
+        $said = Process::handle($request('tool', 'aamio_addon_earshot_broadcast', ['address' => $address, 'method' => $method]), $w->seams());
+        $odd += ($said['result']['reason'] ?? null) === 'invalid_method' && $w->encoded === [] && $w->played === [] ? 1 : 0;
+    }
+    $check($empty && $odd === 2, 'an empty method is fsk, the same sound, and another case or a space is invalid_method, as in the Python edition');
     // aisense as a receiver that reads the whole request and then answers 503.
     $bodies = [];
     $busy = static function (string $path, string $body, string $type, int $limit) use (&$bodies): array {
