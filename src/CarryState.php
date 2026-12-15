@@ -740,6 +740,7 @@ final class CarryState
         $entry = $this->waiting[$pair];
         $this->room($pk);
         $this->waiting[$pair]['used'] = true;
+        $this->closeOldest($pk, $t);
         // The lifetime goes with the session: a profile changed later can shorten it, never lengthen it (A6.6.4).
         $this->durable['incoming'][$pair] = ['challenged' => true, 'nonce' => bin2hex($entry['nonce']), 'highest' => 0, 'closed' => false,
             'deadline' => null, 'opened' => $t, 'closed_at' => null, 'lifetime' => $profile['lifetime']];
@@ -747,6 +748,32 @@ final class CarryState
         $this->anchors[$pair] = $entry['t0'];
 
         return $this->durable['incoming'][$pair];
+    }
+
+    /**
+     * Room for one more open session from this partner: its oldest open ones are closed, so at most MAX_OPEN_PER_PARTNER
+     * are open (A10).
+     *
+     * No runtime writes a close (A6.7), and the session of an aamio send that has ended cannot be used again, since its
+     * sender lost the anchor with the process. Refused instead, the seventeenth left a receiver that ran on deaf to that
+     * partner until it started again (the field test of 15 December 2026). A session counts while it has its anchor in
+     * this process, as before; the oldest anchor goes first.
+     */
+    private function closeOldest(string $pk, int $t): void
+    {
+        $prefix = bin2hex($pk) . ':';
+        $open = [];
+        foreach ($this->durable['incoming'] as $key => $record) {
+            $key = (string) $key;
+            if (str_starts_with($key, $prefix) && $record['challenged'] && !$record['closed'] && isset($this->anchors[$key])) {
+                $open[] = [$this->anchors[$key], $key];
+            }
+        }
+        usort($open, static fn (array $x, array $y): int => ($x[0] <=> $y[0]) ?: strcmp($x[1], $y[1]));
+        foreach (array_slice($open, 0, max(0, count($open) - self::MAX_OPEN_PER_PARTNER + 1)) as [, $key]) {
+            $this->durable['incoming'][$key]['closed'] = true;
+            $this->durable['incoming'][$key]['closed_at'] = $t;
+        }
     }
 
     /**
@@ -912,15 +939,7 @@ final class CarryState
                 if (count($asks) >= self::ASKS_PER_MINUTE) {
                     throw new CarryRefused('carry_rate_limited', self::ASKS_PER_MINUTE . ' asks a minute from one partner');
                 }
-                $open = 0;
-                foreach ($this->durable['incoming'] as $key => $record) {
-                    if (str_starts_with((string) $key, $prefix) && $record['challenged'] && !$record['closed'] && isset($this->anchors[$key])) {
-                        $open++;
-                    }
-                }
-                if ($open >= self::MAX_OPEN_PER_PARTNER) {
-                    throw new CarryRefused('carry_session_limit');
-                }
+                // The open sessions are counted where a session opens, not here (opened(), A10).
                 if ($this->durable['challenges'] >= self::SAFE) {
                     throw new CarryRefused('carry_storage_full', 'the count of challenges given is spent at 2^53 - 1, so no new one can be given');
                 }

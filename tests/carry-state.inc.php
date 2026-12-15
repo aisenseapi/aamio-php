@@ -289,6 +289,87 @@ try {
     [, $ask] = $atA->ask($pkB, $challenged, 61.0);
     $check($limited && $atB->deliver($ask, [$pkA], $challenged, 61.0, $T)[0] === 'accepted', 'ten asks a minute from one partner');
 
+    // The field test of 15 December 2026: no runtime writes a close, so every aamio send left its session open at the
+    // receiver, and a receiver that ran on refused the seventeenth from the same partner with carry_session_limit until
+    // it started again. Now the partner's oldest open session is closed as a new one opens, and 16 stay the most open.
+    // Seven seconds apart, so the limit of ten asks a minute is never met.
+    $pairKey = static fn (string $pk, string $session): string => bin2hex($pk) . ':' . bin2hex($session);
+    $oldestPath = $review . DIRECTORY_SEPARATOR . 'oldest' . DIRECTORY_SEPARATOR . 'b.json';
+    $atA = new CarryState($keysA);
+    $atB = new CarryState($keysB, $oldestPath);
+    $sessions = [];
+    $refused = null;
+    for ($n = 0; $n < 18 && $refused === null; $n++) {
+        $refused = $carryCode(static function () use ($opened, $atA, $atB, $challenged, $n, &$sessions): void {
+            $sessions[] = $opened($atA, $atB, $challenged, 7.0 * $n);
+        });
+    }
+    $closedRight = false;
+    $late = null;
+    $still = [null, null];
+    $kept = false;
+    if ($refused === null) {
+        $incoming = $atB->durable['incoming'];
+        $stillOpen = [];
+        foreach ($incoming as $key => $record) {
+            if ($record['challenged'] && !$record['closed']) {
+                $stillOpen[] = (string) $key;
+            }
+        }
+        sort($stillOpen);
+        $expected = array_map(static fn (string $session): string => $pairKey($pkA, $session), array_slice($sessions, 2));
+        sort($expected);
+        $closedRight = $stillOpen === $expected
+            && $incoming[$pairKey($pkA, $sessions[0])]['closed'] === true && $incoming[$pairKey($pkA, $sessions[0])]['closed_at'] === $T
+            && $incoming[$pairKey($pkA, $sessions[1])]['closed'] === true && $incoming[$pairKey($pkA, $sessions[1])]['closed_at'] === $T;
+        $late = $carryCode(static fn () => $atB->deliver($atA->send($pkB, $sessions[0], 'late', $challenged), [$pkA], $challenged, 130.0, $T));
+        $still = $atB->deliver($atA->send($pkB, $sessions[2], 'still', $challenged), [$pkA], $challenged, 130.0, $T);
+        $kept = (new CarryState($keysB, $oldestPath))->durable['incoming'][$pairKey($pkA, $sessions[1])]['closed'] === true;
+    }
+    $check($refused === null && $closedRight && $late === 'carry_session_closed' && $still[0] === 'accepted' && $still[1] !== null && $kept,
+        'a seventeenth session from one partner closes its oldest instead of being refused (the field test of 15 December 2026)',
+        (string) json_encode([$refused, count($sessions), $late]));
+    $keysC = Keys::fromSeedHex($carryParties['C']['seed']);
+    $pkC = $keysC->publicRaw();
+    $atA = new CarryState($keysA);
+    $atC = new CarryState($keysC);
+    $atB = new CarryState($keysB);
+    [$theirs, $ask] = $atC->ask($pkB, $challenged, 0.0);
+    [, $challenge] = $atB->deliver($ask, [$pkC], $challenged, 0.0, $T);
+    [, $opening] = $atC->deliver($challenge, [$pkB], $challenged, 0.0, $T);
+    $atB->deliver($opening, [$pkC], $challenged, 0.0, $T);
+    $refused = null;
+    for ($n = 0; $n < 17 && $refused === null; $n++) {
+        $refused = $carryCode(static function () use ($opened, $atA, $atB, $challenged, $n): void {
+            $opened($atA, $atB, $challenged, 7.0 * ($n + 1));
+        });
+    }
+    $openA = 0;
+    foreach ($atB->durable['incoming'] as $key => $record) {
+        $openA += str_starts_with((string) $key, bin2hex($pkA)) && !$record['closed'] ? 1 : 0;
+    }
+    $check($refused === null && $atB->durable['incoming'][$pairKey($pkC, $theirs)]['closed'] === false && $openA === 16,
+        'the open sessions of one partner leave another partner alone', (string) json_encode([$refused, $openA]));
+    // A session has no anchor after a restart and is expired (A6.8), so it counts no more. This was so before the fix of
+    // 15 December 2026 too, and is guarded here so that it stays so.
+    $restartPath = $review . DIRECTORY_SEPARATOR . 'restart-count' . DIRECTORY_SEPARATOR . 'b.json';
+    $atA = new CarryState($keysA);
+    $first = new CarryState($keysB, $restartPath);
+    $before = [];
+    for ($n = 0; $n < 16; $n++) {
+        $before[] = $opened($atA, $first, $challenged, 7.0 * $n);
+    }
+    $again = new CarryState($keysB, $restartPath);
+    $after = [];
+    for ($n = 0; $n < 16; $n++) {
+        $after[] = $opened($atA, $again, $challenged, 7.0 * $n);
+    }
+    $anyClosed = false;
+    foreach (array_merge($before, $after) as $session) {
+        $anyClosed = $anyClosed || $again->durable['incoming'][$pairKey($pkA, $session)]['closed'];
+    }
+    $check(!$anyClosed, 'after a restart the open sessions are counted again from none, as before the fix of 15 December 2026');
+
     // Finding 8: only challenges that wait inside their window count; spent ones keep their code while remembered.
     $atA = new CarryState($keysA);
     $atB = new CarryState($keysB);
