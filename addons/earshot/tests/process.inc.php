@@ -292,6 +292,17 @@ echo "earshot: the process\n";
     $w = $world();
     $said = Process::handle($request('tool', 'aamio_addon_earshot_broadcast', ['address' => $address, 'engine' => 'live']), $w->seams());
     $check(($said['result']['reason'] ?? null) === 'invalid_engine' && $w->encoded === [] && $w->played === [], 'decode and broadcast have no live engine in any edition, so there it is the plain refusal');
+    $methods = 0;
+    foreach ([['tool', 'aamio_addon_earshot_broadcast', ['address' => $address, 'method' => 'chirp']], ['command', 'listen', ['method' => 'afsk', 'seconds' => 40]], ['tool', 'aamio_addon_earshot_decode', ['file' => $odd, 'method' => 'ook']]] as [$kind, $name, $arguments]) {
+        $w = $world();
+        $said = Process::handle($request($kind, $name, $arguments), $w->seams());
+        $methods += $said['exit_code'] === 2 && ($said['result']['reason'] ?? null) === 'method_python_only' && str_contains($said['result']['fix'] ?? '', 'Python edition of aamio-earshot 0.8.0')
+            && $w->encoded === [] && $w->decoded === [] && $w->played === [] && $w->recorded === [] ? 1 : 0;
+    }
+    $check($methods === 3, 'the methods chirp, afsk and ook are the Python edition\'s: refused by name before anything plays, records or is sent');
+    $w = $world();
+    $said = Process::handle($request('tool', 'aamio_addon_earshot_broadcast', ['address' => $address, 'method' => 'morse']), $w->seams());
+    $check(($said['result']['reason'] ?? null) === 'invalid_method' && $w->encoded === [] && $w->played === [], 'a method no edition has is invalid_method, as in the Python edition');
     // aisense as a receiver that reads the whole request and then answers 503.
     $bodies = [];
     $busy = static function (string $path, string $body, string $type, int $limit) use (&$bodies): array {
@@ -862,6 +873,10 @@ echo "earshot: signed cards\n";
         && $w->sounds === [$signedSound(), $signedSound()] && $w->pauses === [Process::PAUSE] && ($result['duration_seconds'] ?? null) === 30.3
         && str_contains($result['note'] ?? '', 'its signature after it in high, which many speakers and microphones lose') && str_contains($result['note'] ?? '', 'Both together take 30.3 seconds'),
         'broadcast-signed plays both, made here, and nothing goes to aisense', json_encode($result));
+    $w = $world();
+    $said = Process::handle($signedRequest('tool', ['card' => $signed['card'], 'proof' => $signed['proof'], 'method' => 'chirp']), $w->seams());
+    $check($said['exit_code'] === 2 && ($said['result']['reason'] ?? null) === 'method_python_only' && $w->sounds === [] && $w->encoded === [],
+        'broadcast-signed with chirp is the Python edition\'s: refused by name, and nothing plays', json_encode($said['result']));
 
     // Written to a file, and heard back as signed.
     $out = $folder . DIRECTORY_SEPARATOR . 'signed.wav';

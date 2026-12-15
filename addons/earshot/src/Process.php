@@ -164,6 +164,21 @@ final class Process
         return $kind === 'tool' ? $tool : $line;
     }
 
+    /** Choosing a sound, --method, is the Python edition's in 0.8.0 for all but fsk. */
+    public const METHODS = ['fsk', 'chirp', 'afsk', 'ook'];
+    public const METHODS_ELSEWHERE = 'The methods chirp, afsk and ook are in the Python edition of aamio-earshot 0.8.0 only. Here use fsk, the default, or run this in the Python edition.';
+
+    private static function method(mixed $value): string
+    {
+        if ($value === null || $value === '' || $value === 'fsk') {
+            return 'fsk';
+        }
+        if (in_array($value, self::METHODS, true)) {
+            throw new Refused('method_python_only', self::METHODS_ELSEWHERE);
+        }
+        throw new Refused('invalid_method', 'Use fsk, chirp, afsk or ook on both sides. Morse and DTMF cannot preserve a card.');
+    }
+
     private static function engine(mixed $value): string
     {
         if ($value === null || $value === '') {
@@ -451,6 +466,7 @@ final class Process
             $mode = self::mode($arguments['mode'] ?? null, Service::MODES, 'audible');
             $repeat = self::whole($arguments['repeat'] ?? null, 1, self::REPEAT_MAX, 1, 'repeat');
             $engine = self::engine($arguments['engine'] ?? null);
+            self::method($arguments['method'] ?? null);
             $out = self::outFile($arguments['out'] ?? null);
         } catch (Refused $error) {
             return self::refused($error->reason, $error->fix);
@@ -537,6 +553,7 @@ final class Process
             $mode = self::mode($arguments['mode'] ?? null, ['audible', 'high'], 'audible');
             $repeat = self::whole($arguments['repeat'] ?? null, 1, self::REPEAT_MAX, 1, 'repeat');
             $out = self::outFile($arguments['out'] ?? null);
+            self::method($arguments['method'] ?? null);
         } catch (Refused $error) {
             return self::refused($error->reason, $error->fix);
         } catch (Unreachable $error) {
@@ -957,6 +974,7 @@ final class Process
                 throw new Refused('live_python_only', self::LIVE_ELSEWHERE);
             }
             $engine = self::engine($arguments['engine'] ?? null);
+            self::method($arguments['method'] ?? null);
         } catch (Refused $error) {
             return self::refused($error->reason, $error->fix);
         }
@@ -993,6 +1011,7 @@ final class Process
         try {
             $mode = self::mode($arguments['mode'] ?? null, Service::DECODE_MODES, 'auto');
             $engine = self::engine($arguments['engine'] ?? null);
+            self::method($arguments['method'] ?? null);
         } catch (Refused $error) {
             return self::refused($error->reason, $error->fix);
         }
