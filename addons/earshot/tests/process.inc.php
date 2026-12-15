@@ -281,6 +281,17 @@ echo "earshot: the process\n";
         $engines += ($said['result']['reason'] ?? null) === 'invalid_engine' && $w->encoded === [] && $w->decoded === [] && $w->played === [] && $w->recorded === [] ? 1 : 0;
     }
     $check($engines === 3, 'an engine that is not one is refused before anything happens');
+    $live = 0;
+    foreach ([['tool', 'aamio_addon_earshot_listen'], ['command', 'listen']] as [$kind, $name]) {
+        $w = $world();
+        $said = Process::handle($request($kind, $name, ['engine' => 'live', 'seconds' => 40]), $w->seams());
+        $live += $said['exit_code'] === 2 && ($said['result']['status'] ?? null) === 'invalid' && ($said['result']['reason'] ?? null) === 'live_python_only'
+            && str_contains($said['result']['fix'] ?? '', 'Python edition of aamio-earshot 0.8.0') && $w->recorded === [] && $w->decoded === [] ? 1 : 0;
+    }
+    $check($live === 2, 'listening as the sound arrives is the Python edition\'s: live is refused by name, and the microphone stays shut');
+    $w = $world();
+    $said = Process::handle($request('tool', 'aamio_addon_earshot_broadcast', ['address' => $address, 'engine' => 'live']), $w->seams());
+    $check(($said['result']['reason'] ?? null) === 'invalid_engine' && $w->encoded === [] && $w->played === [], 'decode and broadcast have no live engine in any edition, so there it is the plain refusal');
     // aisense as a receiver that reads the whole request and then answers 503.
     $bodies = [];
     $busy = static function (string $path, string $body, string $type, int $limit) use (&$bodies): array {
