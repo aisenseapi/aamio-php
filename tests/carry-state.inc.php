@@ -369,6 +369,28 @@ try {
         $anyClosed = $anyClosed || $again->durable['incoming'][$pairKey($pkA, $session)]['closed'];
     }
     $check(!$anyClosed, 'after a restart the open sessions are counted again from none, as before the fix of 15 December 2026');
+    // The close of the oldest and the new session are written together or not at all.
+    $failPath = $review . DIRECTORY_SEPARATOR . 'oldest-fails' . DIRECTORY_SEPARATOR . 'b.json';
+    $atA = new CarryState($keysA);
+    $atB = new CarryState($keysB, $failPath);
+    $sessions = [];
+    for ($n = 0; $n < 16; $n++) {
+        $sessions[] = $opened($atA, $atB, $challenged, 7.0 * $n);
+    }
+    [$session, $ask] = $atA->ask($pkB, $challenged, 112.0);
+    [, $challenge] = $atB->deliver($ask, [$pkA], $challenged, 112.0, $T);
+    [, $opening] = $atA->deliver($challenge, [$pkB], $challenged, 112.0, $T);
+    mkdir($failPath . '.tmp');
+    $codes = [
+        $carryCode(static fn () => $atB->deliver($opening, [$pkA], $challenged, 112.0, $T)),
+        $carryCode(static fn () => $atB->deliver($atA->send($pkB, $sessions[0], 'late', $challenged), [$pkA], $challenged, 113.0, $T)),
+    ];
+    rmdir($failPath . '.tmp');
+    $incoming = (new CarryState($keysB, $failPath))->durable['incoming'];
+    $check($codes === ['carry_storage_failed', 'carry_storage_failed'] && $incoming[$pairKey($pkA, $sessions[0])]['closed'] === false
+        && !isset($incoming[$pairKey($pkA, $session)]),
+        'a write that fails as the oldest session is closed keeps both sessions as they were, after the state is read again',
+        (string) json_encode($codes));
 
     // Finding 8: only challenges that wait inside their window count; spent ones keep their code while remembered.
     $atA = new CarryState($keysA);
