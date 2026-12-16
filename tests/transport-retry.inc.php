@@ -10,6 +10,7 @@ use Aamio\Runtime;
 use Aamio\TransportFailed;
 use Aamio\TransportProcess;
 use Aamio\TransportService;
+use Aamio\Transports;
 
 echo "transports: retry after reported downtime\n";
 
@@ -193,6 +194,46 @@ echo "transports: retry after reported downtime\n";
         $service->pump(0);
         $check($wire->failed?->transportCode === 'transport_hung' && str_contains($service->status()['field'], 'stopped 3 times')
             && $wire->status('0') === 'unknown', 'three unanswered frames still trip the third crash and delivery stays unknown');
+
+        // A retry one second after a stop came before the next reading of the bindings, every two seconds: a transport
+        // whose last partner was unbound in the pause was started again with nothing to carry (found in Python on
+        // 16 December 2026). The bindings are read by the wall clock here and the retries go by $clock, so the pause
+        // never reaches the next reading.
+        $retryAfterStop = static function (bool $bound, bool $readable) use ($owner, $clock, $attach, $dir, $manifest, $down, $peer): array {
+            $service = new TransportService($owner, $clock);
+            if (!isset($service->config->bindings()[$peer->public])) {
+                $service->config->bind($peer->public, 'field', 'sealed');
+            }
+            $wire = $attach($service);
+            $wire->injected = [$down];
+            $service->pump(0);
+            $clock->now += 60;
+            $service->pump(0);
+            $service->running['field']['manifest'] = new AddonTransport(null, $dir, $dir . '/aamio-addon.json', $manifest, 'test');
+            $bindings = $service->config->dir . DIRECTORY_SEPARATOR . 'bindings.json';
+            $saved = (string) file_get_contents($bindings);
+            if (!$bound) {
+                $service->config->unbind($peer->public, 'field');
+            }
+            if (!$readable) {
+                file_put_contents($bindings, '{');
+            }
+            $clock->now += 1;
+            $service->pump(0);
+            $entry = $service->running['field'] ?? null;
+            $started = $entry !== null && $entry['process'] !== null;
+            file_put_contents($bindings, $saved);
+            $service->stop();
+            return [$started, $entry !== null, $entry['next'] ?? null];
+        };
+        [$started] = $retryAfterStop(true, true);
+        $check($started, 'a retry reads the bindings first: still bound, started again');
+        [$started, $kept] = $retryAfterStop(false, true);
+        $check(!$started && !$kept, 'a retry reads the bindings first: unbound in the pause, not started and taken out');
+        $before = $clock->now;
+        [$started, $kept, $next] = $retryAfterStop(true, false);
+        $check(!$started && $kept && $next === $clock->now + Transports::KNOWN_REFRESH,
+            'a retry waits for the next reading when the bindings cannot be read, and starts nothing before it');
     } finally {
         $service->stop();
         $owner->close();

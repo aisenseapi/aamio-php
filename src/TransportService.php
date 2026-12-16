@@ -230,8 +230,9 @@ final class TransportService
             // Stopped with its owner, and for good: a send on a runtime that has let go of its home starts nothing in it.
             return $this;
         }
-        $this->add($this->wanted());
-        $this->startDue();
+        $wanted = $this->wanted();
+        $this->add($wanted);
+        $this->startDue($wanted);
         // Not when a callback inside the start stopped the service: started is false from the stop on.
         $this->started = !$this->stopped;
 
@@ -550,9 +551,11 @@ final class TransportService
      * A close from the log stopped nothing that was starting, and the start then took the process back into an entry the
      * stop had emptied (a review of 21 November 2026).
      */
-    private function startDue(): void
+    /** @param list<string>|null $wanted the bindings as just read, or null to read them for a retry when one is due */
+    private function startDue(?array $wanted = null): void
     {
         $now = ($this->restartClock)();
+        $unreadable = false;
         // Each entry as it is now, not as it was when the round began: a round called from a callback inside this one can
         // have started a transport meanwhile, and a copy taken at the start would start it a second time.
         foreach (array_keys($this->running) as $name) {
@@ -571,6 +574,28 @@ final class TransportService
                 // Started for a moment just now, to say where it is reached, or being started by a round this one was
                 // called from, as from the log: the one under way ends first.
                 continue;
+            }
+            if ($entry['next'] > 0) {
+                // A retry one second after a stop can come before the next reading of the bindings: read them first,
+                // once a round. A transport no partner is bound to any more is not started again, and while the
+                // bindings cannot be read, it waits for the next reading (found in Python, 16 December 2026).
+                if ($wanted === null && !$unreadable) {
+                    try {
+                        $wanted = $this->wanted();
+                    } catch (\RuntimeException $error) {
+                        $this->runtime->logged('transports: ' . $error->getMessage());
+                        $unreadable = true;
+                    }
+                }
+                if ($unreadable || $wanted === null) {
+                    $this->running[$name]['next'] = $now + Transports::KNOWN_REFRESH;
+                    continue;
+                }
+                if (!in_array($name, $wanted, true)) {
+                    unset($this->running[$name]);
+                    $this->runtime->logged('transport ' . $name . ': retry cancelled, no longer bound');
+                    continue;
+                }
             }
             $manifest = $entry['manifest'];
             $folder = Transports::workingFolder($this->runtime->home, $name);
