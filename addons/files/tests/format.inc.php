@@ -8,7 +8,7 @@ declare(strict_types=1);
  * Python edition answers alike for whole requests is in parity-python.php, and whole transfers in roundtrip.php.
  *
  * tests/format1.json is a copy of aamio-python's addons/files/vectors/format1.json, which the Node and PHP editions and
- * the browser core meet; aamio-files 0.4.5 wrote it.
+ * the browser core meet; the Python edition writes it.
  *
  * Included by the core's tests/run.php, with $check in scope.
  */
@@ -164,16 +164,16 @@ echo "files: the rules, the log, saving and the command line\n";
 (static function () use ($check): void {
     $manifest = json_decode((string) file_get_contents(dirname(__DIR__) . '/aamio-addon.json'), true);
     $composer = json_decode((string) file_get_contents(dirname(__DIR__) . '/composer.json'), true);
-    $check(($manifest['version'] ?? null) === '0.4.5' && Process::version() === '0.4.5'
+    $check(($manifest['version'] ?? null) === '0.4.6' && Process::version() === '0.4.6'
         && ($manifest['process'] ?? null) === ['python' => 'aamio_files.process', 'php' => 'process.php']
         && array_keys($manifest['commands'] ?? []) === ['offer', 'inspect', 'pack', 'save']
         && array_column($manifest['tools'] ?? [], 'name') === ['aamio_addon_files_inspect'],
-        "the manifest is aamio-files 0.4.5's, with the PHP process beside Python's");
+        "the manifest is aamio-files 0.4.6's, with the PHP process beside Python's");
     $check(($composer['name'] ?? null) === 'aisenseapi/aamio-files' && ($composer['type'] ?? null) === 'aamio-addon'
         && ($composer['extra']['aamio-addon'] ?? null) === ['name' => 'files', 'contract' => 2] && ($composer['require']['aisenseapi/aamio'] ?? null) === '>=0.4.13 <0.5'
         && ($composer['bin'] ?? null) === ['bin/aamio-files'] && ($composer['license'] ?? null) === 'MIT-0',
         'composer.json says the add-on, the core it needs, the program and the licence');
-    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.4.5'],
+    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.4.6'],
         'the probe answers with the name and the version');
 
     $refused = static function (string $text, string $said): bool {

@@ -45,7 +45,7 @@ echo "files: through the core\n";
     }
     $commands = $row['commands'] ?? [];
     sort($commands);
-    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.4.5' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
+    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.4.6' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
         && $commands === ['inspect', 'offer', 'pack', 'save'] && ($row['mcp_tools'] ?? null) === ['aamio_addon_files_inspect'],
         'the core reads the manifest and lists files without running it', substr($out, 0, 200));
 

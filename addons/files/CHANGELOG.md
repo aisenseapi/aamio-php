@@ -3,6 +3,12 @@
 aamio-files for PHP, the add-on and the program `aamio-files`. Dates are the day the version was committed. Every entry
 says what changed for somebody using it. The version number is the add-on's across Python, Node and PHP.
 
+## 0.4.6 - 2026-12-17
+
+- The same number as the Python and Node editions' 0.4.6. Nothing changes in the PHP edition: it already writes UTF-8,
+  which the Python edition now does on a pipe on Windows as well, and its Composer package already holds the format-1
+  vectors, `tests/format1.json`, now as the Python edition 0.4.6 writes them.
+
 ## 0.4.5 - 2026-12-17
 
 - The first PHP edition, the same as aamio-files 0.4.5 for Python and Node: the same format 1 for files of up to 16 KiB,

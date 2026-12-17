@@ -11,7 +11,7 @@ This is the PHP edition of aamio-python's `aamio-files`: the same manifest,
 the same commands and tool, the same frames on the wire and the same words on
 the terminal, which are Norwegian, as in the Python and Node editions. A sender
 of one edition and a receiver of another make one transfer, over HTTPS and over
-a local transport. It is version 0.4.5, with format 1 of data.files. Format 2,
+a local transport. It is version 0.4.6, with format 1 of data.files. Format 2,
 for larger files in parts, is a pre-release of the Python edition.
 
 ## Install
