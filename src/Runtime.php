@@ -5650,6 +5650,29 @@ final class Runtime
     }
 
     /**
+     * One message sealed to $key and written to $w, as a program built on this runtime sends it: aamio-files sends its
+     * frames to the address the partner's verified frame named, with the answer asked at $replyTo, a channel of its own it
+     * reads, where it was always the inbox. $partner is the name presence is asked again with when $w has gone, and null
+     * for an address given as it is. Both addresses are write addresses, and anything else is refused before anything is
+     * stored: invalid_arguments. The same as aamio-python's _send and npm aamio's sendTo, which aamio-files is built on.
+     */
+    public function sendTo(string $w, ?string $key, ?string $partner, ?string $text = null, mixed $data = null, ?string $replyTo = null): array
+    {
+        if (!Address::isW($w)) {
+            throw new CodedInvalidArgument('invalid_arguments', 'w is a write address, 20 characters of a to z and 2 to 7');
+        }
+        if ($replyTo !== null && !Address::isW($replyTo)) {
+            throw new CodedInvalidArgument('invalid_arguments', 'replyTo is a write address, 20 characters of a to z and 2 to 7');
+        }
+        if ($key !== null && !Codec::isKey($key)) {
+            throw new CodedInvalidArgument('invalid_arguments', 'key is a public key, 43 characters of base64url');
+        }
+        self::refusePairStep($data);
+
+        return $this->sendSealed($w, $key, $partner, $text, $data, $replyTo);
+    }
+
+    /**
      * The write address a readable message goes to: one whose owner's key this
      * runtime does not know. A partner, a key, or an address whose key is known
      * is refused: a message there can be sealed, and a readable copy of it
@@ -6600,8 +6623,12 @@ final class Runtime
         return [['text' => $parsed], ['signed' => true, 'encrypted' => true, 'format' => 'json']];
     }
 
-    /** Decode one checked message. Failure never grants it sender authority. */
-    private function readEntry(Channel $channel, array $message): array
+    /**
+     * Decode one checked message. Failure never grants it sender authority. Public for a program that reads a channel
+     * with a cursor of its own and takes its own messages from it, as aamio-files does: what read gives for a message,
+     * from the message the client's read checked. The same as aamio-python's _read_entry and npm aamio's readEntry.
+     */
+    public function readEntry(Channel $channel, array $message): array
     {
         try {
             $from = $message['from'] ?? null;

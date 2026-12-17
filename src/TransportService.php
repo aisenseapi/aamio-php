@@ -998,6 +998,61 @@ final class TransportService
     }
 
     /**
+     * What the route to $pk takes, for an add-on that sends over it: the transport and profile, whether a message goes
+     * sealed, the most content one message carries, the transport's largest frame, how long a send of $size bytes of
+     * content waits when nothing is lost (seconds), and the time the frames of that message take on the medium at the rate
+     * the transport gave and nothing more (least). seconds is what a wait is set by, and least what a transfer cannot be
+     * quicker than. The most is the least of the profile's max_content and what carry splits into its most frames of the
+     * largest frame, after each frame's header and the envelope's own bytes. Frame and rate are what the transport says
+     * when it comes up, so it is started here as a send starts it: transport_down when it is not up within $wait. The same
+     * as aamio-python's limits, which aamio-files uses.
+     *
+     * @return array{via: string, profile: ?string, sealed: bool, max_content: int, frame: int, seconds: float, least: float}
+     */
+    public function limits(string $pk, int $size = 0, ?float $wait = null): array
+    {
+        $wait ??= (float) Transports::$waitDefault;
+        $route = $this->routeOf($pk);
+        if ($route === null) {
+            throw new CodedRuntime('transport_unbound', 'that partner has no transport');
+        }
+        $name = $route['transport'];
+        $profile = $this->profileFor($pk);
+        $this->start();
+        if (!$this->wait(fn (): bool => $this->carrierOf($name) !== null, self::now() + $wait)) {
+            throw new CodedRuntime('transport_down', sprintf('%s did not come up within %d seconds, so what it carries is not known%s', $name, (int) $wait, $this->transportSaid($name, 0.0)));
+        }
+        $sealed = $profile['mode'] === 'sealed';
+        $overhead = $sealed ? Carry::SEALED_OUTER + Carry::INNER_HEAD + Carry::SIGNATURE + Carry::MAC : Carry::READABLE_HEAD + Carry::SIGNATURE;
+        $carrier = $this->carrierOf($name);
+        $most = Carry::MOST_FRAMES * ($carrier->frameLimit() - Carry::FRAME_HEADER) - $overhead;
+
+        return ['via' => $name, 'profile' => $route['profile'] ?? null, 'sealed' => $sealed, 'max_content' => max(0, min((int) $profile['max_content'], $most)),
+            'frame' => $carrier->frameLimit(), 'seconds' => $carrier->patience($size), 'least' => $carrier->bare($size + $overhead)];
+    }
+
+    /**
+     * What this process turned away of what a partner sent over a transport, each once: session, code, and answered,
+     * whether a receipt of kind 3 or 4 went back for it (contract 3, A7.1). The user is told in attention; this is for a
+     * program that waits for the partner's message, which was refused here and never comes. The same as aamio-python's.
+     *
+     * @return list<array{session: string, code: string, answered: bool}>
+     */
+    public function refused(string $pk): array
+    {
+        $found = [];
+        foreach ($this->running as $entry) {
+            $carrier = $entry['carrier'] ?? null;
+            if ($carrier !== null) {
+                array_push($found, ...$carrier->refusalsFrom($pk));
+            }
+        }
+        usort($found, static fn (array $one, array $other): int => strcmp($one['session'], $other['session']) ?: strcmp($one['code'], $other['code']));
+
+        return $found;
+    }
+
+    /**
      * How far a message sent over a transport has come, as outcome says it, after up to wait seconds with the transports
      * running: a message in the outbox goes again only while its carrier runs, as after the process that sent it stopped,
      * so a caller that goes on with it later starts them here and waits for its receipt.

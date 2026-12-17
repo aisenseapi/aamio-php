@@ -26,6 +26,8 @@ final class Carry
     public const MAGIC = 'AMC1';
     public const FRAME_MAGIC = 'AF';
     public const FRAME_HEADER = 9;
+    /** The most frames one envelope is split into (A8). */
+    public const MOST_FRAMES = 255;
 
     public const READABLE = 1;
     public const SEALED = 2;
@@ -179,8 +181,8 @@ final class Carry
             throw new CarryRefused('frame_too_small', sprintf('a frame of %d bytes has no room after its 9-byte header', $frameLimit));
         }
         $count = intdiv(strlen($envelope) + $part - 1, $part);
-        if ($count > 255) {
-            throw new CarryRefused('carry_too_large', sprintf('%d bytes need %d frames of %d bytes, and the most is 255', strlen($envelope), $count, $frameLimit));
+        if ($count > self::MOST_FRAMES) {
+            throw new CarryRefused('carry_too_large', sprintf('%d bytes need %d frames of %d bytes, and the most is %d', strlen($envelope), $count, $frameLimit, self::MOST_FRAMES));
         }
         $tag = substr(hash('sha256', $envelope, true), 0, 4);
         $frames = [];

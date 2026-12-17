@@ -1,0 +1,383 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Whole transfers with the program aamio-files, each side a process of its own, against the fake aamio from aamio-js's
+ * tests over HTTP on the loopback, and over the lan transport on 127.0.0.1 with the service out of the way. PHP to PHP
+ * always, taken by the owner's rule, declined and taken on the terminal; PHP to Python and Python to PHP, and PHP to Node
+ * and Node to PHP, over both, when those editions are named. The same transfers as the Node edition's
+ * test/roundtrip.test.mjs.
+ *
+ * Needs AAMIO_TEST_NODE, a Node 20 or newer, and AAMIO_JS_CHECKOUT, a checkout of aamio-js, for the fake service and the
+ * Node edition. AAMIO_TEST_PYTHON with AAMIO_PYTHON_CHECKOUT, a checkout of aamio-python whose src and addons/lan/src the
+ * Python side runs from, and AAMIO_FILES_PYTHON_SRC, the folder of the Python edition's aamio_files, add the Python
+ * side. Skipped without the first two. Homes, logs and files go under the system's temporary folder, and the
+ * transports' working folders too; nothing goes anywhere but 127.0.0.1.
+ *
+ *   php addons/files/tests/roundtrip.php
+ */
+
+require dirname(__DIR__, 3) . '/tests/bootstrap.php';
+
+ini_set('display_errors', 'stderr');
+
+$node = (string) getenv('AAMIO_TEST_NODE');
+$js = rtrim((string) getenv('AAMIO_JS_CHECKOUT'), '/\\');
+$python = (string) getenv('AAMIO_TEST_PYTHON');
+$pyCheckout = rtrim((string) getenv('AAMIO_PYTHON_CHECKOUT'), '/\\');
+$pyFiles = rtrim((string) getenv('AAMIO_FILES_PYTHON_SRC'), '/\\');
+if ($node === '' || $js === '') {
+    echo "skipped: AAMIO_TEST_NODE and AAMIO_JS_CHECKOUT name Node and a checkout of aamio-js, whose fake service the transfers use\n";
+    exit(0);
+}
+$withPython = $python !== '' && $pyCheckout !== '' && $pyFiles !== '';
+$only = array_filter(explode(',', (string) getenv('AAMIO_FILES_ROUNDTRIPS')));
+
+$passed = 0;
+$failed = 0;
+$check = static function (bool $ok, string $label, string $detail = '') use (&$passed, &$failed): void {
+    $ok ? $passed++ : $failed++;
+    echo ($ok ? '  ok    ' : '  FAIL  ') . $label . ($ok || $detail === '' ? '' : "\n" . $detail) . "\n";
+};
+
+$core = dirname(__DIR__, 3);
+$filesDir = dirname(__DIR__);
+$lanDir = $core . DIRECTORY_SEPARATOR . 'addons' . DIRECTORY_SEPARATOR . 'lan';
+$root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'aamio-files-roundtrip-' . bin2hex(random_bytes(4));
+mkdir($root, 0700, true);
+$null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
+
+$serve = <<<'JS'
+import { createServer } from "node:http";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+const [checkout, out] = process.argv.slice(2);
+const { FakeAamio, BOARD } = await import(pathToFileURL(join(checkout, "test", "fake-aamio.mjs")).href);
+const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+function listen(origin) {
+  const server = createServer(async (request, response) => {
+    try {
+      const parts = [];
+      for await (const part of request) parts.push(part);
+      const init = { method: request.method, headers: { ...request.headers } };
+      if (request.method !== "GET" && request.method !== "HEAD") init.body = Buffer.concat(parts).toString("utf8");
+      const answer = await fake.fetch(origin + request.url, init);
+      const text = await answer.text();
+      response.writeHead(answer.status, { "Content-Type": answer.headers.get("content-type") || "application/json" });
+      response.end(text);
+    } catch {
+      request.socket.destroy();
+    }
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+const service = await listen("https://fake.aamio");
+const board = await listen(BOARD);
+writeFileSync(out, JSON.stringify({ AAMIO_HOST: `http://127.0.0.1:${service.address().port}`, AAMIO_BOARD: `http://127.0.0.1:${board.address().port}` }));
+setInterval(() => {}, 1 << 30);
+JS;
+file_put_contents($root . DIRECTORY_SEPARATOR . 'serve.mjs', $serve);
+
+/** The environment of a child: this one's, with $more over it, and nothing that would send a request through a proxy. */
+$envWith = static function (array $more): array {
+    $env = getenv();
+    foreach (['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'AAMIO_ADDONS', 'AAMIO_HOME', 'PYTHONPATH'] as $name) {
+        unset($env[$name]);
+    }
+
+    return array_merge($env, ['NO_PROXY' => '127.0.0.1,localhost', 'no_proxy' => '127.0.0.1,localhost'], $more);
+};
+
+/** A process, its output going to files, its standard input a pipe the test may write to. */
+// Every process this test starts, stopped at the end whatever ends it, a fatal error too: a fake service left running
+// would hold its ports for good.
+$children = new \ArrayObject();
+register_shutdown_function(static function () use ($children): void {
+    foreach ($children as $process) {
+        if (is_resource($process) && (proc_get_status($process)['running'] ?? false)) {
+            proc_terminate($process);
+        }
+    }
+});
+$start = static function (array $command, array $env, string $name) use ($root, $children): array {
+    $out = $root . DIRECTORY_SEPARATOR . $name . '.out';
+    $err = $root . DIRECTORY_SEPARATOR . $name . '.err';
+    $process = proc_open($command, [0 => ['pipe', 'r'], 1 => ['file', $out, 'w'], 2 => ['file', $err, 'w']], $pipes, null, $env);
+    if (!is_resource($process)) {
+        throw new \RuntimeException('could not start ' . $command[0]);
+    }
+    $children[] = $process;
+
+    return ['process' => $process, 'stdin' => $pipes[0], 'out' => $out, 'err' => $err, 'code' => null];
+};
+$output = static fn (array $child): string => (string) @file_get_contents($child['out']);
+/** Until the process has written $text, for $seconds at the most. */
+$lineWith = static function (array $child, string $text, float $seconds = 60.0) use ($output): bool {
+    $until = microtime(true) + $seconds;
+    while (microtime(true) < $until) {
+        if (str_contains($output($child), $text)) {
+            return true;
+        }
+        $status = proc_get_status($child['process']);
+        if (!$status['running']) {
+            return str_contains($output($child), $text);
+        }
+        usleep(100000);
+    }
+
+    return false;
+};
+/** The process to its end, for $seconds at the most: [code, stdout, stderr]. */
+$finished = static function (array &$child, float $seconds = 180.0) use ($output): array {
+    $until = microtime(true) + $seconds;
+    while ($child['code'] === null) {
+        $status = proc_get_status($child['process']);
+        if (!$status['running']) {
+            $child['code'] = (int) $status['exitcode'];
+            break;
+        }
+        if (microtime(true) >= $until) {
+            proc_terminate($child['process']);
+            $child['code'] = -1;
+            break;
+        }
+        usleep(100000);
+    }
+    if (is_resource($child['stdin'])) {
+        @fclose($child['stdin']);
+    }
+    @proc_close($child['process']);
+
+    return [$child['code'], $output($child), (string) @file_get_contents($child['err'])];
+};
+/** One command to its end: [code, stdout, stderr]. */
+$run = static function (array $command, array $env, string $name) use ($start, $finished): array {
+    $child = $start($command, $env, $name);
+    fclose($child['stdin']);
+    $child['stdin'] = null;
+
+    return $finished($child, 120.0);
+};
+/** A UDP port on 127.0.0.1 that nothing holds now, as the system gives one. */
+$freeUdpPort = static function (): int {
+    $socket = stream_socket_server('udp://127.0.0.1:0', $errno, $error, STREAM_SERVER_BIND);
+    if ($socket === false) {
+        throw new \RuntimeException('no UDP port: ' . $error);
+    }
+    $name = (string) stream_socket_get_name($socket, false);
+    fclose($socket);
+
+    return (int) substr($name, strrpos($name, ':') + 1);
+};
+$copy = static function (string $from, string $to) use (&$copy): void {
+    if (is_dir($from)) {
+        @mkdir($to, 0700, true);
+        foreach ((array) scandir($from) as $entry) {
+            if ($entry !== '.' && $entry !== '..') {
+                $copy($from . DIRECTORY_SEPARATOR . $entry, $to . DIRECTORY_SEPARATOR . $entry);
+            }
+        }
+
+        return;
+    }
+    copy($from, $to);
+};
+
+/**
+ * A world for one transfer: the fake service of its own, and homes of each runtime's kind that know each other, with
+ * the add-on in them and, over lan, the lan transport bound both ways.
+ */
+$world = static function (string $label, array $kinds, bool $lan) use ($root, $node, $js, $python, $pyCheckout, $pyFiles, $core, $filesDir, $lanDir, $envWith, $start, $finished, $run, $freeUdpPort, $copy, $null): array {
+    $dir = $root . DIRECTORY_SEPARATOR . preg_replace('/[^a-z0-9]+/i', '-', $label);
+    mkdir($dir, 0700, true);
+    $ready = $dir . DIRECTORY_SEPARATOR . 'fake.json';
+    $fake = $start([$node, $root . DIRECTORY_SEPARATOR . 'serve.mjs', $js, $ready], $envWith([]), basename($dir) . '-fake');
+    $until = microtime(true) + 30;
+    while (!is_file($ready) && microtime(true) < $until) {
+        usleep(100000);
+    }
+    $hosts = json_decode((string) @file_get_contents($ready), true);
+    if (!is_array($hosts)) {
+        throw new \RuntimeException('the fake service did not start: ' . @file_get_contents($fake['err']));
+    }
+    $base = $envWith($hosts + ['AAMIO_VERIFYUM' => 'http://127.0.0.1:9', 'LOCALAPPDATA' => $dir . DIRECTORY_SEPARATOR . 'local', 'XDG_STATE_HOME' => $dir . DIRECTORY_SEPARATOR . 'state']);
+    @mkdir($dir . DIRECTORY_SEPARATOR . 'local', 0700, true);
+    $ports = $lan ? [$freeUdpPort(), $freeUdpPort()] : [0, 0];
+    $homes = [];
+    foreach (['card', 'pc'] as $index => $name) {
+        $kind = $kinds[$index];
+        $home = $dir . DIRECTORY_SEPARATOR . $name;
+        $env = $base;
+        if ($lan) {
+            $env += [];
+            $env['AAMIO_LAN_PORT'] = (string) $ports[$index];
+            $env['AAMIO_LAN_BIND'] = '127.0.0.1';
+            $env['AAMIO_LAN_BROADCAST'] = 'none';
+            $env['AAMIO_LAN_PEERS'] = '127.0.0.1:' . $ports[1 - $index];
+        }
+        if ($kind === 'php') {
+            $env['AAMIO_ADDONS'] = $filesDir . ($lan ? ',' . $lanDir : '');
+            $cli = [PHP_BINARY, $core . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'aamio', '--home', $home];
+            $program = [PHP_BINARY, $filesDir . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'aamio-files', '--home', $home, '--timeout', '25'];
+        } elseif ($kind === 'python') {
+            $env['PYTHONPATH'] = implode(PATH_SEPARATOR, [$pyCheckout . DIRECTORY_SEPARATOR . 'src', $pyFiles, $pyCheckout . DIRECTORY_SEPARATOR . 'addons' . DIRECTORY_SEPARATOR . 'lan' . DIRECTORY_SEPARATOR . 'src']);
+            $env['AAMIO_ADDONS'] = 'aamio_files,aamio_lan';
+            $env += ['PYTHONUTF8' => '1', 'PYTHONIOENCODING' => 'utf-8', 'PYTHONDONTWRITEBYTECODE' => '1'];
+            $cli = [$python, '-m', 'aamio', '--home', $home];
+            $program = [$python, '-u', '-m', 'aamio_files', '--home', $home, '--timeout', '25'];
+        } else {
+            $env['AAMIO_FILES_CORE'] = $js;
+            $cli = [$node, $js . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'aamio.js', '--home', $home];
+            $program = [$node, $js . DIRECTORY_SEPARATOR . 'addons' . DIRECTORY_SEPARATOR . 'files' . DIRECTORY_SEPARATOR . 'bin' . DIRECTORY_SEPARATOR . 'aamio-files.js', '--home', $home, '--timeout', '25'];
+        }
+        $call = static function (string ...$words) use ($run, $cli, $env, $name, $dir): array {
+            [$code, $out, $err] = $run(array_merge($cli, $words), $env, basename($dir) . '-' . $name . '-' . preg_replace('/[^a-z0-9]+/i', '-', implode('-', $words)));
+            if ($code !== 0) {
+                throw new \RuntimeException($name . ' ' . implode(' ', $words) . ' ended with ' . $code . ': ' . $err . $out);
+            }
+
+            return json_decode($out, true) ?? [];
+        };
+        $made = $call('init');
+        if ($kind === 'node') {
+            // The add-on and the lan transport in the home, as npm install --prefix leaves them, without running npm.
+            $packages = $home . DIRECTORY_SEPARATOR . 'addon-packages' . DIRECTORY_SEPARATOR . 'npm';
+            $deps = [];
+            foreach ($lan ? ['files', 'lan'] : ['files'] as $package) {
+                $from = $js . DIRECTORY_SEPARATOR . 'addons' . DIRECTORY_SEPARATOR . $package;
+                $to = $packages . DIRECTORY_SEPARATOR . 'node_modules' . DIRECTORY_SEPARATOR . 'aamio-' . $package;
+                @mkdir($to, 0700, true);
+                foreach (['package.json', 'aamio-addon.json', 'process.js', 'transport.js', 'src'] as $entry) {
+                    if (file_exists($from . DIRECTORY_SEPARATOR . $entry)) {
+                        $copy($from . DIRECTORY_SEPARATOR . $entry, $to . DIRECTORY_SEPARATOR . $entry);
+                    }
+                }
+                $deps['aamio-' . $package] = json_decode((string) file_get_contents($from . DIRECTORY_SEPARATOR . 'package.json'), true)['version'];
+            }
+            file_put_contents($packages . DIRECTORY_SEPARATOR . 'package.json', json_encode(['dependencies' => $deps]));
+            $call('addon', 'enable', 'files');
+            if ($lan) {
+                $call('addon', 'enable', 'lan');
+            }
+        }
+        $homes[$name] = ['kind' => $kind, 'home' => $home, 'env' => $env, 'key' => $made['key'] ?? '', 'call' => $call, 'program' => $program];
+    }
+    ($homes['pc']['call'])('partner', 'add', 'card', $homes['card']['key']);
+    ($homes['card']['call'])('partner', 'add', 'pc', $homes['pc']['key']);
+    if ($lan) {
+        ($homes['pc']['call'])('transport', 'bind', 'card', 'lan');
+        ($homes['card']['call'])('transport', 'bind', 'pc', 'lan');
+    }
+
+    return ['dir' => $dir, 'homes' => $homes, 'fake' => $fake];
+};
+
+/** card sends a file to pc, which takes it by a rule, or answers the question on the terminal. */
+$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null) use ($world, $start, $finished, $lineWith): array {
+    $w = $world($label, [$from, $to], $lan);
+    $dir = $w['dir'];
+    $source = $dir . DIRECTORY_SEPARATOR . ($lan ? 'rapport.txt' : 'måling.bin');
+    file_put_contents($source, $lan ? str_repeat("over lokalnettet\n", 400) : implode('', array_map('chr', array_map(static fn (int $i): int => $i % 256, range(0, 16383)))));
+    $folder = $dir . DIRECTORY_SEPARATOR . 'out';
+    mkdir($folder);
+    $rule = $consent === null ? ['--accept-if', $lan ? 'name=rapport.txt' : 'name=måling.bin,max-bytes=16384'] : [];
+    $pc = $w['homes']['pc'];
+    $card = $w['homes']['card'];
+    $receive = $start(array_merge($pc['program'], ['receive', 'card', $folder], $rule), $pc['env'], basename($dir) . '-receive');
+    $waiting = $lineWith($receive, 'Venter');
+    $send = $start(array_merge($card['program'], ['send', 'pc', $source]), $card['env'], basename($dir) . '-send');
+    fclose($send['stdin']);
+    $send['stdin'] = null;
+    if ($consent !== null) {
+        $lineWith($receive, 'Lagre filen?', 90.0);
+        fwrite($receive['stdin'], $consent . "\n");
+    }
+    fclose($receive['stdin']);
+    $receive['stdin'] = null;
+    [$sentCode, $sentOut, $sentErr] = $finished($send);
+    [$takenCode, $takenOut, $takenErr] = $finished($receive);
+    $fake = $w['fake'];
+    proc_terminate($fake['process']);
+    @proc_close($fake['process']);
+    $saved = $folder . DIRECTORY_SEPARATOR . basename($source);
+
+    return ['waiting' => $waiting, 'from' => [$sentCode, $sentOut, $sentErr], 'to' => [$takenCode, $takenOut, $takenErr],
+        'same' => is_file($saved) && file_get_contents($saved) === file_get_contents($source), 'folder' => $folder];
+};
+$said = static fn (array $result): string => "send: " . $result['from'][0] . "\n" . $result['from'][1] . $result['from'][2] . "receive: " . $result['to'][0] . "\n" . $result['to'][1] . $result['to'][2];
+$named = ['php' => 'PHP', 'python' => 'Python', 'node' => 'Node'];
+$wanted = static fn (string $name): bool => $only === [] || in_array($name, $only, true);
+
+echo "files: whole transfers over HTTPS\n";
+if ($wanted('https-php-php')) {
+    $result = $transfer('https php php rule', 'php', 'php', false);
+    $check($result['waiting'] && $result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Tilbud sendt til pc: måling.bin (16384 byte)')
+        && preg_match('/Mottatt av pc: måling\.bin  SHA-256 [0-9a-f]{64}/u', $result['from'][1]) === 1 && str_contains($result['to'][1], 'Godtatt: regel 1 passet')
+        && str_contains($result['to'][1], 'Lagret og kontrollert:') && $result['same'],
+        'a file of 16 KiB goes from PHP to PHP, taken by the owner\'s rule, checked and saved', $said($result));
+}
+if ($wanted('https-php-php-no')) {
+    $result = $transfer('https php php no', 'php', 'php', false, 'nei');
+    $check($result['from'][0] === 2 && $result['to'][0] === 2 && str_contains($result['from'][1], 'Mottakeren avslo. Ingen filinnhold sendt.')
+        && str_contains($result['to'][1], 'Avslått.') && array_values(array_diff((array) scandir($result['folder']), ['.', '..'])) === [],
+        'a no on the terminal declines, both ends say so with code 2, and nothing is saved', $said($result));
+}
+if ($wanted('https-php-php-yes')) {
+    $result = $transfer('https php php yes', 'php', 'php', false, 'ja');
+    $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'], 'a yes on the terminal takes the file', $said($result));
+}
+$pairs = [];
+if ($withPython) {
+    $pairs[] = ['php', 'python'];
+    $pairs[] = ['python', 'php'];
+}
+$pairs[] = ['php', 'node'];
+$pairs[] = ['node', 'php'];
+foreach ($pairs as [$from, $to]) {
+    if (!$wanted('https-' . $from . '-' . $to)) {
+        continue;
+    }
+    $result = $transfer('https ' . $from . ' ' . $to, $from, $to, false);
+    $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Mottatt av pc') && $result['same'],
+        'a file goes from ' . $named[$from] . "'s aamio-files to " . $named[$to] . "'s over HTTPS, and is saved there", $said($result));
+}
+
+echo "files: whole transfers over the local network\n";
+$lanPairs = array_merge([['php', 'php']], $pairs);
+foreach ($lanPairs as [$from, $to]) {
+    if (!$wanted('lan-' . $from . '-' . $to)) {
+        continue;
+    }
+    $result = $transfer('lan ' . $from . ' ' . $to, $from, $to, true);
+    $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Over lan: rammene bruker under ett sekund på mediet')
+        && str_contains($result['from'][1], 'Mottatt av pc: rapport.txt') && str_contains($result['to'][1], 'Via: lan, under ett sekund på mediet')
+        && str_contains($result['to'][1], 'card har kvittert for beskjeden om at fila er lagret.') && $result['same'],
+        'a file goes over the local network from ' . $named[$from] . ' to ' . $named[$to] . ', both homes bound to the lan transport', $said($result));
+}
+if (!$withPython) {
+    echo "  (the Python side was left out: AAMIO_TEST_PYTHON, AAMIO_PYTHON_CHECKOUT and AAMIO_FILES_PYTHON_SRC name it)\n";
+}
+
+$remove = static function (string $dir) use (&$remove): void {
+    foreach ((array) @scandir($dir) as $entry) {
+        if ($entry === '.' || $entry === '..') {
+            continue;
+        }
+        $path = $dir . DIRECTORY_SEPARATOR . $entry;
+        is_dir($path) && !is_link($path) ? $remove($path) : @unlink($path);
+    }
+    @rmdir($dir);
+};
+if ($failed === 0) {
+    $remove($root);
+} else {
+    echo "left for a look: $root\n";
+}
+
+echo "\n$passed passed, $failed failed\n";
+exit($failed === 0 ? 0 : 1);

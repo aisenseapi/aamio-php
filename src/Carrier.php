@@ -116,7 +116,9 @@ final class Carrier
     /** @var list<string> the newest codes */
     public array $refused = [];
     /** @var array<string, true> partner, session and code of the refusals said once */
-    private array $refusalsSaid = [];
+    public array $refusalsSaid = [];
+    /** @var array<string, true> those of them a receipt of kind 3 or 4 went back for (A7.1) */
+    public array $refusalsAnswered = [];
     /** @var array<string, int> code => how many were turned away before a sender was known, not said yet */
     private array $unverified = [];
     private ?float $unverifiedSaidAt = null;
@@ -297,6 +299,45 @@ final class Carrier
         return self::SLACK * $this->frameSeconds * (4 * $this->frames(self::ANSWER_BYTES) + $this->frames($size + self::MESSAGE_BYTES));
     }
 
+    /** The largest frame the transport takes, as it said when it came up. */
+    public function frameLimit(): int
+    {
+        return $this->frameLimit;
+    }
+
+    /**
+     * The time an envelope of $size bytes takes on this medium at the rate the transport gave, its frames' headers counted
+     * and nothing else: no ask, no answer, no wait for a turn, and no frame sent again. Nothing on a fast medium. patience
+     * is how long a send waits, with slack; this is the least a message takes, as aamio-python's carrier gives it to an
+     * add-on that says how long a transfer takes.
+     */
+    public function bare(int $size): float
+    {
+        return $this->frameSeconds * ($size + Carry::FRAME_HEADER * $this->frames($size)) / $this->frameLimit;
+    }
+
+    /**
+     * What this process turned away of what a partner sent, once its sender was verified: session, code, and whether a
+     * receipt of kind 3 or 4 went back for it (A7.1), each once, in no order. For a program that waits for the partner's
+     * message and would otherwise hear nothing: the user is told in attention, which such a program does not read. The
+     * same as aamio-python's refusals_from.
+     *
+     * @return list<array{session: string, code: string, answered: bool}>
+     */
+    public function refusalsFrom(string $partnerPk): array
+    {
+        $sender = bin2hex($partnerPk);
+        $found = [];
+        foreach (array_keys($this->refusalsSaid) as $said) {
+            $parts = explode(':', (string) $said);
+            if ($parts[0] === $sender && count($parts) >= 3) {
+                $found[] = ['session' => $parts[1], 'code' => implode(':', array_slice($parts, 2)), 'answered' => isset($this->refusalsAnswered[$said])];
+            }
+        }
+
+        return $found;
+    }
+
     /**
      * A challenge or an open, sent again with the same bytes one turn after it went, as long as it can still arrive in the
      * challenge window: a try that began later would come after the window, and be turned down, so it is left out.
@@ -352,8 +393,12 @@ final class Carrier
         }
         if (count($this->refusalsSaid) >= self::SAID_KEPT) {
             $this->refusalsSaid = [];
+            $this->refusalsAnswered = [];
         }
         $this->refusalsSaid[$said] = true;
+        if ($answered) {
+            $this->refusalsAnswered[$said] = true;
+        }
         $who = ($this->nameOf)($reading['sender']);
         if ($code === 'carry_session_expired' && $answered) {
             ($this->attention)('session_expired', 'a message from ' . $who . ' came in a session this aamio can no longer take messages in, and was refused, so it '

@@ -1,0 +1,25 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+// aamio-files: send one small file to a confirmed aamio partner, or take one after your own yes or a rule you wrote.
+// aamio-files --help says how. The core's classes come from Composer's autoloader beside this package, from the
+// checkout of aamio-php this package sits in, or from AAMIO_FILES_CORE, a checkout of aamio-php, as a test runs it.
+
+// Diagnostics to stderr, so stdout carries what the transfer says and nothing else.
+ini_set('display_errors', 'stderr');
+
+$core = getenv('AAMIO_FILES_CORE');
+$candidates = is_string($core) && $core !== ''
+    ? [$core . '/vendor/autoload.php', $core . '/tests/bootstrap.php']
+    : [__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php', __DIR__ . '/../../../tests/bootstrap.php'];
+foreach ($candidates as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+require __DIR__ . '/../autoload.php';
+
+exit(\Aamio\Files\Transfer::main(array_slice($argv, 1)));
