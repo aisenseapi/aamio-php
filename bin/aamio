@@ -18,6 +18,9 @@ declare(strict_types=1);
  *   (--readable writes to an address whose owner holds no key, as an inbox opened through the hosted endpoint:
  *   signed and not sealed, so the service can read it. One that carries a scope key, a read key or the private
  *   key of this home is refused, unless --allow-secret)
+ *   ask PARTNER QUESTION [--wait N] [--verbose]
+ *   (ask a model partner one question as a key made for it: PARTNER is its key, its poke link or https://aamio.at/ask.
+ *   No home is used. Exit 0 with an answer, 3 with the partner's error, 4 when none came in time, 1 when it could not be asked)
  *   trace [WHO] [--limit N]   (what was sent to one counterpart and what came back, as hashes)
  *   read [--wait N] [--limit N] [--max-bytes N]
  *   (read orders the messages it returns from every inbox and transport by when they arrived; what --limit or --max-bytes leaves waits for the next read, and may have arrived earlier)
@@ -86,6 +89,8 @@ foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php
 }
 
 use Aamio\Addons;
+use Aamio\Ask;
+use Aamio\AskFailed;
 use Aamio\Codec;
 use Aamio\CodedInvalidArgument;
 use Aamio\Compat;
@@ -101,6 +106,38 @@ use Aamio\Transports;
 function out(mixed $value): void
 {
     fwrite(STDOUT, json_encode($value, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+}
+
+/** aamio ask: the answer as JSON, and an exit code that says which of the four ways it ended, as in the other two. */
+function askCommand(array $given, array $opts): int
+{
+    $wait = isset($opts['wait']) ? (int) $opts['wait'] : 120;
+    $notes = [];
+    $log = isset($opts['verbose']) ? static function (string $line): void {
+        fwrite(STDERR, 'aamio: ' . $line . "\n");
+    } : null;
+    try {
+        $reply = Ask::ask((string) $given[0], (string) $given[1], isset($opts['host']) ? (string) $opts['host'] : null, $wait, $log, $notes);
+    } catch (\Throwable $error) {
+        foreach ($notes as $note) {
+            fwrite(STDERR, 'aamio: ' . $note . "\n");
+        }
+        out(['error' => $error->getMessage(), 'error_code' => 'ask_failed']);
+
+        return 1;
+    }
+    foreach ($notes as $note) {
+        fwrite(STDERR, 'aamio: ' . $note . "\n");
+    }
+    if ($reply === null) {
+        out(['error' => 'no answer within ' . $wait . ' s, so the outcome is unknown', 'error_code' => 'no_answer',
+            'fix' => 'The partner may be offline or busy. Asking again is a new question as a new key, and can run the model again.']);
+
+        return 4;
+    }
+    out($reply);
+
+    return $reply['kind'] === 'answer' ? 0 : 3;
 }
 
 function fail(string $message, int $code = 1): never
@@ -290,6 +327,7 @@ if ($command !== 'addon') {
         'partner remove' => [['name'], 0, [], []],
         'lookup' => [null, 0, ['wait'], []],
         'send' => [['to', 'text'], 0, ['data', 're'], ['readable', 'allow-secret']],
+        'ask' => [['partner', 'question'], 0, ['wait'], ['verbose']],
         'read' => [[], 0, ['wait', 'limit', 'max-bytes'], []],
         'receipt' => [[], 0, ['channel'], ['anchor']],
         'outbox pending' => [[], 0, [], []],
@@ -447,6 +485,9 @@ if ($command !== 'addon') {
         }
     };
     switch ($used) {
+        case 'ask':
+            $whole('wait', 1, Ask::INBOX_TTL);
+            break;
         case 'init':
             if (isset($opts['archive'])) {
                 $asUsage(static fn () => Storage::parsePolicy((string) $opts['archive'], null));
@@ -616,6 +657,11 @@ if ($command !== 'addon') {
             $whole('max-content', 0, 65431);
             break;
     }
+}
+
+// Before any home: the question is asked as a key made for it, so no home is opened, locked or changed.
+if (($used ?? null) === 'ask') {
+    exit(askCommand($given, $opts));
 }
 
 try {
@@ -956,7 +1002,13 @@ try {
             if ($action === 'pending') {
                 out(['pending' => $runtime->outboxPending()]);
             } elseif ($action === 'retry') {
-                out(['retried' => $runtime->outboxRetry($opts['id'] ?? null)]);
+                $retried = $runtime->outboxRetry($opts['id'] ?? null);
+                out(['retried' => $retried]);
+                // Every result in the batch is said, and the exit is 1 when one of them lacks a confirmed delivery, as in
+                // aamio-python and the Node runtime: a script reads the code before it reads the rows.
+                if (Runtime::retryExitCode($retried) !== 0) {
+                    exit(1);
+                }
             } elseif ($action === 'forget') {
                 out($runtime->outboxForget((string) ($args[2] ?? fail('outbox forget ID'))));
             } else {

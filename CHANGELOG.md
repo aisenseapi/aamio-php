@@ -4,6 +4,19 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.4.14 - 2026-12-17
+
+- `aamio ask PARTNER QUESTION` puts one question to an open model partner, as an aamio-ollama worker with `open` and
+  `poke`, and prints its answer as JSON, so whoever asks needs aamio and nothing else. PARTNER is the partner's key, its
+  poke link or `https://aamio.at/ask`. A key is made for the one question, no home is used, and the poke and the inbox
+  for the answer are taken down at the end. An answer counts only from the partner's key, under the question's id,
+  naming the envelope that asked. Exit 0 is the answer, 3 the partner's reason for not answering, 4 no answer in time,
+  so the outcome is unknown, and 1 a question that could not be asked. `Aamio\Ask::ask()` does the same
+  for a program: the answer as an array, null for no answer in time, and `Aamio\AskFailed` thrown when the question
+  could not be asked. The same as aamio-python's 0.7.21.
+- `aamio outbox retry` exits 1 when a message it tried lacks a confirmed delivery, as aamio-python's does. The JSON
+  still lists every result.
+
 ## 0.4.13 - 2026-12-17
 
 - What a program built on this runtime needs to send files, as aamio-files for PHP does. `Runtime::sendTo` sends to a

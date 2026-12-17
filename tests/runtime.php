@@ -1051,6 +1051,7 @@ require __DIR__ . '/pokes.inc.php';
 require __DIR__ . '/contacts.inc.php';
 require __DIR__ . '/pairing.inc.php';
 require __DIR__ . '/poke-lan.inc.php';
+require __DIR__ . '/ask.inc.php';
 $a->close();
 $b->close();
 Http::$override = null;

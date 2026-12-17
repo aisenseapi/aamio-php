@@ -6178,6 +6178,21 @@ final class Runtime
         return array_values(array_filter($this->outbox, static fn (array $e): bool => in_array($e['status'], ['working', 'sending'], true) || self::outboxOpen($e)));
     }
 
+    /**
+     * The exit code of outbox retry on the command line: 1 when one result in the batch lacks a confirmed delivery, as
+     * aamio-python and the Node runtime end it, and 0 for an empty batch. Every result is said either way.
+     */
+    public static function retryExitCode(array $retried): int
+    {
+        foreach ($retried as $row) {
+            if (!is_array($row) || ($row['status'] ?? null) !== 'delivered') {
+                return 1;
+            }
+        }
+
+        return 0;
+    }
+
     public function outboxRetry(?string $messageId = null): array
     {
         $out = [];

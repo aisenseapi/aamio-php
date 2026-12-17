@@ -142,3 +142,10 @@ foreach ($outcomes as [$status, $http, $tries, $want]) {
 $check($outcomeWrong === [], 'forget tells five outcomes apart, so a server error is not called unsent', implode('; ', $outcomeWrong));
 $missing = $a->outboxForget('m-never-existed');
 $check(($missing['outcome'] ?? '') === 'not_found' && ($missing['forgotten'] ?? null) === false && ($missing['already_sending'] ?? null) === false, 'and an id this outbox never had is its own outcome');
+
+// outbox retry on the command line, as aamio-python and the Node runtime end it: every result is said, and the exit is 1
+// when one of them lacks a confirmed delivery. It was 0 here while the other two said 1.
+$check(\Aamio\Runtime::retryExitCode([]) === 0 && \Aamio\Runtime::retryExitCode([['status' => 'delivered']]) === 0
+    && \Aamio\Runtime::retryExitCode([['status' => 'delivered'], ['status' => 'refused']]) === 1
+    && \Aamio\Runtime::retryExitCode([['status' => 'attempted']]) === 1 && \Aamio\Runtime::retryExitCode([['status' => 'unknown'], ['status' => 'delivered']]) === 1,
+    'outbox retry exits 1 when one result in the batch lacks a confirmed delivery, and 0 for an empty batch');
