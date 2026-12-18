@@ -7971,7 +7971,11 @@ final class Runtime
             $until = hrtime(true) / 1e9 + $wait;
             $several = count($answered) > 1;
             $swept = false;
-            $idle = false;
+            // What came over a transport that this read has looked at and could not hand over, as a message whose
+            // contact could not be written down: it waits in the home for the next read, and only something new wakes
+            // this one. A transport that kept such a message woke every slice at once, and with a channel the service
+            // answered at once the read went round without waiting until its time was up.
+            $seen = [];
             $askEvery = function () use ($answered, $ask, &$notAskedAfter): void {
                 foreach ($answered as $channel) {
                     $ask($channel, 0, $notAskedAfter);
@@ -7983,30 +7987,33 @@ final class Runtime
                     break;
                 }
                 $piece = max(1, min(self::CARRIED_SLICE, (int) $left));
-                $why = null;
                 if ($several) {
-                    // Every channel at once, and what came over a transport meanwhile. A transport whose waiting entries
-                    // were not ready the last time is no reason to wake again at once: that slice waits on the channels,
-                    // and the transports are only pumped, since this runtime has no thread of its own for them.
-                    $why = $this->wakeOnAny($answered, $piece, function () use ($carried, $idle): bool {
+                    // Every channel at once, and what comes over a transport meanwhile. The transports are only pumped,
+                    // since this runtime has no thread of its own for them.
+                    $why = $this->wakeOnAny($answered, $piece, function () use ($carried, $seen): bool {
                         $this->carriedPump($carried, null);
-                        if ($idle) {
-                            return false;
-                        }
-                        try {
-                            return $carried->carry()->pending() !== [];
-                        } catch (\RuntimeException) {
-                            return false;
-                        }
+
+                        return $this->carriedNew($carried, $seen);
                     }, $maxBytes);
-                    $idle = false;
                     if ($why === 'channel') {
                         $askEvery();
                         $swept = true;
                     }
                 } else {
+                    $began = hrtime(true) / 1e9;
                     $state = $answered !== [] ? $ask($answered[0], $piece, $notAskedAfter) : null;
-                    $this->carriedPump($carried, $state !== 'ok' && $state !== 'gone' ? hrtime(true) / 1e9 + min($left, $piece) : null);
+                    if ($collected === [] && $answered !== [] && $answered[0]->moreAtService) {
+                        // The channel has what this read cannot take, as a message too large for the budget: it is said
+                        // once, and the wait ends here, as when a channel wakes a read on several. It was asked for again
+                        // and again, with the same cursor and the same budget, until the time was up.
+                        $swept = true;
+                    } elseif ($collected === [] && (($state !== 'ok' && $state !== 'gone') || hrtime(true) / 1e9 - $began < $piece / 2)) {
+                        // A read the service did not hold, as one it answered at once because it is full, is no wait
+                        // either: the rest of the slice waits on what comes over a transport.
+                        $this->carriedPump($carried, $began + min($left, $piece), $seen);
+                    } else {
+                        $this->carriedPump($carried, null);
+                    }
                 }
                 $taken = [];
                 foreach ($collected as $entry) {
@@ -8014,15 +8021,15 @@ final class Runtime
                         $taken[$entry['mark']] = true;
                     }
                 }
-                $before = count($collected);
-                $this->carriedTake($this->carriedReady($this->carriedEntries($carried, $taken)), $collected, $limit, $carriedBudget);
+                $entries = $this->carriedEntries($carried, $taken);
+                $this->carriedTake($this->carriedReady($entries), $collected, $limit, $carriedBudget);
+                foreach ($entries as $entry) {
+                    $seen[(string) $entry['mark']] = true;
+                }
                 if ($swept) {
                     // Every channel was asked once, and the wait ends here, whatever that found: a message too large for
                     // the budget is said once, not asked for again and again with the same cursor and the same budget.
                     break;
-                }
-                if ($why === 'transport' && count($collected) === $before) {
-                    $idle = true;
                 }
             }
             if ($several) {
@@ -8039,7 +8046,9 @@ final class Runtime
             if (count($answered) === 1) {
                 $ask($answered[0], $wait, $notAskedAfter);
             } else {
-                $this->wakeOnAny($answered, $wait, null, $maxBytes);
+                // No longer than the read with one channel waits: a wait of 120 over MCP or on the command line
+                // waited 120 seconds with two channels and 25 with one.
+                $this->wakeOnAny($answered, min($wait, self::$readWaitMost), null, $maxBytes);
                 foreach ($answered as $channel) {
                     $ask($channel, 0, $notAskedAfter);
                 }
@@ -8108,6 +8117,8 @@ final class Runtime
     // channel wakes the read, the waits on the others are let go: a wait the service still holds for a client that has
     // gone keeps its place there, eight per thread, until its time is up. Five seconds bounds it, as in aamio-python.
     public const WAKE_STEP = 5;
+    /** The longest a read without a transport waits, as Client::read holds one channel's wait to it. A test makes it shorter. */
+    public static int $readWaitMost = 25;
     private const CARRIED_NOTES = [
         'confirmed' => "The partner's aamio took it in over %via and said so with a receipt.",
         'handed_over' => 'Every frame went out over %via, and no receipt came within %wait seconds. It is sent again with the same bytes while an aamio owns this home, and aamio transport list says how it ends.',
@@ -8439,6 +8450,10 @@ final class Runtime
     {
         $now = static fn (): float => hrtime(true) / 1e9;
         $until = $now() + $seconds;
+        // Something new over a transport before a channel is asked ends it at once: no channel is held for nothing.
+        if ($between !== null && $between()) {
+            return 'transport';
+        }
         $woke = false;
         $came = false;
         $request = function (Channel $channel) use ($now, $until, $maxBytes): ?array {
@@ -8503,7 +8518,13 @@ final class Runtime
         return $woke ? 'channel' : ($came ? 'transport' : null);
     }
 
-    private function carriedPump(TransportService $service, ?float $until): void
+    /**
+     * One round of the transports, or with $until, rounds until something new comes over one or $until has come: what
+     * is in $seen this read has looked at already, and it is no reason to stop waiting.
+     *
+     * @param array<string, true> $seen
+     */
+    private function carriedPump(TransportService $service, ?float $until, array $seen = []): void
     {
         try {
             if ($until === null) {
@@ -8511,14 +8532,7 @@ final class Runtime
 
                 return;
             }
-            $service->wait(static function () use ($service): bool {
-                // A carrier state closed after a write that failed has nothing to say: the wait runs out, and the read says why.
-                try {
-                    return $service->carry()->pending() !== [];
-                } catch (\RuntimeException) {
-                    return false;
-                }
-            }, $until);
+            $service->wait(fn (): bool => $this->carriedNew($service, $seen), $until);
         } catch (\RuntimeException | \InvalidArgumentException $error) {
             $this->logged('transports: ' . (new \ReflectionClass($error))->getShortName() . ': ' . $error->getMessage());
             $left = $until === null ? 0.0 : $until - hrtime(true) / 1e9;
@@ -8526,6 +8540,28 @@ final class Runtime
                 usleep((int) ($left * 1e6));
             }
         }
+    }
+
+    /**
+     * Whether something waits in the home that came over a transport and is not in $seen, what this read has looked at
+     * already. A carrier state closed after a write that failed has nothing to say: the wait runs out, and the read says
+     * why.
+     *
+     * @param array<string, true> $seen
+     */
+    private function carriedNew(TransportService $service, array $seen): bool
+    {
+        try {
+            foreach ($service->carry()->pending() as $item) {
+                if (!isset($seen[$item[0]])) {
+                    return true;
+                }
+            }
+        } catch (\RuntimeException) {
+            return false;
+        }
+
+        return false;
     }
 
     /**

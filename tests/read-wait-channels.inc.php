@@ -10,6 +10,7 @@
  * curl_multi lets the other waits go at once is in http-many.inc.php, against a service double that holds them.
  */
 
+use Aamio\CarryState;
 use Aamio\Http;
 use Aamio\Runtime;
 use Aamio\TransportConfig;
@@ -127,6 +128,23 @@ $rwLast = array_map(static fn (array $x): string => $x[0], array_slice(array_val
 $check($rwGot === [] && $rwTook >= 1.3 && $rwTook < 5 && in_array($rwPrivate, $rwLast, true),
     'read --wait: with nothing coming the read ends with its wait, and every channel is asked once more', json_encode([$rwTook, $rwLast]));
 
+// No longer than one channel's read waits, which Client::read holds to 25 seconds: a wait of 120 over MCP or on the
+// command line waited 120 seconds with two channels and 25 with one. Here the most is two seconds, so the check is
+// short. Fails on the first candidate of 0.4.15, which waited the twenty seconds asked for.
+$rwMost = Runtime::$readWaitMost;
+Runtime::$readWaitMost = 2;
+$rwAsked = [];
+$rwStarted = $rwClock();
+try {
+    $rwGot = $rwC->read(20);
+} finally {
+    Runtime::$readWaitMost = $rwMost;
+}
+$rwTook = $rwClock() - $rwStarted;
+$rwLast = array_map(static fn (array $x): string => $x[0], array_slice(array_values(array_filter($rwAsked, static fn (array $x): bool => $x[1] === 0)), -2));
+$check($rwGot === [] && $rwTook >= 1.3 && $rwTook < 5 && in_array($rwPrivate, $rwLast, true),
+    'read --wait: without a transport, a read on several channels waits no longer than one channel would', json_encode([$rwTook, $rwLast]));
+
 $rwEarly = [$rwPrivate];
 $rwAsked = [];
 $rwGot = $rwC->read(3);
@@ -223,6 +241,79 @@ foreach ([false, true] as $rwTransport) {
     $rwF->close();
     $rwG->close();
 }
+
+// A message over a transport that this read cannot hand over makes it go round no more: here an answer to a poke from a
+// partner whose contact cannot be written down, since contacts.json cannot be replaced, which waits in the home read
+// after read. The service fails every wait at once as well: the read waits out its time and asks each channel a few
+// times, not hundreds. Fails on 0.4.14 and on the first candidates of 0.4.15.
+foreach ([false, true] as $rwSeveral) {
+    $rwHow = $rwSeveral ? 'several channels' : 'one channel';
+    $rwSuffix = $rwSeveral ? '-s' : '-o';
+    foreach (['h', 'i'] as $rwName) {
+        mkdir($rwRoot . DIRECTORY_SEPARATOR . $rwName . $rwSuffix, 0700, true);
+    }
+    $rwH = new Runtime($rwRoot . '/h' . $rwSuffix, 'https://fake.test', ['h'], true, $rwQuiet);
+    $rwI = new Runtime($rwRoot . '/i' . $rwSuffix, 'https://fake.test', ['i'], true, $rwQuiet);
+    $rwH->partnerAdd('Eye', $rwI->keys->public);
+    $rwI->partnerAdd('Aitch', $rwH->keys->public);
+    $rwH->ensureInbox();
+    $rwFailing = [$rwH->channels['inbox']->w];
+    if ($rwSeveral) {
+        $rwFailing[] = $rwH->openChannelWith($rwI->keys->public, 600, 'private')['w'];
+    }
+    (new TransportConfig($rwH->home))->bind($rwI->keys->public, 'idle-test', 'sealed');
+    // A poke whose answer opens the contact: sealed, from the key the contact expects, so contacts.json is written.
+    (new \ReflectionMethod(Runtime::class, 'contactHold'))->invoke($rwH, 'stuck-poke', 'knocker', 'test',
+        ['expect' => ['key' => $rwI->keys->public], 'card' => true]);
+    $rwOneWay = CarryState::profile('sealed', false, true);
+    $rwSender = new CarryState($rwI->keys);
+    $rwSession = $rwSender->oneWay($rwH->keys->publicRaw(), time() + 300);
+    $rwEnvelope = $rwSender->send($rwH->keys->publicRaw(), $rwSession, (string) json_encode(['post' => 'stuck-poke', 'text' => 'held']), $rwOneWay);
+    $rwStuck = $rwH->transportService()->carry()->deliver($rwEnvelope, [$rwI->keys->publicRaw()], $rwOneWay, 0, time())[0];
+    mkdir($rwH->home . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    $rwFail = $rwFailing;
+    $rwAsked = [];
+    $rwStarted = $rwClock();
+    $rwGot = $rwH->read(3);
+    $rwTook = $rwClock() - $rwStarted;
+    $rwFail = [];
+    $rwPending = count($rwH->transportService()->carry()->pending());
+    $rwWaitCount = count($rwWaits($rwAsked));
+    $check($rwStuck === 'accepted' && $rwGot === [] && $rwPending === 1 && $rwTook >= 2.5 && $rwWaitCount <= 6,
+        "read --wait: a message over a transport that cannot be handed over does not make the read go round, $rwHow",
+        json_encode([$rwStuck, count($rwGot), $rwPending, $rwTook, $rwWaitCount]));
+    rmdir($rwH->home . DIRECTORY_SEPARATOR . 'contacts.json.tmp');
+    $rwH->close();
+    $rwI->close();
+}
+
+// With one channel and a transport, a message too large for the budget is said once and the read returns, as with
+// several: it was asked for again and again with the same cursor until the wait was up. Fails on 0.4.14 and on the
+// first candidates of 0.4.15.
+foreach (['j', 'k'] as $rwName) {
+    mkdir($rwRoot . DIRECTORY_SEPARATOR . $rwName, 0700, true);
+}
+$rwJ = new Runtime($rwRoot . '/j', 'https://fake.test', ['j'], true, $rwQuiet);
+$rwK = new Runtime($rwRoot . '/k', 'https://fake.test', ['k'], true, $rwQuiet);
+$rwJ->partnerAdd('Kay', $rwK->keys->public);
+$rwK->partnerAdd('Jay', $rwJ->keys->public);
+$rwJ->ensureInbox();
+$rwJInbox = $rwJ->channels['inbox']->w;
+(new TransportConfig($rwJ->home))->bind($rwK->keys->public, 'idle-test', 'sealed');
+$rwK->sendTo($rwJInbox, $rwJ->keys->public, 'Jay', str_repeat('X', 2400));
+$rwHidden = [$rwJInbox];
+$rwFound = [];
+$rwJ->attentionTaken();
+$rwStarted = $rwClock();
+$rwGot = $rwJ->read(3, 50, 1024);
+$rwTook = $rwClock() - $rwStarted;
+$rwSaid = array_filter($rwJ->attentionTaken(), static fn (array $n): bool => ($n['state'] ?? null) === 'too_large' && ($n['w'] ?? null) === $rwJInbox) !== [];
+$check(count($rwJ->channels) === 1 && $rwGot === [] && $rwTook < 2 && ($rwFound[$rwJInbox] ?? 0) <= 3 && $rwSaid
+    && $rwTexts($rwJ->read(0, 50, 8192)) === [str_repeat('X', 2400)],
+    'read --wait: with one channel and a transport, a message too large for the budget is said once and the read returns',
+    json_encode([count($rwJ->channels), $rwTook, $rwFound, $rwSaid]));
+$rwJ->close();
+$rwK->close();
 
 $rwC->close();
 $rwD->close();
