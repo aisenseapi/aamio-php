@@ -12,6 +12,7 @@
 
 use Aamio\Http;
 use Aamio\Runtime;
+use Aamio\TransportConfig;
 
 echo "a read that waits on several channels\n";
 
@@ -36,7 +37,12 @@ $rwAsked = [];
 $rwEarly = [];
 $rwFail = [];
 $rwBusy = false;
-$rwHeld = static function (string $method, string $url, ?string $body, array $headers, $timeout = null) use ($fake, &$rwWrites, &$rwAsked, &$rwEarly, &$rwFail, &$rwBusy): array {
+// Addresses whose messages show only from the first wait on them, as if written during it; the byte budget each wait
+// asked with; and how many reads of an address met something past the cursor.
+$rwHidden = [];
+$rwBudgets = [];
+$rwFound = [];
+$rwHeld = static function (string $method, string $url, ?string $body, array $headers, $timeout = null) use ($fake, &$rwWrites, &$rwAsked, &$rwEarly, &$rwFail, &$rwBusy, &$rwHidden, &$rwBudgets, &$rwFound): array {
     // What a partner writes during the wait, when its time has come. Its own calls go to the fake directly.
     if (!$rwBusy) {
         $rwBusy = true;
@@ -51,17 +57,29 @@ $rwHeld = static function (string $method, string $url, ?string $body, array $he
             $rwBusy = false;
         }
     }
-    if ($method === 'GET' && preg_match('!/([a-z2-7]{20})/after/(\d+)(?:/wait/(\d+))?$!', $url, $m)) {
+    // A read of a thread: /{w} for one from the start, /{w}/after/{n} past a cursor, either with /wait/{s}.
+    if ($method === 'GET' && preg_match('!/([a-z2-7]{20})(?:/after/(\d+))?(?:/wait/(\d+))?$!', $url, $m)) {
         $seconds = (int) ($m[3] ?? 0);
         $rwAsked[] = [$m[1], $seconds, $headers['X-Limit'] ?? null];
+        if ($seconds > 0) {
+            $rwBudgets[] = $headers['X-Max-Bytes'] ?? null;
+            $rwHidden = array_values(array_diff($rwHidden, [$m[1]]));
+        }
+        if (in_array($m[1], $rwHidden, true)) {
+            return [200, ['exists' => true, 'messages' => [], 'next' => (int) ($m[2] ?? 0)], []];
+        }
         if ($seconds > 0 && in_array($m[1], $rwFail, true)) {
             return [0, ['error' => 'no answer: the network went away', 'fix' => 'ask again'], []];
         }
         if ($seconds > 0 && in_array($m[1], $rwEarly, true)) {
-            return [200, ['exists' => true, 'messages' => [], 'next' => (int) $m[2], 'waited' => 0, 'note' => 'The service is holding as many waits as it can; ask again shortly.'], []];
+            return [200, ['exists' => true, 'messages' => [], 'next' => (int) ($m[2] ?? 0), 'waited' => 0, 'note' => 'The service is holding as many waits as it can; ask again shortly.'], []];
         }
         $answer = $fake($method, $url, $body, $headers, $timeout);
-        if ($seconds > 0 && $answer[0] === 200 && is_array($answer[1]) && ($answer[1]['messages'] ?? []) === []) {
+        $something = $answer[0] === 200 && is_array($answer[1]) && (($answer[1]['messages'] ?? []) !== [] || !empty($answer[1]['too_large']) || !empty($answer[1]['more']));
+        if ($something) {
+            $rwFound[$m[1]] = ($rwFound[$m[1]] ?? 0) + 1;
+        }
+        if ($seconds > 0 && $answer[0] === 200 && is_array($answer[1]) && !$something) {
             $answer[1]['waited'] = $seconds;
         }
 
@@ -146,6 +164,65 @@ $rwAsked = [];
 $rwE->read(3);
 $check(count($rwE->channels) === 1 && $rwWaits($rwAsked) === [[$rwE->channels['inbox']->w, 3, '50']],
     'read --wait: with one channel the read waits on it as before', json_encode($rwAsked));
+
+// The byte budget, without and with a transport bound, here one that is bound and down (the independent check of 18
+// December 2026): two messages that fit only one at a time come in two reads, and one too large for the budget is said
+// once and not asked for again and again with the same cursor, and a larger budget then takes it once.
+foreach ([false, true] as $rwTransport) {
+    $rwHow = $rwTransport ? 'with a transport' : 'without a transport';
+    $rwSuffix = $rwTransport ? '-t' : '';
+    foreach (['f', 'g'] as $rwName) {
+        mkdir($rwRoot . DIRECTORY_SEPARATOR . $rwName . $rwSuffix, 0700, true);
+    }
+    $rwF = new Runtime($rwRoot . '/f' . $rwSuffix, 'https://fake.test', ['f'], true, $rwQuiet);
+    $rwG = new Runtime($rwRoot . '/g' . $rwSuffix, 'https://fake.test', ['g'], true, $rwQuiet);
+    $rwF->partnerAdd('Gee', $rwG->keys->public);
+    $rwG->partnerAdd('Eff', $rwF->keys->public);
+    $rwF->ensureInbox();
+    $rwG->ensureInbox();
+    $rwFPrivate = $rwF->openChannelWith($rwG->keys->public, 600, 'private')['w'];
+    if ($rwTransport) {
+        (new TransportConfig($rwF->home))->bind($rwG->keys->public, 'idle-test', 'sealed');
+    }
+
+    $rwG->sendTo($rwFPrivate, $rwF->keys->public, 'Eff', str_repeat('A', 1800));
+    $rwG->sendTo($rwFPrivate, $rwF->keys->public, 'Eff', str_repeat('B', 1800));
+    $rwHidden = [$rwFPrivate];
+    $rwBudgets = [];
+    $rwFirst = $rwF->read(5, 50, 4096);
+    $rwSecond = $rwF->read(0, 50, 4096);
+    $check($rwTexts($rwFirst) === [str_repeat('A', 1800)] && $rwTexts($rwSecond) === [str_repeat('B', 1800)] && $rwBudgets !== [] && array_values(array_unique($rwBudgets)) === ['4096'],
+        "read --wait: two messages that fit the budget only one at a time come in two reads, $rwHow", json_encode([count($rwFirst), count($rwSecond), $rwBudgets]));
+
+    $rwG->sendTo($rwFPrivate, $rwF->keys->public, 'Eff', str_repeat('X', 2400));
+    $rwHidden = [$rwFPrivate];
+    $rwBudgets = [];
+    $rwFound = [];
+    $rwF->attentionTaken();
+    $rwStarted = $rwClock();
+    $rwGot = $rwF->read(3, 50, 1024);
+    $rwTook = $rwClock() - $rwStarted;
+    $rwSaid = array_filter($rwF->attentionTaken(), static fn (array $n): bool => ($n['state'] ?? null) === 'too_large' && ($n['w'] ?? null) === $rwFPrivate) !== [];
+    $check($rwGot === [] && $rwTook < 2 && ($rwFound[$rwFPrivate] ?? 0) <= 3 && $rwSaid && array_values(array_unique($rwBudgets)) === ['1024'],
+        "read --wait: a message too large for the budget is said once and not asked for again and again, $rwHow", json_encode([$rwTook, $rwFound, $rwBudgets, $rwSaid]));
+    $check($rwTexts($rwF->read(0, 50, 8192)) === [str_repeat('X', 2400)] && $rwF->read(0, 50, 8192) === [],
+        "read --wait: and a larger budget then takes it once, $rwHow");
+
+    if ($rwTransport) {
+        $rwAsked = [];
+        $rwF->read(2);
+        $rwWaited = array_keys(array_filter($rwAsked, static fn (array $x): bool => $x[1] > 0));
+        $rwAfter = $rwWaited === [] ? [] : array_slice($rwAsked, max($rwWaited) + 1);
+        $rwAddresses = array_map(static fn (array $x): string => $x[0], $rwAfter);
+        $rwChannels = array_map(static fn ($channel): string => $channel->w, array_values($rwF->channels));
+        sort($rwAddresses);
+        sort($rwChannels);
+        $check($rwWaited !== [] && array_filter($rwAfter, static fn (array $x): bool => $x[1] !== 0) === [] && $rwAddresses === $rwChannels,
+            'read --wait: with a transport, a wait no channel woke asks every channel once at its end, the first as well', json_encode($rwAsked));
+    }
+    $rwF->close();
+    $rwG->close();
+}
 
 $rwC->close();
 $rwD->close();

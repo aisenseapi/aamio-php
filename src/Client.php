@@ -47,15 +47,21 @@ final class Client
 
     /**
      * The request a read that waits on several channels asks one of them with, for Http::callMany: one message, waited
-     * for up to $wait seconds.
+     * for up to $wait seconds, within the read's byte budget when it has one, as the read itself asks: a message larger
+     * than the budget comes back as too_large, not whole.
      *
      * @return array{url: string, headers: array<string, string>, timeout: int}
      */
-    public function wakeRequest(string $w, string $id, int $after, int $wait): array
+    public function wakeRequest(string $w, string $id, int $after, int $wait, ?int $maxBytes = null): array
     {
+        $headers = ['X-Read' => $id, 'X-Limit' => '1'];
+        if ($maxBytes !== null) {
+            $headers['X-Max-Bytes'] = (string) min($maxBytes, self::MAX_BYTES_HEADER);
+        }
+
         return [
             'url' => $this->url('/' . $w . '/after/' . $after . '/wait/' . min($wait, 25)),
-            'headers' => ['X-Read' => $id, 'X-Limit' => '1'],
+            'headers' => $headers,
             'timeout' => $this->timeout + 25,
         ];
     }

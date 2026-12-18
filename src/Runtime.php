@@ -7969,26 +7969,40 @@ final class Runtime
         if ($collected === [] && $wait > 0 && $carried !== null) {
             // The inbox is asked in short waits, so what comes over a transport meanwhile is taken between them.
             $until = hrtime(true) / 1e9 + $wait;
+            $several = count($answered) > 1;
+            $swept = false;
+            $idle = false;
+            $askEvery = function () use ($answered, $ask, &$notAskedAfter): void {
+                foreach ($answered as $channel) {
+                    $ask($channel, 0, $notAskedAfter);
+                }
+            };
             while ($collected === []) {
                 $left = $until - hrtime(true) / 1e9;
                 if ($left <= 0) {
                     break;
                 }
                 $piece = max(1, min(self::CARRIED_SLICE, (int) $left));
-                if (count($answered) > 1) {
-                    // Every channel at once, and what came over a transport meanwhile.
-                    $came = $this->wakeOnAny($answered, $piece, function () use ($carried): bool {
+                $why = null;
+                if ($several) {
+                    // Every channel at once, and what came over a transport meanwhile. A transport whose waiting entries
+                    // were not ready the last time is no reason to wake again at once: that slice waits on the channels,
+                    // and the transports are only pumped, since this runtime has no thread of its own for them.
+                    $why = $this->wakeOnAny($answered, $piece, function () use ($carried, $idle): bool {
                         $this->carriedPump($carried, null);
+                        if ($idle) {
+                            return false;
+                        }
                         try {
                             return $carried->carry()->pending() !== [];
                         } catch (\RuntimeException) {
                             return false;
                         }
-                    });
-                    if ($came) {
-                        foreach ($answered as $channel) {
-                            $ask($channel, 0, $notAskedAfter);
-                        }
+                    }, $maxBytes);
+                    $idle = false;
+                    if ($why === 'channel') {
+                        $askEvery();
+                        $swept = true;
                     }
                 } else {
                     $state = $answered !== [] ? $ask($answered[0], $piece, $notAskedAfter) : null;
@@ -8000,16 +8014,32 @@ final class Runtime
                         $taken[$entry['mark']] = true;
                     }
                 }
+                $before = count($collected);
                 $this->carriedTake($this->carriedReady($this->carriedEntries($carried, $taken)), $collected, $limit, $carriedBudget);
+                if ($swept) {
+                    // Every channel was asked once, and the wait ends here, whatever that found: a message too large for
+                    // the budget is said once, not asked for again and again with the same cursor and the same budget.
+                    break;
+                }
+                if ($why === 'transport' && count($collected) === $before) {
+                    $idle = true;
+                }
             }
-            foreach (array_slice($answered, 1) as $channel) {
-                $ask($channel, 0, $notAskedAfter);
+            if ($several) {
+                if (!$swept) {
+                    // The wait ended without a channel waking it: every channel is asked once, the first as well.
+                    $askEvery();
+                }
+            } else {
+                foreach (array_slice($answered, 1) as $channel) {
+                    $ask($channel, 0, $notAskedAfter);
+                }
             }
         } elseif ($collected === [] && $wait > 0 && $answered !== []) {
             if (count($answered) === 1) {
                 $ask($answered[0], $wait, $notAskedAfter);
             } else {
-                $this->wakeOnAny($answered, $wait);
+                $this->wakeOnAny($answered, $wait, null, $maxBytes);
                 foreach ($answered as $channel) {
                     $ask($channel, 0, $notAskedAfter);
                 }
@@ -8400,17 +8430,18 @@ final class Runtime
      * channel while the others were let go is in that answer too. A channel the service answers early for a reason of
      * its own, a full worker or one going away, is asked again after a pause; one it answers early with nothing to say,
      * or with an error, stops waking the read and is asked with the others at the end. $between, for the transports,
-     * is called between the rounds and pumps them.
+     * is called between the rounds and pumps them. A waking read asks with the read's byte budget, $maxBytes, as the
+     * read does. Gives 'channel' or 'transport' for which of them woke it, or null.
      *
      * @param list<Channel> $channels
      */
-    private function wakeOnAny(array $channels, float $seconds, ?callable $between = null): bool
+    private function wakeOnAny(array $channels, float $seconds, ?callable $between = null, ?int $maxBytes = null): ?string
     {
         $now = static fn (): float => hrtime(true) / 1e9;
         $until = $now() + $seconds;
         $woke = false;
         $came = false;
-        $request = function (Channel $channel) use ($now, $until): ?array {
+        $request = function (Channel $channel) use ($now, $until, $maxBytes): ?array {
             // The service waits whole seconds. The last step is rounded to the nearest one, and none is begun for less
             // than half a second: the read itself ends at its time whatever a step does.
             $left = $until - $now();
@@ -8419,7 +8450,7 @@ final class Runtime
             }
             $step = max(1, min(self::WAKE_STEP, (int) round($left)));
 
-            return $this->client->wakeRequest($channel->w, $channel->readKey, $channel->after, $step) + ['step' => $step];
+            return $this->client->wakeRequest($channel->w, $channel->readKey, $channel->after, $step, $maxBytes) + ['step' => $step];
         };
         $requests = [];
         foreach ($channels as $index => $channel) {
@@ -8469,7 +8500,7 @@ final class Runtime
             usleep(50000);
         }
 
-        return $woke || $came;
+        return $woke ? 'channel' : ($came ? 'transport' : null);
     }
 
     private function carriedPump(TransportService $service, ?float $until): void
