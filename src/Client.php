@@ -45,6 +45,21 @@ final class Client
         return rtrim($this->host, '/') . $path;
     }
 
+    /**
+     * The request a read that waits on several channels asks one of them with, for Http::callMany: one message, waited
+     * for up to $wait seconds.
+     *
+     * @return array{url: string, headers: array<string, string>, timeout: int}
+     */
+    public function wakeRequest(string $w, string $id, int $after, int $wait): array
+    {
+        return [
+            'url' => $this->url('/' . $w . '/after/' . $after . '/wait/' . min($wait, 25)),
+            'headers' => ['X-Read' => $id, 'X-Limit' => '1'],
+            'timeout' => $this->timeout + 25,
+        ];
+    }
+
     // ------------------------------------------------------------ threads --
 
     /**

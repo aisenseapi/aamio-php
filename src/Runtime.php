@@ -7847,9 +7847,9 @@ final class Runtime
     /**
      * New messages on the inbox and every open channel. Every channel is asked
      * at once first, so mail already waiting on any of them comes now; only
-     * when nothing is waiting does the read wait, on the first channel that
-     * answered, usually the inbox, and the others are asked again when that
-     * wait ends. There is no listener in this runtime, and the command line,
+     * when nothing is waiting does the read wait, on every channel at once with
+     * more than one (wakeOnAny), and each is asked again with no wait when one
+     * of them has something or the wait ends. There is no listener in this runtime, and the command line,
      * the MCP server and a controller all read this way; the README and
      * aamio_read say so.
      *
@@ -7959,9 +7959,13 @@ final class Runtime
             }
         }
 
-        // Only when nothing was waiting anywhere does the read wait, and only
-        // the first channel can end the wait early. What reached the others
-        // meanwhile comes with this answer, at the end of the wait.
+        // Only when nothing was waiting anywhere does the read wait. With one
+        // channel it waits on that one. With more, every channel is waited on at
+        // once, so a reply on any of them ends the wait, and then each is asked
+        // again with no wait, through $ask, which alone moves a cursor, as in
+        // aamio-python and the Node runtime. Until 17 December 2026 only the
+        // first channel waited, and a reply on a private thread came at the end
+        // of its wait.
         if ($collected === [] && $wait > 0 && $carried !== null) {
             // The inbox is asked in short waits, so what comes over a transport meanwhile is taken between them.
             $until = hrtime(true) / 1e9 + $wait;
@@ -7971,8 +7975,25 @@ final class Runtime
                     break;
                 }
                 $piece = max(1, min(self::CARRIED_SLICE, (int) $left));
-                $state = $answered !== [] ? $ask($answered[0], $piece, $notAskedAfter) : null;
-                $this->carriedPump($carried, $state !== 'ok' && $state !== 'gone' ? hrtime(true) / 1e9 + min($left, $piece) : null);
+                if (count($answered) > 1) {
+                    // Every channel at once, and what came over a transport meanwhile.
+                    $came = $this->wakeOnAny($answered, $piece, function () use ($carried): bool {
+                        $this->carriedPump($carried, null);
+                        try {
+                            return $carried->carry()->pending() !== [];
+                        } catch (\RuntimeException) {
+                            return false;
+                        }
+                    });
+                    if ($came) {
+                        foreach ($answered as $channel) {
+                            $ask($channel, 0, $notAskedAfter);
+                        }
+                    }
+                } else {
+                    $state = $answered !== [] ? $ask($answered[0], $piece, $notAskedAfter) : null;
+                    $this->carriedPump($carried, $state !== 'ok' && $state !== 'gone' ? hrtime(true) / 1e9 + min($left, $piece) : null);
+                }
                 $taken = [];
                 foreach ($collected as $entry) {
                     if (isset($entry['mark'])) {
@@ -7985,9 +8006,13 @@ final class Runtime
                 $ask($channel, 0, $notAskedAfter);
             }
         } elseif ($collected === [] && $wait > 0 && $answered !== []) {
-            $ask($answered[0], $wait, $notAskedAfter);
-            foreach (array_slice($answered, 1) as $channel) {
-                $ask($channel, 0, $notAskedAfter);
+            if (count($answered) === 1) {
+                $ask($answered[0], $wait, $notAskedAfter);
+            } else {
+                $this->wakeOnAny($answered, $wait);
+                foreach ($answered as $channel) {
+                    $ask($channel, 0, $notAskedAfter);
+                }
             }
         }
 
@@ -8049,6 +8074,10 @@ final class Runtime
 
     /** How long a read on the command line waits on the inbox at a time while transports run beside it: what came over one is taken between. */
     public const CARRIED_SLICE = 2;
+    // How long a read that waits on several channels at once asks the service to hold one of them at a time. When one
+    // channel wakes the read, the waits on the others are let go: a wait the service still holds for a client that has
+    // gone keeps its place there, eight per thread, until its time is up. Five seconds bounds it, as in aamio-python.
+    public const WAKE_STEP = 5;
     private const CARRIED_NOTES = [
         'confirmed' => "The partner's aamio took it in over %via and said so with a receipt.",
         'handed_over' => 'Every frame went out over %via, and no receipt came within %wait seconds. It is sent again with the same bytes while an aamio owns this home, and aamio transport list says how it ends.',
@@ -8362,6 +8391,87 @@ final class Runtime
      * that pumps it, as with the carrier state closed after a write that failed. It is said in the log, as
      * aamio-python's loop says it, and the rest of the wait is waited out: the read goes on with what it can still reach.
      */
+    /**
+     * Wait up to $seconds until one of the channels has something, or $between says something came: whether it did.
+     *
+     * It reads nothing for the caller. Each channel is asked in waits of up to WAKE_STEP seconds for one message, all at
+     * once through Http::callMany, and only says that something is there; the caller asks every channel afterwards
+     * through $ask, so cursors, budgets and the replay register are moved in one place, and a message that came to a
+     * channel while the others were let go is in that answer too. A channel the service answers early for a reason of
+     * its own, a full worker or one going away, is asked again after a pause; one it answers early with nothing to say,
+     * or with an error, stops waking the read and is asked with the others at the end. $between, for the transports,
+     * is called between the rounds and pumps them.
+     *
+     * @param list<Channel> $channels
+     */
+    private function wakeOnAny(array $channels, float $seconds, ?callable $between = null): bool
+    {
+        $now = static fn (): float => hrtime(true) / 1e9;
+        $until = $now() + $seconds;
+        $woke = false;
+        $came = false;
+        $request = function (Channel $channel) use ($now, $until): ?array {
+            // The service waits whole seconds. The last step is rounded to the nearest one, and none is begun for less
+            // than half a second: the read itself ends at its time whatever a step does.
+            $left = $until - $now();
+            if ($left < 0.5) {
+                return null;
+            }
+            $step = max(1, min(self::WAKE_STEP, (int) round($left)));
+
+            return $this->client->wakeRequest($channel->w, $channel->readKey, $channel->after, $step) + ['step' => $step];
+        };
+        $requests = [];
+        foreach ($channels as $index => $channel) {
+            $first = $request($channel);
+            if ($first !== null) {
+                $requests[$index] = $first;
+            }
+        }
+        $answered = function ($index, int $status, $body, array $asked) use (&$woke, $channels, $request, $now, $until) {
+            if ($status !== 200 || !is_array($body)) {
+                return null;
+            }
+            if (($body['messages'] ?? []) !== [] || !empty($body['reset']) || !empty($body['more']) || !empty($body['too_large'])) {
+                $woke = true;
+
+                return false;
+            }
+            // A step the service held to its end, as it says in waited or as it took here, is followed by the next.
+            $waited = $body['waited'] ?? null;
+            if ((is_int($waited) && $waited >= $asked['step']) || $now() - (float) $asked['began'] >= $asked['step'] - 0.5) {
+                return $request($channels[$index]);
+            }
+            if (empty($body['note'])) {
+                return null;
+            }
+            $next = $request($channels[$index]);
+            if ($next === null) {
+                return null;
+            }
+            $next['at'] = $now() + min(2.0, max(0.0, $until - $now()));
+
+            return $next;
+        };
+        $transportCame = $between === null ? null : static function () use ($between, &$came): bool {
+            if ($between()) {
+                $came = true;
+            }
+
+            return $came;
+        };
+        Http::callMany($requests, $until, $answered, $transportCame);
+        // Every channel stopped waking early; what comes over a transport still gets the rest of the time.
+        while (!$woke && !$came && $transportCame !== null && $now() < $until) {
+            if ($transportCame()) {
+                break;
+            }
+            usleep(50000);
+        }
+
+        return $woke || $came;
+    }
+
     private function carriedPump(TransportService $service, ?float $until): void
     {
         try {

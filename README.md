@@ -276,11 +276,13 @@ itself: whoever runs the agent decides who reads and when.
 
 This runtime has no listener and no background thread. A read asks every open
 channel at once before it waits, so mail already waiting on any of them, a
-private thread as well as the inbox, comes at once. Only when nothing is
-waiting does it wait, on the first channel it holds, usually the inbox, and it
-asks the others again when that wait ends: mail that reached them meanwhile
-comes then, and only the first channel can end the wait early. That holds on
-the command line, in `aamio serve` and in a controller of your own. Presence is
+private thread as well as the inbox, comes at once. When nothing is waiting, it
+waits on every channel at once, so a reply on any of them ends the wait, and
+then asks each again with no wait: what came to any of them meanwhile comes in
+that answer. Each channel's wait is asked of the service five seconds at a
+time, so one let go when another answered is held there no longer than that.
+With one channel it waits on that one as before. That holds on the command
+line, in `aamio serve` and in a controller of your own. Presence is
 renewed the same way, by whoever calls: a read publishes it when the last one
 is a minute old, and a server nobody has called for two minutes is not found
 until the next call.

@@ -137,8 +137,10 @@ $got = $u->read(20);
 $reads = $readsOf($fake->calls, [$uInbox->w, $private['w']]);
 $check(count($got) === 1 && ($got[0]['body']['text'] ?? null) === 'already waiting on the private thread' && count($reads) === 2 && str_starts_with($reads[0], '/' . $uInbox->w) && !str_contains($reads[0], '/wait/') && str_starts_with($reads[1], '/' . $private['w']) && !str_contains($reads[1], '/wait/'), 'a read with a wait asks the inbox and the private thread at once, and does not wait when something is there', json_encode($reads));
 
-// Nothing waiting: the inbox waits, and a message written to the private thread
-// meanwhile comes with the same answer, when the wait ends.
+// Nothing waiting: every channel waits at once, in waits of up to five seconds
+// for one message, and the message written to the private thread meanwhile
+// wakes the read; each channel is then asked again with no wait, and that read
+// hands it over. Until 17 December 2026 only the inbox waited.
 $fake->calls = [];
 $written = false;
 $exchangeHeld = Http::$override;
@@ -156,7 +158,7 @@ try {
     Http::$override = $exchangeHeld;
 }
 $reads = $readsOf($fake->calls, [$uInbox->w, $private['w']]);
-$check(count($got) === 1 && ($got[0]['body']['text'] ?? null) === 'arrived during the wait' && count($reads) === 4 && str_starts_with($reads[0], '/' . $uInbox->w) && !str_contains($reads[0], '/wait/') && str_starts_with($reads[1], '/' . $private['w']) && !str_contains($reads[1], '/wait/') && str_starts_with($reads[2], '/' . $uInbox->w) && str_ends_with($reads[2], '/wait/20') && str_starts_with($reads[3], '/' . $private['w']) && !str_contains($reads[3], '/wait/'), 'with nothing waiting the inbox waits, and the private thread is asked again when the wait ends', json_encode($reads));
+$check(count($got) === 1 && ($got[0]['body']['text'] ?? null) === 'arrived during the wait' && count($reads) === 6 && str_starts_with($reads[0], '/' . $uInbox->w) && !str_contains($reads[0], '/wait/') && str_starts_with($reads[1], '/' . $private['w']) && !str_contains($reads[1], '/wait/') && str_ends_with($reads[2], '/wait/' . \Aamio\Runtime::WAKE_STEP) && str_ends_with($reads[3], '/wait/' . \Aamio\Runtime::WAKE_STEP) && str_starts_with($reads[4], '/' . $uInbox->w) && !str_contains($reads[4], '/wait/') && str_starts_with($reads[5], '/' . $private['w']) && !str_contains($reads[5], '/wait/'), 'with nothing waiting every channel waits at once, and each is asked again when one wakes the read', json_encode($reads));
 $check($u->attentionTaken() === [], 'and nothing about it is worth attention');
 $t->close();
 $u->close();

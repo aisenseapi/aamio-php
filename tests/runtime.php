@@ -1052,6 +1052,8 @@ require __DIR__ . '/contacts.inc.php';
 require __DIR__ . '/pairing.inc.php';
 require __DIR__ . '/poke-lan.inc.php';
 require __DIR__ . '/ask.inc.php';
+require __DIR__ . '/read-wait-channels.inc.php';
+require __DIR__ . '/http-many.inc.php';
 $a->close();
 $b->close();
 Http::$override = null;
