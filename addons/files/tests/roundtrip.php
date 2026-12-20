@@ -50,17 +50,49 @@ $null = PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null';
 
 $serve = <<<'JS'
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 const [checkout, out] = process.argv.slice(2);
 const { FakeAamio, BOARD } = await import(pathToFileURL(join(checkout, "test", "fake-aamio.mjs")).href);
 const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+const objects = new Map();
+const sha = data => createHash("sha256").update(data).digest("hex");
+const uuid = "abbc1234-fabc-47bd-abcd-001122334455";
+function storage(req, res, body) {
+  const [, provider, id] = req.url.split("/");
+  const error = () => { res.writeHead(400); res.end(); };
+  if (req.headers.authorization !== "Bearer local-test") return error();
+  if (req.method === "GET") {
+    const stored = objects.get(id);
+    if (!stored || (provider === "custom" && req.url !== "/custom/" + uuid + "/sha256/" + sha(stored))) return error();
+    return res.end(stored);
+  }
+  if (body.includes("private-content")) return error();
+  if (provider === "custom" && req.method === "POST" && req.url === "/custom/max_downloads/3") {
+    const boundary = /^multipart\/form-data; boundary=([-a-zA-Z0-9]+)$/.exec(req.headers["content-type"])?.[1];
+    if (!boundary) return error();
+    const start = Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="blob.bin"\r\nContent-Type: application/octet-stream\r\n\r\n');
+    const end = Buffer.from('\r\n--' + boundary + '--\r\n');
+    if (!body.subarray(0, start.length).equals(start) || !body.subarray(-end.length).equals(end)) return error();
+    body = body.subarray(start.length, -end.length);
+    if (body.length !== 65536 + 40) return error();
+    objects.set(uuid, body);
+    return res.end(JSON.stringify({ storage_id: uuid, sha256_hash: sha(body), bytes: body.length }));
+  }
+  if (provider !== "webdav" || body.length !== 65536 + 40 || req.headers["content-type"] !== "application/octet-stream") return error();
+  if (req.method !== "PUT" || req.headers["if-none-match"] !== "*" || !/^[a-f0-9]{32}$/.test(id) || objects.has(id)) return error();
+  objects.set(id, body);
+  res.writeHead(201);
+  res.end();
+}
 function listen(origin) {
   const server = createServer(async (request, response) => {
     try {
       const parts = [];
       for await (const part of request) parts.push(part);
+      if (/^\/(custom|webdav)\//.test(request.url)) return storage(request, response, Buffer.concat(parts));
       const init = { method: request.method, headers: { ...request.headers } };
       if (request.method !== "GET" && request.method !== "HEAD") init.body = Buffer.concat(parts).toString("utf8");
       const answer = await fake.fetch(origin + request.url, init);
@@ -86,7 +118,9 @@ file_put_contents($root . DIRECTORY_SEPARATOR . 'serve.mjs', $serve);
 /** The environment of a child: this one's, with $more over it, and nothing that would send a request through a proxy. */
 $envWith = static function (array $more): array {
     $env = getenv();
-    foreach (['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'AAMIO_ADDONS', 'AAMIO_HOME', 'PYTHONPATH'] as $name) {
+    foreach (['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'AAMIO_ADDONS', 'AAMIO_HOME', 'PYTHONPATH',
+        'AAMIO_STORAGE_PARTNER_KEY', 'AAMIO_BIG_FILES_STORAGE', 'AAMIO_STORAGE_URL', 'AAMIO_STORAGE_AUTHORIZATION',
+        'AAMIO_STORAGE_DIR'] as $name) {
         unset($env[$name]);
     }
 
@@ -278,7 +312,7 @@ $world = static function (string $label, array $kinds, bool $lan) use ($root, $n
 };
 
 /** card sends a file to pc, which takes it by a rule, or answers the question on the terminal. */
-$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null) use ($world, $start, $finished, $lineWith): array {
+$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null) use ($world, $start, $finished, $lineWith): array {
     $w = $world($label, [$from, $to], $lan);
     $dir = $w['dir'];
     $source = $dir . DIRECTORY_SEPARATOR . ($lan ? 'rapport.txt' : 'måling.bin');
@@ -288,9 +322,32 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
     $rule = $consent === null ? ['--accept-if', $lan ? 'name=rapport.txt' : 'name=måling.bin,max-bytes=16384'] : [];
     $pc = $w['homes']['pc'];
     $card = $w['homes']['card'];
+    $sendOptions = [];
+    if ($storage !== null) {
+        file_put_contents($source, 'private-content' . random_bytes(65536 - 15));
+        $shared = $dir . DIRECTORY_SEPARATOR . 'shared';
+        mkdir($shared, 0700);
+        $provider = in_array($storage, ['decline', 'pipe', 'off'], true) ? 'custom' : $storage;
+        $params = [
+            'AAMIO_BIG_FILES_STORAGE' => $provider, 'AAMIO_STORAGE_URL' => $card['env']['AAMIO_HOST'] . '/' . $provider,
+            'AAMIO_STORAGE_AUTHORIZATION' => 'Bearer local-test', 'AAMIO_STORAGE_DIR' => $shared,
+        ];
+        $card['env'] = $params + $card['env'];
+        $pc['env'] = $params + $pc['env'];
+        $pc['env']['AAMIO_STORAGE_PARTNER_KEY'] = $storage === 'decline' ? $pc['key'] : $card['key'];
+        $rule = match ($storage) {
+            'pipe' => ['--allow-storage'],
+            'off' => ['--big-files-storage', 'off', '--allow-storage', '--accept-if', 'name=måling.bin'],
+            default => ['--accept-if', 'name=måling.bin,max-bytes=65536'],
+        };
+        $sendOptions = ['--big-files-storage', $provider, '--allow-storage'];
+    }
     $receive = $start(array_merge($pc['program'], ['receive', 'card', $folder], $rule), $pc['env'], basename($dir) . '-receive');
     $waiting = $lineWith($receive, 'Venter');
-    $send = $start(array_merge($card['program'], ['send', 'pc', $source]), $card['env'], basename($dir) . '-send');
+    if ($storage === 'pipe') {
+        fwrite($receive['stdin'], "ja\n");
+    }
+    $send = $start(array_merge($card['program'], ['send', 'pc', $source], $sendOptions), $card['env'], basename($dir) . '-send');
     fclose($send['stdin']);
     $send['stdin'] = null;
     if ($consent !== null) {
@@ -306,7 +363,9 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
     @proc_close($fake['process']);
     $saved = $folder . DIRECTORY_SEPARATOR . basename($source);
 
+    $archive = (string) @file_get_contents($card['home'] . '/archive/sent.jsonl');
     return ['waiting' => $waiting, 'from' => [$sentCode, $sentOut, $sentErr], 'to' => [$takenCode, $takenOut, $takenErr],
+        'archivedReference' => str_contains($archive, 'blob_sha256'),
         'same' => is_file($saved) && file_get_contents($saved) === file_get_contents($source), 'folder' => $folder];
 };
 $said = static fn (array $result): string => "send: " . $result['from'][0] . "\n" . $result['from'][1] . $result['from'][2] . "receive: " . $result['to'][0] . "\n" . $result['to'][1] . $result['to'][2];
@@ -345,6 +404,21 @@ foreach ($pairs as [$from, $to]) {
     $result = $transfer('https ' . $from . ' ' . $to, $from, $to, false);
     $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Mottatt av pc') && $result['same'],
         'a file goes from ' . $named[$from] . "'s aamio-files to " . $named[$to] . "'s over HTTPS, and is saved there", $said($result));
+}
+
+echo "files: external storage over loopback and a shared folder\n";
+foreach (['custom', 'folder', 'webdav', 'decline', 'pipe', 'off'] as $name) {
+    if (!$wanted('storage-' . $name)) {
+        continue;
+    }
+    $result = $transfer('storage ' . $name, 'php', 'php', false, null, $name);
+    if (in_array($name, ['decline', 'pipe', 'off'], true)) {
+        $check($result['from'][0] === 2 && $result['to'][0] === 2 && !$result['same'] && str_contains($result['from'][1], 'Mottakeren avslo'),
+            'no external transfer with ' . ['decline' => 'approval for another key', 'pipe' => 'a piped yes', 'off' => 'storage off'][$name], $said($result));
+    } else {
+        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && !$result['archivedReference'] && str_contains($result['from'][1], 'Mottatt av pc'),
+            $name . ' transfers encrypted bytes, confirms saving and keeps the reference out of the sent archive', $said($result));
+    }
 }
 
 echo "files: whole transfers over the local network\n";

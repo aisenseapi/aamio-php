@@ -300,3 +300,5 @@ echo "files: the rules, the log, saving and the command line\n";
         && Transfer::frameOf($entry($accept), $key, ['accept'], ['id' => str_repeat('c', 32), 'sha256' => $accept['sha256']]) === null,
         'what the terminal says of time on a medium, a carried size, and which frames a transfer takes');
 })();
+
+require __DIR__ . '/storage.inc.php';

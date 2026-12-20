@@ -9,7 +9,7 @@ use Aamio\Channel;
 use Aamio\Runtime;
 
 /**
- * Terminal host for one file transfer. All wire traffic goes through the normal aamio runtime.
+ * Terminal host for one file transfer. The normal aamio runtime carries the authenticated dialogue.
  *
  * The program aamio-files: send one small file to a confirmed partner, or wait for one offer and take it after the
  * owner's yes or a rule the owner wrote. The same as aamio-python's aamio_files.transfer in aamio-files 0.4.5: the same
@@ -50,12 +50,18 @@ final class Transfer
     ];
     // The refusals of an offer that are about the file chosen: the send stops before anything is sent, with code 2.
     public const NOT_OFFERED = ['file_limit', 'invalid_name'];
+    // A file over 16 KiB is checked here and not by the add-on's process, so its refusals are said here too.
+    private const REFUSED_LARGE = ['file_limit' => 'Velg en vanlig fil på høyst 16 MiB (16777216 byte).'] + self::REFUSED;
 
     public const USAGE = 'usage: aamio-files [-h] [--home HOME] [--channel CHANNEL] [--timeout TIMEOUT] [--log FIL] {send,receive} ...';
-    public const USAGE_SEND = 'usage: aamio-files send [-h] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS] partner file';
-    public const USAGE_RECEIVE = 'usage: aamio-files receive [-h] [--accept-if REGEL] [--open-channel] [--ttl TTL] [--handover-to ADRESSE] partner directory';
+    private const STORAGE_USAGE = ' [--big-files-storage PROVIDER] [--allow-storage]';
+    private const STORAGE_HELP = "  --big-files-storage PROVIDER\n"
+        . "                        over 16 KiB: aisense (standard), custom, webdav, folder eller off\n"
+        . "  --allow-storage       godkjenn ekstern lagring for denne overføringen med valgt partner\n";
+    public const USAGE_SEND = 'usage: aamio-files send [-h] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS]' . self::STORAGE_USAGE . ' partner file';
+    public const USAGE_RECEIVE = 'usage: aamio-files receive [-h] [--accept-if REGEL] [--open-channel] [--ttl TTL] [--handover-to ADRESSE]' . self::STORAGE_USAGE . ' partner directory';
     public const HELP = self::USAGE . "\n\n"
-        . "Send én liten fil eller godkjenn ett filtilbud fra en bekreftet AAMIO-partner.\n\n"
+        . "Send én liten fil direkte eller opptil 16 MiB med godkjent ekstern lagring. Mottak krever en bekreftet AAMIO-partner.\n\n"
         . "positional arguments:\n"
         . "  {send,receive}\n"
         . "    send                tilby en fil til en partner\n"
@@ -74,7 +80,8 @@ final class Transfer
         . "  -h, --help            show this help message and exit\n"
         . "  --reply-to REPLY_TO   partnerens kjente skriveadresse: fra et bekreftet poke-svar, eller den receive viser som Svaradresse når partneren har sendt et tilbud\n"
         . "  --max-seconds MAX_SECONDS\n"
-        . "                        over en lokal transport: stopp før tilbudet når rammene alene ville brukt lenger på mediet (standard 600)\n";
+        . "                        over en lokal transport: stopp før tilbudet når rammene alene ville brukt lenger på mediet (standard 600)\n"
+        . self::STORAGE_HELP;
     public const HELP_RECEIVE = self::USAGE_RECEIVE . "\n\n"
         . "positional arguments:\n"
         . "  partner\n"
@@ -85,7 +92,8 @@ final class Transfer
         . "  --open-channel        åpne en ny kanal bare partneren kan skrive til, og vent på tilbudet der\n"
         . "  --ttl TTL             levetiden til kanalen fra --open-channel, 30 til 3600 sekunder (standard 1800)\n"
         . "  --handover-to ADRESSE\n"
-        . "                        med --open-channel: send kanalens adresse forseglet og signert til denne skriveadressen\n";
+        . "                        med --open-channel: send kanalens adresse forseglet og signert til denne skriveadressen\n"
+        . self::STORAGE_HELP;
 
     /** The runtime of the transfer under way, closed if the owner stops the program. */
     private static ?Runtime $running = null;
@@ -149,11 +157,12 @@ final class Transfer
         $body = $entry['body'] ?? null;
         $data = self::mapping($body) ? self::field($body, 'data') : null;
         $frame = self::mapping($data) ? self::field($data, 'files') : null;
-        if (!is_array($frame) || $frame === [] || array_is_list($frame) || !is_int($frame['v'] ?? null) || $frame['v'] !== 1
+        if (!is_array($frame) || !in_array($frame['v'] ?? null, [1, 3], true)
             || !in_array($frame['kind'] ?? null, $kinds, true)) {
             return null;
         }
-        if ($agreement !== null && (($frame['id'] ?? null) !== $agreement['id'] || ($frame['sha256'] ?? null) !== $agreement['sha256'])) {
+        if ($agreement !== null && ($frame['v'] !== ($agreement['v'] ?? 1)
+            || ($frame['id'] ?? null) !== $agreement['id'] || ($frame['sha256'] ?? null) !== $agreement['sha256'])) {
             return null;
         }
         if ($frame['kind'] !== 'offer' && $frame['kind'] !== 'data' && !Files::sameKeys($frame, ['v', 'kind', 'id', 'sha256'])) {
@@ -172,6 +181,12 @@ final class Transfer
         return $object[$name] ?? null;
     }
 
+    /** What stopped a transfer, as the terminal says it. */
+    private static function said(\Throwable $error): string
+    {
+        return $error instanceof Invalid ? self::REFUSED_LARGE[$error->reason] ?? $error->getMessage() : $error->getMessage();
+    }
+
     public static function passedOver(array $frame): void
     {
         self::say('Hoppet over et tilbud som kom før mottaket startet: overføring ' . ($frame['id'] ?? '') . '. Avsenderen kan sende det på nytt.');
@@ -179,7 +194,7 @@ final class Transfer
 
     public static function response(string $kind, array $agreement): array
     {
-        return ['v' => 1, 'kind' => $kind, 'id' => $agreement['id'], 'sha256' => $agreement['sha256']];
+        return Files::control($kind, $agreement);
     }
 
     /** Whether the partner is reached over a transport bound to it, as aamio send reaches it, and never over HTTPS. */
@@ -205,14 +220,33 @@ final class Transfer
         }
     }
 
-    public static function sendFile(Link|CarriedLink $link, Addon $addon, string $path, int $timeout, ?TransferLog $log = null): bool
+    public static function sendFile(Link|CarriedLink $link, Addon $addon, string $path, int $timeout, ?TransferLog $log = null,
+        string $provider = 'aisense', bool $allowed = false): bool
     {
         $log ??= new TransferLog(null);
         $file = realpath($path);
         if ($file === false) {
             throw FileIo::missing($path);
         }
-        $offer = $addon->call('offer', $file);
+        $storage = null;
+        if (is_file($file) && @filesize($file) > Files::LIMIT) {
+            if ($link instanceof CarriedLink || $provider === 'off') {
+                throw new Refused('Fila er større enn 16 KiB. Ekstern lagring er slått av eller partneren bruker lokal transport.');
+            }
+            $storage = new Storage($provider, null, Storage::secondsFor($timeout));
+            try {
+                $offer = BigFile::offer($file, $storage);
+            } catch (Invalid $error) {
+                throw new Refused(self::said($error));
+            }
+            self::say($storage->notice());
+            if (!$allowed && (!stream_isatty(STDIN) || strtolower(trim((string) self::askLine(
+                'Bruke ekstern lagring for ' . $offer['name'] . ' til ' . $link->partner . ' (' . $link->key . ')? Skriv ja for å godta: '))) !== 'ja')) {
+                throw new Refused('Ekstern lagring er ikke godkjent. Ingenting er sendt.');
+            }
+        } else {
+            $offer = $addon->call('offer', $file);
+        }
         $link->beforeOffer($offer);
         try {
             $link->send($offer);
@@ -221,7 +255,15 @@ final class Transfer
         }
         $log->event('offer_sent', $offer);
         self::say('Tilbud sendt til ' . $link->partner . ': ' . $offer['name'] . ' (' . $offer['size'] . ' byte), overføring ' . $offer['id'] . '.');
-        $decision = $link->wait(['accept', 'decline'], $timeout, $offer);
+        try {
+            $decision = $link->wait(['accept', 'decline'], $timeout, $offer);
+        } catch (TimedOut $error) {
+            if ($storage === null) {
+                throw $error;
+            }
+            // An aamio-files from before format 3 passes the offer over without a word on either side.
+            throw new TransferError($error->getMessage() . ' Har ' . $link->partner . ' en eldre aamio-files, tar den ikke imot filer over 16 KiB.', 0, $error);
+        }
         if ($decision['kind'] === 'decline') {
             $log->event('declined_by_peer');
             self::say('Mottakeren avslo. Ingen filinnhold sendt.');
@@ -232,13 +274,17 @@ final class Transfer
         }
         $log->event('accepted');
         try {
-            $packet = $addon->call('pack', $file, PyJson::compact($offer));
-        } catch (TransferError|FileIo $error) {
+            $packet = $storage === null ? $addon->call('pack', $file, PyJson::compact($offer)) : BigFile::pack($file, $offer, $storage);
+        } catch (TransferError|FileIo|Invalid $error) {
             $link->send(self::response('cancel', $offer));
             if (self::unconfirmed($link, ['cancel'], $timeout) !== []) {
                 self::warn('Avbruddet er ikke kvittert av ' . $link->partner . ', som kan stå og vente på filinnholdet.');
             }
             throw $error;
+        }
+        if ($storage !== null && $link instanceof Link) {
+            // The upload took its time, and the partner answers at the address this message names.
+            $link->keepInbox();
         }
         $link->send($packet);
         $log->event('data_sent');
@@ -269,7 +315,8 @@ final class Transfer
     }
 
     /** @param list<array> $rules */
-    public static function receiveFile(Link|CarriedLink $link, Addon $addon, string $directory, int $timeout, ?callable $confirm = null, array $rules = [], ?TransferLog $log = null): bool
+    public static function receiveFile(Link|CarriedLink $link, Addon $addon, string $directory, int $timeout, ?callable $confirm = null,
+        array $rules = [], ?TransferLog $log = null, string $provider = 'aisense', bool $allowed = false): bool
     {
         $log ??= new TransferLog(null);
         $confirm ??= [self::class, 'askLine'];
@@ -282,9 +329,28 @@ final class Transfer
         }
         $link->startFresh();
         self::say('Venter på filtilbud fra ' . $link->partner . ' ...');
-        $offer = $addon->call('inspect', PyJson::compact($link->wait(['offer'], $timeout)));
+        $frame = $link->wait(['offer'], $timeout);
+        $offer = $frame['v'] === 3 ? BigFile::inspect($frame) : $addon->call('inspect', PyJson::compact($frame));
         $log->event('offer_received', $offer);
-        $via = $link->describe($offer);
+        $storage = null;
+        if ($offer['v'] === 3) {
+            try {
+                if ($provider !== 'off' && $offer['provider'] !== $provider) {
+                    throw new Refused($link->partner . ' tilbyr fila gjennom ' . $offer['provider'] . ', og her er ' . $provider
+                        . ' valgt. Velg det samme i begge ender med --big-files-storage.');
+                }
+                if ($link instanceof CarriedLink || $offer['provider'] !== $provider || ($rules !== [] ? !$allowed : !stream_isatty(STDIN))) {
+                    throw new Refused('Ekstern lagring med ' . $offer['provider'] . ' er ikke godkjent for denne overføringen.');
+                }
+                $storage = new Storage($provider, $folder, Storage::secondsFor($timeout));
+            } catch (Refused $error) {
+                $log->event('declined');
+                $link->send(self::response('decline', $offer));
+                self::unconfirmed($link, ['decline'], $timeout);
+                throw $error;
+            }
+        }
+        $via = $storage?->notice() ?? $link->describe($offer);
         // The address the offer asked for answers at is the one a send --reply-to back to this partner takes.
         $reply = $link->replyAddress();
         self::say('Avsender: ' . $link->partner . ' (' . $link->key . ")\n" . (is_string($reply) ? 'Svaradresse: ' . $reply . "\n" : '')
@@ -296,7 +362,7 @@ final class Transfer
             self::say(($approved ? 'Godtatt: ' : 'Avslått: ') . $why);
         } else {
             $why = 'spørsmålet på terminalen';
-            $line = $confirm('Lagre filen? Skriv ja for å godta: ');
+            $line = $confirm($storage === null ? 'Lagre filen? Skriv ja for å godta: ' : 'Hente fra ekstern lagring og lagre fila? Skriv ja for å godta: ');
             $approved = is_string($line) && strtolower(trim($line)) === 'ja';
         }
         $log->event($approved ? 'approved' : 'declined', null, ['rule' => $why]);
@@ -310,6 +376,10 @@ final class Transfer
 
             return false;
         }
+        if ($storage !== null && $link instanceof Link) {
+            // The reference comes to the address this answer names, after an upload that may take its time.
+            $link->keepInbox();
+        }
         $link->send(self::response('accept', $offer));
         $packet = $link->wait(['data', 'cancel'], $link->phaseSeconds($timeout, $offer['size']), $offer);
         if ($packet['kind'] === 'cancel') {
@@ -318,21 +388,8 @@ final class Transfer
             throw new TransferError('Avsenderen avbrøt før filinnholdet ble sendt.');
         }
         try {
-            $scratch = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'aamio-files-' . bin2hex(random_bytes(6));
-            if (!@mkdir($scratch, 0700)) {
-                throw FileIo::said('could not make', $scratch);
-            }
-            try {
-                $local = $scratch . DIRECTORY_SEPARATOR . 'packet.json';
-                if (@file_put_contents($local, PyJson::compact($packet)) === false) {
-                    throw FileIo::said('could not write', $local);
-                }
-                $stored = $addon->call('save', PyJson::compact($offer), $local, $folder);
-            } finally {
-                @unlink($scratch . DIRECTORY_SEPARATOR . 'packet.json');
-                @rmdir($scratch);
-            }
-        } catch (TransferError|FileIo $error) {
+            $stored = $storage === null ? self::saveDirect($addon, $offer, $packet, $folder) : BigFile::store($offer, $packet, $folder, $storage);
+        } catch (TransferError|FileIo|Invalid $error) {
             $link->send(self::response('failed', $offer));
             if (self::unconfirmed($link, ['failed'], $timeout) !== []) {
                 self::warn('Beskjeden om at lagringen feilet, er ikke kvittert av ' . $link->partner . ', som kan stå og vente.');
@@ -367,6 +424,26 @@ final class Transfer
         }
 
         return true;
+    }
+
+    /** Only a direct data packet goes through a temporary file. A storage key never goes there. */
+    private static function saveDirect(Addon $addon, array $offer, array $packet, string $folder): array
+    {
+        $scratch = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'aamio-files-' . bin2hex(random_bytes(6));
+        if (!@mkdir($scratch, 0700)) {
+            throw FileIo::said('could not make', $scratch);
+        }
+        $local = $scratch . DIRECTORY_SEPARATOR . 'packet.json';
+        try {
+            if (@file_put_contents($local, PyJson::compact($packet)) === false) {
+                throw FileIo::said('could not write', $local);
+            }
+
+            return $addon->call('save', PyJson::compact($offer), $local, $folder);
+        } finally {
+            @unlink($local);
+            @rmdir($scratch);
+        }
     }
 
     /** A channel only the partner may write to, its address handed over sealed and signed when $handoverTo names where. */
@@ -406,7 +483,8 @@ final class Transfer
     public static function parse(array $argv): array
     {
         $args = ['home' => null, 'channel' => 'inbox', 'timeout' => 180, 'log' => null, 'mode' => null, 'partner' => null, 'file' => null, 'directory' => null,
-            'replyTo' => null, 'maxSeconds' => self::MAX_SECONDS, 'acceptIf' => [], 'openChannel' => false, 'ttl' => null, 'handoverTo' => null];
+            'replyTo' => null, 'maxSeconds' => self::MAX_SECONDS, 'acceptIf' => [], 'openChannel' => false, 'ttl' => null, 'handoverTo' => null,
+            'bigFilesStorage' => null, 'allowStorage' => false];
         $words = array_values(array_map('strval', $argv));
         $value = static function (string $name, string $usage, string $prog) use (&$words): string {
             $next = array_shift($words);
@@ -459,7 +537,11 @@ final class Transfer
             $at = strpos($word, '=');
             [$name, $inline] = $at !== false ? [substr($word, 0, $at), substr($word, $at + 1)] : [$word, null];
             $take = static fn (): string => $inline ?? $value($name, $usage, $prog);
-            if ($mode === 'send' && $name === '--reply-to') {
+            if ($name === '--big-files-storage') {
+                $args['bigFilesStorage'] = $take();
+            } elseif ($name === '--allow-storage' && $inline === null) {
+                $args['allowStorage'] = true;
+            } elseif ($mode === 'send' && $name === '--reply-to') {
                 $args['replyTo'] = $take();
             } elseif ($mode === 'send' && $name === '--max-seconds') {
                 $args['maxSeconds'] = self::integer($take(), '--max-seconds', $usage, $prog);
@@ -497,7 +579,9 @@ final class Transfer
         $rules = [];
         if ($args['mode'] === 'receive') {
             try {
-                $rules = AcceptRules::parseRules($args['acceptIf']);
+                $external = Storage::selected($args['bigFilesStorage'] ?? null) !== 'off'
+                    && ($args['allowStorage'] || (string) getenv('AAMIO_STORAGE_PARTNER_KEY') !== '');
+                $rules = AcceptRules::parseRules($args['acceptIf'], $external ? BigFile::LIMIT : Files::LIMIT);
             } catch (\InvalidArgumentException $error) {
                 throw new Usage($error->getMessage());
             }
@@ -539,6 +623,7 @@ final class Transfer
     public static function run(array $argv): int
     {
         $args = self::parse($argv);
+        $provider = Storage::selected($args['bigFilesStorage']);
         $rules = self::check($args);
         $home = self::homeOf($args['home']);
         if (!is_file($home . DIRECTORY_SEPARATOR . 'key')) {
@@ -561,6 +646,7 @@ final class Transfer
             if ($peer === null) {
                 throw new TransferError('Ukjent partner. Registrer den bekreftede offentlige nøkkelen med aamio partner add.');
             }
+            $allowed = Storage::allowed($provider, $peer['key'], $args['allowStorage']);
             if (self::boundPartner($runtime, $peer['key'])) {
                 // A partner bound to a transport is reached over it, as aamio send reaches it, and never over HTTPS.
                 if ($args['channel'] !== 'inbox' || $args['openChannel'] || ($args['replyTo'] ?? '') !== '') {
@@ -587,10 +673,10 @@ final class Transfer
             $log->event('start', null, ['channel' => $where]);
             try {
                 $ok = $args['mode'] === 'send'
-                    ? self::sendFile($link, $addon, (string) $args['file'], $args['timeout'], $log)
-                    : self::receiveFile($link, $addon, (string) $args['directory'], $args['timeout'], null, $rules, $log);
+                    ? self::sendFile($link, $addon, (string) $args['file'], $args['timeout'], $log, $provider, $allowed)
+                    : self::receiveFile($link, $addon, (string) $args['directory'], $args['timeout'], null, $rules, $log, $provider, $allowed);
             } catch (\Throwable $error) {
-                preg_match('/\A.{0,300}/su', $error->getMessage(), $cut);
+                preg_match('/\A.{0,300}/su', self::said($error), $cut);
                 $log->event('error', null, ['error' => (new \ReflectionClass($error))->getShortName(), 'detail' => $cut[0] ?? '']);
                 throw $error;
             }
@@ -627,7 +713,7 @@ final class Transfer
 
             return 2;
         } catch (\Throwable $error) {
-            fwrite(STDERR, $error->getMessage() . "\n");
+            fwrite(STDERR, self::said($error) . "\n");
             if ($error instanceof ChannelGone) {
                 return 3;
             }

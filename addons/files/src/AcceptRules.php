@@ -18,7 +18,7 @@ final class AcceptRules
     private const WILD = '*?';
 
     /** One rule from its text, or an \InvalidArgumentException saying what is wrong with it. */
-    public static function parseRule(string $text): array
+    public static function parseRule(string $text, int $limit = self::LIMIT): array
     {
         $rule = [];
         foreach (explode(',', $text) as $part) {
@@ -28,8 +28,8 @@ final class AcceptRules
                 throw new \InvalidArgumentException('«' . $text . '» er ikke en regel. Skriv name=…, max-bytes=… og sha256=…, skilt med komma, hver høyst én gang.');
             }
             if ($key === 'max-bytes') {
-                if (preg_match('/\A[0-9]{1,5}\z/', $value) !== 1 || (int) $value > self::LIMIT) {
-                    throw new \InvalidArgumentException('max-bytes er et heltall fra 0 til ' . self::LIMIT . '.');
+                if (strlen($value) > strlen((string) $limit) || preg_match('/\A[0-9]+\z/', $value) !== 1 || (int) $value > $limit) {
+                    throw new \InvalidArgumentException('max-bytes er et heltall fra 0 til ' . $limit . '.');
                 }
                 $rule[$key] = (int) $value;
             } elseif ($key === 'sha256') {
@@ -65,9 +65,9 @@ final class AcceptRules
     }
 
     /** @param list<string> $texts */
-    public static function parseRules(array $texts): array
+    public static function parseRules(array $texts, int $limit = self::LIMIT): array
     {
-        return array_map([self::class, 'parseRule'], $texts);
+        return array_map(static fn (string $text): array => self::parseRule($text, $limit), $texts);
     }
 
     /** Whether $name matches the pattern of * and ?, case and all, as Python's fnmatch.fnmatchcase. */

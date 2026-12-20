@@ -1,6 +1,6 @@
 {
   "name": "aisenseapi/aamio-files",
-  "description": "Files for aamio: offer a file of up to 16 KiB to a confirmed partner, and take one after your own yes or a rule you wrote, checked and saved without replacing another file. Adds aamio addon files, the MCP tool aamio_addon_files_inspect and the program aamio-files.",
+  "description": "Files for aamio: offer a file to a confirmed partner, directly up to 16 KiB or with optional encrypted storage up to 16 MiB, and take one after your own yes or a rule you wrote, checked and saved without replacing another file. Adds aamio addon files, the MCP tool aamio_addon_files_inspect and the program aamio-files.",
   "type": "aamio-addon",
   "license": "MIT-0",
   "homepage": "https://aamio.at/docs/addons",
@@ -15,6 +15,7 @@
   },
   "require": {
     "php": ">=8.1",
+    "ext-curl": "*",
     "ext-sodium": "*",
     "aisenseapi/aamio": ">=0.4.13 <0.5"
   },

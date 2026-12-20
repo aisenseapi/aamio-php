@@ -92,7 +92,7 @@ final class Files
      * on Windows with permission denied, file_io; elsewhere it opens and is no regular file, file_limit. Nothing that is
      * not a regular file is opened, so a pipe with no writer is never waited on.
      */
-    public static function readBytes(string $path): string
+    public static function readBytes(string $path, int $limit = self::LIMIT): string
     {
         clearstatcache(true, $path);
         if (!file_exists($path)) {
@@ -101,8 +101,8 @@ final class Files
         if (is_dir($path) && PHP_OS_FAMILY === 'Windows') {
             throw FileIo::denied($path);
         }
-        if (!is_file($path) || (int) @filesize($path) > self::LIMIT) {
-            throw new Invalid('file_limit', 'Select a regular file of at most 16384 bytes.');
+        if (!is_file($path) || (int) @filesize($path) > $limit) {
+            throw new Invalid('file_limit', 'Select a regular file of at most ' . $limit . ' bytes.');
         }
         $handle = @fopen($path, 'rb');
         if ($handle === false) {
@@ -110,8 +110,8 @@ final class Files
         }
         try {
             $data = '';
-            while (strlen($data) <= self::LIMIT && !feof($handle)) {
-                $chunk = fread($handle, self::LIMIT + 1 - strlen($data));
+            while (strlen($data) <= $limit && !feof($handle)) {
+                $chunk = fread($handle, $limit + 1 - strlen($data));
                 if ($chunk === false) {
                     throw FileIo::said('could not read', $path);
                 }
@@ -123,8 +123,8 @@ final class Files
         } finally {
             fclose($handle);
         }
-        if (strlen($data) > self::LIMIT) {
-            throw new Invalid('file_limit', 'Select a file of at most 16384 bytes.');
+        if (strlen($data) > $limit) {
+            throw new Invalid('file_limit', 'Select a file of at most ' . $limit . ' bytes.');
         }
 
         return $data;
@@ -176,7 +176,7 @@ final class Files
 
     public static function control(string $kind, array $agreement): array
     {
-        return ['v' => 1, 'kind' => $kind, 'id' => $agreement['id'], 'sha256' => $agreement['sha256']];
+        return ['v' => $agreement['v'] ?? 1, 'kind' => $kind, 'id' => $agreement['id'], 'sha256' => $agreement['sha256']];
     }
 
     public static function verify(string $data, array $agreement): void
@@ -237,6 +237,15 @@ final class Files
         if ($data === null) {
             throw new Invalid('bad_encoding', 'Request a valid base64 data packet.');
         }
+
+        return self::saveBytes($agreement, $data, $directory);
+    }
+
+    /** Both direct and external transfers finish with the same no-replace write and read-back. */
+    public static function saveBytes(array $agreement, string $data, mixed $directory): array
+    {
+        $external = ($agreement['v'] ?? null) === 3;
+        $external ? BigFile::inspect($agreement) : self::inspect($agreement);
         self::verify($data, $agreement);
         // A folder is a path: Python's Path refuses anything else with a TypeError, here as there.
         if (!is_string($directory)) {
@@ -265,7 +274,7 @@ final class Files
             clearstatcache(true, $destination);
             // As Python reads it: a file there larger than the limit is refused with file_limit as it is read, as Python's
             // read_bytes refuses it, before the name is said to be in use.
-            if (is_link($destination) || !is_file($destination) || self::readBytes($destination) !== $data) {
+            if (is_link($destination) || !is_file($destination) || self::readBytes($destination, $external ? BigFile::LIMIT : self::LIMIT) !== $data) {
                 throw new Invalid('name_in_use', 'Check the destination file or choose another folder. No file was overwritten.');
             }
             // The directory entry flushed where the system allows it, before a receipt is given.
@@ -294,18 +303,25 @@ final class Files
     /** @param resource $handle */
     private static function writeAll($handle, string $data, string $path): void
     {
+        if (!self::writeComplete($handle, $data)) {
+            throw FileIo::said('could not write', $path);
+        }
+    }
+
+    /** @param resource $handle */
+    public static function writeComplete($handle, string $data): bool
+    {
         $done = 0;
         $length = strlen($data);
         while ($done < $length) {
             $wrote = fwrite($handle, substr($data, $done));
             if ($wrote === false || $wrote === 0) {
-                throw FileIo::said('could not write', $path);
+                return false;
             }
             $done += $wrote;
         }
-        if (!fflush($handle) || (function_exists('fsync') && !fsync($handle))) {
-            throw FileIo::said('could not flush', $path);
-        }
+
+        return fflush($handle) && (!function_exists('fsync') || fsync($handle));
     }
 
     /** The file at $stage put at $destination, never over another: a hard link, or where the filesystem has none, a new file only. */

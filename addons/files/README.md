@@ -1,18 +1,16 @@
 # aisenseapi/aamio-files
 
-Files for [aamio](https://aamio.at), for the PHP runtime: send a file of up to
-16 KiB between two confirmed aamio partners. Each transfer has an id of its
+Files for [aamio](https://aamio.at) lets two confirmed partners send files up to
+16 KiB directly. This checkout also supports [larger files](#larger-files)
+up to 16 MiB using approved external storage. Each transfer has an id of its
 own. The receiver sees the sender, the file name, the size and the SHA-256, and
 takes the file after a yes on the terminal or a rule the owner wrote. The
 sender gets a sealed, signed receipt from the chosen key once the file is
 saved.
 
-This is the PHP edition of aamio-python's `aamio-files`: the same manifest,
-the same commands and tool, the same frames on the wire and the same words on
-the terminal, which are Norwegian, as in the Python and Node editions. A sender
-of one edition and a receiver of another make one transfer, over HTTPS and over
-a local transport. It is version 0.4.6, with format 1 of data.files. Format 2,
-for larger files in parts, is a pre-release of the Python edition.
+The PHP, Node and Python editions share direct transfers (format 1) and
+external storage (format 3) when both clients support it. Resumable transfers
+in parts (format 2) are a separate Python preview.
 
 ## Install
 
@@ -23,7 +21,7 @@ vendor/bin/aamio addon enable files
 ```
 
 It needs aisenseapi/aamio 0.4.13 or later in the 0.4 series, which Composer
-installs with it, and PHP 8.1 or later with sodium. Use the same home to enable
+installs with it, and PHP 8.1 or later with sodium and curl. Use the same home to enable
 it, to send and to receive: `~/.aamio`, or what `AAMIO_HOME` or `--home`
 names. Both partners register each other's confirmed public key with
 `vendor/bin/aamio partner add NAME FULL_KEY` first. One runtime at a time uses
@@ -60,10 +58,75 @@ vendor/bin/aamio-files receive Ola . --accept-if "name=rapport-*.txt,max-bytes=4
 vendor/bin/aamio-files receive Ola . --accept-if "sha256=<64 hex characters>"
 ```
 
-A rule has `name`, `sha256` or both, and may have `max-bytes` (0 to 16384).
+A rule has `name`, `sha256` or both, and may have `max-bytes` (0 to 16384
+for direct transfers, up to 16777216 with external storage approval).
 `name` is a file name, or a pattern with `*` and `?`, case and all. Everything
 in one rule must hold, `--accept-if` may be given more than once, and one rule
 that fits is enough. An offer no rule fits is declined and never saved.
+
+## Larger files
+
+The new terminal commands in this checkout select format 3 for a file
+of 16385 to 16777216 bytes on an inbox route. Both partners must run
+versions that support it and choose the same provider. Bound local
+transports stay local. The direct format, add-on process and inspect
+tool retain their original 16 KiB limit.
+
+```bash
+# Receive one named file from Ola and approve storage for this operation
+vendor/bin/aamio-files receive Ola . --allow-storage --accept-if "name=report.pdf,max-bytes=4194304"
+
+# On Ola's machine
+vendor/bin/aamio-files send Kari report.pdf --allow-storage
+
+# Disable external storage for one command
+vendor/bin/aamio-files send Kari report.pdf --big-files-storage off
+```
+
+Without prior approval the terminal shows the destination and asks for
+`ja`. An unattended receiver needs **both** a matching rule and storage
+approval. Piping a yes into the program does not grant storage access.
+`--allow-storage` applies to one operation with the selected partner.
+For repeated use set `AAMIO_STORAGE_PARTNER_KEY` to that partner's verified
+full public key in your environment. Unset it to revoke approval for future
+runs. A command that chooses a different provider needs a new approval.
+Clear the approval before changing the configured service or shared folder.
+
+Set `AAMIO_BIG_FILES_STORAGE` on each machine or override it on `send` or
+`receive` with `--big-files-storage`.
+
+| Value | How to configure it |
+|---|---|
+| `aisense` (default) | [AiSense Storage](https://www.aisense.no/free-public-api-storage-api-endpoint) needs no account. Objects expire after 24 hours or three downloads. Service quotas apply. |
+| `custom` | Set `AAMIO_STORAGE_URL` to a compatible API base. Files posts a multipart file to `/max_downloads/3`, checks `storage_id`, `bytes` and `sha256_hash`, then fetches `/{uuid}/sha256/{digest}`. |
+| `webdav` | Set `AAMIO_STORAGE_URL` to an existing collection that supports conditional PUT and GET for new object names. |
+| `folder` | Point `AAMIO_STORAGE_DIR` to the absolute path of an existing shared folder on each computer, for example one synced by Dropbox or Google Drive. Use a dedicated folder separate from your download destination. The receiver waits for the whole object, for as long as a download may take. |
+| `off` | Refuse external transfers even with an approval. Direct transfers still work. |
+
+One upload or download may take five sixths of `--timeout`, and 150 seconds at
+most: 150 with the standard 180. A file of 16 MiB needs a line of about 1 Mbit/s
+for that. Use the same `--timeout` at both ends.
+
+AiSense and custom uploads use `multipart/form-data` with one `file`
+field named `blob.bin` of type `application/octet-stream`. The size and
+SHA-256 cover the ciphertext alone. WebDAV uses a binary PUT.
+
+For custom and WebDAV, use an HTTPS base with a simple path and no
+credentials, query string or fragment. Only `http://127.0.0.1` is also
+accepted for loopback tests. If needed set `AAMIO_STORAGE_AUTHORIZATION`
+locally to the full Authorization header value. Redirects and proxies are
+disabled. Keep credentials outside shared files and version control.
+
+The sender uploads only after acceptance. A fresh key encrypts the file
+with NaCl secretbox. The sealed, signed channel carries the reference,
+key and digests. The service can see transfer size, timing and IP addresses.
+Each partner controls its own endpoint. Files checks the encrypted object,
+opens it, checks the original SHA-256, saves without overwriting a different
+file, and reads it back before issuing a signed receipt. An upload alone
+does not confirm delivery. Protect both local aamio homes and archives.
+Clean up shared-folder and WebDAV objects yourself, including any left
+after interrupted transfers. Revocation cannot recall an object or a key
+that has already been sent.
 
 ### A channel of its own, or one from a poke
 

@@ -3,6 +3,11 @@
 aamio-files for PHP, the add-on and the program `aamio-files`. Dates are the day the version was committed. Every entry
 says what changed for somebody using it. The version number is the add-on's across Python, Node and PHP.
 
+## Unreleased
+
+- Files above 16 KiB and up to 16 MiB can use encrypted storage with approval from both partners.
+  Choose AiSense (default), a compatible API, WebDAV, a shared folder or `off`.
+
 ## 0.4.6 - 2026-12-17
 
 - The same number as the Python and Node editions' 0.4.6. Nothing changes in the PHP edition: it already writes UTF-8,

@@ -68,7 +68,7 @@ final class Link
     }
 
     /** Follows the runtime's inbox when it renews it, and reads the old one beside it until it ends. */
-    private function keepInbox(): void
+    public function keepInbox(): void
     {
         if (!$this->followsInbox) {
             return;
@@ -109,7 +109,17 @@ final class Link
                 // The selected full key, even if an alias looks like another address.
                 [$this->address] = $this->runtime->addressFor($this->runtime->partnerByKey($this->key) ?? ['name' => $this->partner, 'key' => $this->key]);
             }
-            $this->runtime->sendTo($this->address, $this->key, null, 'aamio-files ' . $frame['kind'], ['files' => $frame], $this->channel()->w);
+            // The format-3 data frame contains the decryption key. Keep the sealed outbox
+            // envelope but never copy this frame to the runtime's cleartext sent archive.
+            $archive = $this->runtime->archiveEnabled;
+            if ($frame['v'] === 3 && $frame['kind'] === 'data') {
+                $this->runtime->archiveEnabled = false;
+            }
+            try {
+                $this->runtime->sendTo($this->address, $this->key, null, 'aamio-files ' . $frame['kind'], ['files' => $frame], $this->channel()->w);
+            } finally {
+                $this->runtime->archiveEnabled = $archive;
+            }
         } catch (\Exception $error) {
             throw RouteMissing::from($error) ?? $error;
         }
@@ -223,7 +233,7 @@ final class Link
 
             return $frame;
         }
-        throw new TransferError('Tidsavbrudd i påvente av ' . implode('/', $kinds) . '. Kontroller begge terminalene.');
+        throw new TimedOut('Tidsavbrudd i påvente av ' . implode('/', $kinds) . '. Kontroller begge terminalene.');
     }
 
     /**
