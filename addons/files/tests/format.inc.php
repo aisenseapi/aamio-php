@@ -164,16 +164,16 @@ echo "files: the rules, the log, saving and the command line\n";
 (static function () use ($check): void {
     $manifest = json_decode((string) file_get_contents(dirname(__DIR__) . '/aamio-addon.json'), true);
     $composer = json_decode((string) file_get_contents(dirname(__DIR__) . '/composer.json'), true);
-    $check(($manifest['version'] ?? null) === '0.4.6' && Process::version() === '0.4.6'
+    $check(($manifest['version'] ?? null) === '0.5.0a5' && Process::version() === '0.5.0a5'
         && ($manifest['process'] ?? null) === ['python' => 'aamio_files.process', 'php' => 'process.php']
         && array_keys($manifest['commands'] ?? []) === ['offer', 'inspect', 'pack', 'save']
         && array_column($manifest['tools'] ?? [], 'name') === ['aamio_addon_files_inspect'],
-        "the manifest is aamio-files 0.4.6's, with the PHP process beside Python's");
+        "the manifest is aamio-files 0.5.0a5's, with the PHP process beside Python's");
     $check(($composer['name'] ?? null) === 'aisenseapi/aamio-files' && ($composer['type'] ?? null) === 'aamio-addon'
         && ($composer['extra']['aamio-addon'] ?? null) === ['name' => 'files', 'contract' => 2] && ($composer['require']['aisenseapi/aamio'] ?? null) === '>=0.4.13 <0.5'
         && ($composer['bin'] ?? null) === ['bin/aamio-files'] && ($composer['license'] ?? null) === 'MIT-0',
         'composer.json says the add-on, the core it needs, the program and the licence');
-    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.4.6'],
+    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.5.0a5'],
         'the probe answers with the name and the version');
 
     $refused = static function (string $text, string $said): bool {

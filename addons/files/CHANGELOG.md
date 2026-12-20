@@ -3,10 +3,16 @@
 aamio-files for PHP, the add-on and the program `aamio-files`. Dates are the day the version was committed. Every entry
 says what changed for somebody using it. The version number is the add-on's across Python, Node and PHP.
 
-## Unreleased
+## 0.5.0a5 - alpha, 2026-12-20
 
-- Files above 16 KiB and up to 16 MiB can use encrypted storage with approval from both partners.
-  Choose AiSense (default), a compatible API, WebDAV, a shared folder or `off`.
+- A file over 16 KiB and up to 16 MiB can go to a partner through storage both of you approve (format 3). It is
+  encrypted on your computer, and the key goes sealed to the partner. Choose AiSense Storage (the default), a
+  compatible API, WebDAV, a shared folder or `off`.
+- Did the word that the file was saved not come? Send the same file again. A partner that has it answers at once, and
+  nothing is uploaded.
+- The same pre-release as the Python edition's 0.5.0a5 and the Node edition's 0.5.0-alpha.5. Format 2, for resuming over
+  a local transport, is in the Python edition only.
+- Format 1 is unchanged. `composer require aisenseapi/aamio-files` still gives 0.4.6.
 
 ## 0.4.6 - 2026-12-17
 
