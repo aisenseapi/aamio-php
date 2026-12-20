@@ -123,7 +123,10 @@ key and digests. The service can see transfer size, timing and IP addresses.
 Each partner controls its own endpoint. Files checks the encrypted object,
 opens it, checks the original SHA-256, saves without overwriting a different
 file, and reads it back before issuing a signed receipt. An upload alone
-does not confirm delivery. Protect both local aamio homes and archives.
+does not confirm delivery. When the receipt did not come in time, run the
+same two commands again: a receiver that has the file from before, with the
+same name, size and SHA-256, confirms it at once, and nothing is uploaded.
+Protect both local aamio homes and archives.
 Clean up shared-folder and WebDAV objects yourself, including any left
 after interrupted transfers. Revocation cannot recall an object or a key
 that has already been sent.

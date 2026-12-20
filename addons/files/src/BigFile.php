@@ -41,6 +41,25 @@ final class BigFile
             'size' => strlen($bytes), 'sha256' => Files::digest($bytes), 'provider' => $storage->provider]);
     }
 
+    /**
+     * The offered file when the folder has it from before, checked as after a transfer, with its receipt. Null when it
+     * has not, or has another file of that name.
+     */
+    public static function already(array $offer, string $folder): ?array
+    {
+        $path = $folder . DIRECTORY_SEPARATOR . Files::nameOnDisk($offer['name']);
+        try {
+            if (is_link($path) || !is_file($path)) {
+                return null;
+            }
+            Files::verify(Files::readBytes($path, $offer['size']), $offer);
+        } catch (Invalid|FileIo) {
+            return null;
+        }
+
+        return ['path' => $path, 'receipt' => Files::control('saved', $offer)];
+    }
+
     /** Called only after the chosen partner has accepted the offer. Re-check before uploading any bytes. */
     public static function pack(string $path, array $offer, Storage $storage): array
     {

@@ -256,7 +256,8 @@ final class Transfer
         $log->event('offer_sent', $offer);
         self::say('Tilbud sendt til ' . $link->partner . ': ' . $offer['name'] . ' (' . $offer['size'] . ' byte), overføring ' . $offer['id'] . '.');
         try {
-            $decision = $link->wait(['accept', 'decline'], $timeout, $offer);
+            // saved at once: the partner has the file from an offer before this one, whose receipt was lost on the way.
+            $decision = $link->wait($storage === null ? ['accept', 'decline'] : ['accept', 'decline', 'saved'], $timeout, $offer);
         } catch (TimedOut $error) {
             if ($storage === null) {
                 throw $error;
@@ -271,6 +272,12 @@ final class Transfer
             self::unconfirmed($link, [], $timeout);
 
             return false;
+        }
+        if ($decision['kind'] === 'saved') {
+            self::unconfirmed($link, [], $timeout);
+            self::say($link->partner . ' har fila fra før, så den ble ikke lastet opp på nytt.');
+
+            return self::confirmed($link, $offer, $log);
         }
         $log->event('accepted');
         try {
@@ -291,7 +298,8 @@ final class Transfer
         try {
             $result = $link->wait(['saved', 'failed'], $link->phaseSeconds($timeout, $offer['size']), $offer);
         } catch (\RuntimeException $error) {
-            throw new TransferError('Filinnholdet ble sendt. Lagring er ubekreftet. ' . $error->getMessage(), 0, $error);
+            throw new TransferError('Filinnholdet ble sendt. Lagring er ubekreftet. ' . $error->getMessage() . ($storage === null ? ''
+                : ' Send den samme fila en gang til mens ' . $link->partner . ' tar imot. Har ' . $link->partner . ' den alt, kommer bekreftelsen uten ny opplasting.'), 0, $error);
         }
         // The partner's last word has come. The receipt the core owes for it goes out before the transport stops.
         self::unconfirmed($link, [], $timeout);
@@ -299,6 +307,12 @@ final class Transfer
             $log->event('failed_by_peer');
             throw new TransferError('Mottakeren klarte ikke å lagre og kontrollere filen.');
         }
+
+        return self::confirmed($link, $offer, $log);
+    }
+
+    private static function confirmed(Link|CarriedLink $link, array $offer, TransferLog $log): bool
+    {
         $log->event('saved_receipt');
         self::say('Mottatt av ' . $link->partner . ': ' . $offer['name'] . '  SHA-256 ' . $offer['sha256']);
 
@@ -332,7 +346,7 @@ final class Transfer
         $frame = $link->wait(['offer'], $timeout);
         $offer = $frame['v'] === 3 ? BigFile::inspect($frame) : $addon->call('inspect', PyJson::compact($frame));
         $log->event('offer_received', $offer);
-        $storage = null;
+        $storage = $stored = null;
         if ($offer['v'] === 3) {
             try {
                 if ($provider !== 'off' && $offer['provider'] !== $provider) {
@@ -343,6 +357,8 @@ final class Transfer
                     throw new Refused('Ekstern lagring med ' . $offer['provider'] . ' er ikke godkjent for denne overføringen.');
                 }
                 $storage = new Storage($provider, $folder, Storage::secondsFor($timeout));
+                // The same file offered again, as after a receipt that was lost: it is here, and nothing is fetched.
+                $stored = BigFile::already($offer, $folder);
             } catch (Refused $error) {
                 $log->event('declined');
                 $link->send(self::response('decline', $offer));
@@ -350,7 +366,7 @@ final class Transfer
                 throw $error;
             }
         }
-        $via = $storage?->notice() ?? $link->describe($offer);
+        $via = $stored !== null ? null : ($storage?->notice() ?? $link->describe($offer));
         // The address the offer asked for answers at is the one a send --reply-to back to this partner takes.
         $reply = $link->replyAddress();
         self::say('Avsender: ' . $link->partner . ' (' . $link->key . ")\n" . (is_string($reply) ? 'Svaradresse: ' . $reply . "\n" : '')
@@ -362,7 +378,9 @@ final class Transfer
             self::say(($approved ? 'Godtatt: ' : 'Avslått: ') . $why);
         } else {
             $why = 'spørsmålet på terminalen';
-            $line = $confirm($storage === null ? 'Lagre filen? Skriv ja for å godta: ' : 'Hente fra ekstern lagring og lagre fila? Skriv ja for å godta: ');
+            $question = $stored !== null ? 'Fila ligger der fra før. Bekrefte det til ' . $link->partner . '?'
+                : ($storage === null ? 'Lagre filen?' : 'Hente fra ekstern lagring og lagre fila?');
+            $line = $confirm($question . ' Skriv ja for å godta: ');
             $approved = is_string($line) && strtolower(trim($line)) === 'ja';
         }
         $log->event($approved ? 'approved' : 'declined', null, ['rule' => $why]);
@@ -376,28 +394,14 @@ final class Transfer
 
             return false;
         }
-        if ($storage !== null && $link instanceof Link) {
-            // The reference comes to the address this answer names, after an upload that may take its time.
-            $link->keepInbox();
+        if ($stored !== null) {
+            $log->event('saved_local', null, ['path' => $stored['path'], 'already' => true]);
+            self::say('Fila lå der fra før, og er kontrollert: ' . $stored['path']);
+        } else {
+            $stored = self::fetch($link, $addon, $offer, $storage, $folder, $timeout, $log);
+            $log->event('saved_local', null, ['path' => $stored['path'] ?? null]);
+            self::say('Lagret og kontrollert: ' . ($stored['path'] ?? ''));
         }
-        $link->send(self::response('accept', $offer));
-        $packet = $link->wait(['data', 'cancel'], $link->phaseSeconds($timeout, $offer['size']), $offer);
-        if ($packet['kind'] === 'cancel') {
-            $log->event('cancelled_by_peer');
-            self::unconfirmed($link, [], $timeout);
-            throw new TransferError('Avsenderen avbrøt før filinnholdet ble sendt.');
-        }
-        try {
-            $stored = $storage === null ? self::saveDirect($addon, $offer, $packet, $folder) : BigFile::store($offer, $packet, $folder, $storage);
-        } catch (TransferError|FileIo|Invalid $error) {
-            $link->send(self::response('failed', $offer));
-            if (self::unconfirmed($link, ['failed'], $timeout) !== []) {
-                self::warn('Beskjeden om at lagringen feilet, er ikke kvittert av ' . $link->partner . ', som kan stå og vente.');
-            }
-            throw $error;
-        }
-        $log->event('saved_local', null, ['path' => $stored['path'] ?? null]);
-        self::say('Lagret og kontrollert: ' . ($stored['path'] ?? ''));
         // The sender waits for this word, and the core sends it again only while this program runs: it stays until the
         // receipt for it has come. Over HTTPS the service has the message when send returns.
         try {
@@ -424,6 +428,31 @@ final class Transfer
         }
 
         return true;
+    }
+
+    /** The accepted file asked for, taken and saved in $folder: its path and the receipt to send. */
+    private static function fetch(Link|CarriedLink $link, Addon $addon, array $offer, ?Storage $storage, string $folder, int $timeout, TransferLog $log): array
+    {
+        if ($storage !== null && $link instanceof Link) {
+            // The reference comes to the address this answer names, after an upload that may take its time.
+            $link->keepInbox();
+        }
+        $link->send(self::response('accept', $offer));
+        $packet = $link->wait(['data', 'cancel'], $link->phaseSeconds($timeout, $offer['size']), $offer);
+        if ($packet['kind'] === 'cancel') {
+            $log->event('cancelled_by_peer');
+            self::unconfirmed($link, [], $timeout);
+            throw new TransferError('Avsenderen avbrøt før filinnholdet ble sendt.');
+        }
+        try {
+            return $storage === null ? self::saveDirect($addon, $offer, $packet, $folder) : BigFile::store($offer, $packet, $folder, $storage);
+        } catch (TransferError|FileIo|Invalid $error) {
+            $link->send(self::response('failed', $offer));
+            if (self::unconfirmed($link, ['failed'], $timeout) !== []) {
+                self::warn('Beskjeden om at lagringen feilet, er ikke kvittert av ' . $link->partner . ', som kan stå og vente.');
+            }
+            throw $error;
+        }
     }
 
     /** Only a direct data packet goes through a temporary file. A storage key never goes there. */

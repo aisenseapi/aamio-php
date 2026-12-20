@@ -327,7 +327,7 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
         file_put_contents($source, 'private-content' . random_bytes(65536 - 15));
         $shared = $dir . DIRECTORY_SEPARATOR . 'shared';
         mkdir($shared, 0700);
-        $provider = in_array($storage, ['decline', 'pipe', 'off'], true) ? 'custom' : $storage;
+        $provider = in_array($storage, ['decline', 'pipe', 'off', 'again'], true) ? 'custom' : $storage;
         $params = [
             'AAMIO_BIG_FILES_STORAGE' => $provider, 'AAMIO_STORAGE_URL' => $card['env']['AAMIO_HOST'] . '/' . $provider,
             'AAMIO_STORAGE_AUTHORIZATION' => 'Bearer local-test', 'AAMIO_STORAGE_DIR' => $shared,
@@ -341,6 +341,9 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
             default => ['--accept-if', 'name=måling.bin,max-bytes=65536'],
         };
         $sendOptions = ['--big-files-storage', $provider, '--allow-storage'];
+        if ($storage === 'again') {
+            copy($source, $folder . DIRECTORY_SEPARATOR . basename($source));
+        }
     }
     $receive = $start(array_merge($pc['program'], ['receive', 'card', $folder], $rule), $pc['env'], basename($dir) . '-receive');
     $waiting = $lineWith($receive, 'Venter');
@@ -407,12 +410,16 @@ foreach ($pairs as [$from, $to]) {
 }
 
 echo "files: external storage over loopback and a shared folder\n";
-foreach (['custom', 'folder', 'webdav', 'decline', 'pipe', 'off'] as $name) {
+foreach (['custom', 'folder', 'webdav', 'again', 'decline', 'pipe', 'off'] as $name) {
     if (!$wanted('storage-' . $name)) {
         continue;
     }
     $result = $transfer('storage ' . $name, 'php', 'php', false, null, $name);
-    if (in_array($name, ['decline', 'pipe', 'off'], true)) {
+    if ($name === 'again') {
+        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && str_contains($result['from'][1], 'har fila fra før')
+            && str_contains($result['from'][1], 'Mottatt av pc') && str_contains($result['to'][1], 'Fila lå der fra før') && !str_contains($result['to'][1], 'Ekstern lagring'),
+            'a file the receiver has from before is confirmed at once, and nothing goes to the store', $said($result));
+    } elseif (in_array($name, ['decline', 'pipe', 'off'], true)) {
         $check($result['from'][0] === 2 && $result['to'][0] === 2 && !$result['same'] && str_contains($result['from'][1], 'Mottakeren avslo'),
             'no external transfer with ' . ['decline' => 'approval for another key', 'pipe' => 'a piped yes', 'off' => 'storage off'][$name], $said($result));
     } else {
