@@ -312,7 +312,7 @@ $world = static function (string $label, array $kinds, bool $lan) use ($root, $n
 };
 
 /** card sends a file to pc, which takes it by a rule, or answers the question on the terminal. */
-$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null) use ($world, $start, $finished, $lineWith): array {
+$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null, ?string $there = null) use ($world, $start, $finished, $lineWith): array {
     $w = $world($label, [$from, $to], $lan);
     $dir = $w['dir'];
     $source = $dir . DIRECTORY_SEPARATOR . ($lan ? 'rapport.txt' : 'måling.bin');
@@ -327,7 +327,7 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
         file_put_contents($source, 'private-content' . random_bytes(65536 - 15));
         $shared = $dir . DIRECTORY_SEPARATOR . 'shared';
         mkdir($shared, 0700);
-        $provider = in_array($storage, ['decline', 'pipe', 'off', 'again'], true) ? 'custom' : $storage;
+        $provider = in_array($storage, ['decline', 'pipe', 'off', 'again', 'taken'], true) ? 'custom' : $storage;
         $params = [
             'AAMIO_BIG_FILES_STORAGE' => $provider, 'AAMIO_STORAGE_URL' => $card['env']['AAMIO_HOST'] . '/' . $provider,
             'AAMIO_STORAGE_AUTHORIZATION' => 'Bearer local-test', 'AAMIO_STORAGE_DIR' => $shared,
@@ -344,6 +344,9 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
         if ($storage === 'again') {
             copy($source, $folder . DIRECTORY_SEPARATOR . basename($source));
         }
+    }
+    if ($there !== null) {
+        file_put_contents($folder . DIRECTORY_SEPARATOR . basename($source), $there);
     }
     $receive = $start(array_merge($pc['program'], ['receive', 'card', $folder], $rule), $pc['env'], basename($dir) . '-receive');
     $waiting = $lineWith($receive, 'Venter');
@@ -389,6 +392,14 @@ if ($wanted('https-php-php-no')) {
         && str_contains($result['to'][1], 'Avslått.') && array_values(array_diff((array) scandir($result['folder']), ['.', '..'])) === [],
         'a no on the terminal declines, both ends say so with code 2, and nothing is saved', $said($result));
 }
+$refusedFor = static fn (array $result): bool => $result['from'][0] === 2 && $result['to'][0] === 2 && str_contains($result['from'][1], 'Mottakeren avslo. Ingen filinnhold sendt.')
+    && str_contains($result['to'][1], 'mottaksmappa har en annen fil med navnet måling.bin, og den blir ikke overskrevet')
+    && !str_contains($result['to'][1], 'Ekstern lagring') && !$result['archivedReference']
+    && file_get_contents($result['folder'] . DIRECTORY_SEPARATOR . 'måling.bin') === 'keep';
+if ($wanted('https-php-php-taken')) {
+    $result = $transfer('https php php taken', 'php', 'php', false, null, null, 'keep');
+    $check($refusedFor($result), 'a name another file has in the folder is declined before the content is sent, and the file there is kept', $said($result));
+}
 if ($wanted('https-php-php-yes')) {
     $result = $transfer('https php php yes', 'php', 'php', false, 'ja');
     $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'], 'a yes on the terminal takes the file', $said($result));
@@ -410,12 +421,14 @@ foreach ($pairs as [$from, $to]) {
 }
 
 echo "files: external storage over loopback and a shared folder\n";
-foreach (['custom', 'folder', 'webdav', 'again', 'decline', 'pipe', 'off'] as $name) {
+foreach (['custom', 'folder', 'webdav', 'again', 'taken', 'decline', 'pipe', 'off'] as $name) {
     if (!$wanted('storage-' . $name)) {
         continue;
     }
-    $result = $transfer('storage ' . $name, 'php', 'php', false, null, $name);
-    if ($name === 'again') {
+    $result = $transfer('storage ' . $name, 'php', 'php', false, null, $name, $name === 'taken' ? 'keep' : null);
+    if ($name === 'taken') {
+        $check($refusedFor($result), 'and so is a large one, before it is uploaded', $said($result));
+    } elseif ($name === 'again') {
         $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && str_contains($result['from'][1], 'har fila fra før')
             && str_contains($result['from'][1], 'Mottatt av pc') && str_contains($result['to'][1], 'Fila lå der fra før') && !str_contains($result['to'][1], 'Ekstern lagring'),
             'a file the receiver has from before is confirmed at once, and nothing goes to the store', $said($result));

@@ -116,16 +116,22 @@ echo "files: external storage\n";
         $check(file_get_contents($src) === $bytes && $saved['receipt'] === Files::control('saved', $offer),
             'storage saves, reads back, then acknowledges the original content');
         $here = BigFile::already($offer, realpath($dir));
+        $taken = [Files::occupied($offer, realpath($dir))];
         $others = [];
         foreach (['x' . substr($bytes, 1), $bytes . 'x', substr($bytes, 1), ''] as $content) {
             file_put_contents($src, $content);
             $others[] = BigFile::already($offer, realpath($dir));
+            $taken[] = Files::occupied($offer, realpath($dir));
         }
         unlink($src);
         $others[] = BigFile::already($offer, realpath($dir));
+        $taken[] = Files::occupied($offer, realpath($dir));
         mkdir($src);
         $others[] = BigFile::already($offer, realpath($dir));
+        $taken[] = Files::occupied($offer, realpath($dir));
         rmdir($src);
+        $check($taken === [false, true, true, true, true, false, true],
+            'a name is in use when another file or a folder has it, and not when the file itself has it or nothing does');
         $check(is_array($here) && $here['receipt'] === Files::control('saved', $offer) && $here['path'] === realpath($dir) . DIRECTORY_SEPARATOR . 'example.bin'
             && $others === array_fill(0, 6, null), 'a file that is there from before is confirmed as it is, and another of that name, or none, is not');
 

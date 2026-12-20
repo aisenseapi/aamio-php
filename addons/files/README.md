@@ -50,8 +50,9 @@ vendor/bin/aamio-files send Kari maaling.csv
 
 Kari sees the key, the file and where it will be saved, and types `ja` to take
 it; anything else declines. The file goes as one message after the yes. A file
-of the same name with the same bytes is taken as saved; another file of that
-name is kept, and nothing is overwritten. An offer that came before `receive`
+of the same name with the same bytes is taken as saved. When another file has
+the name, the offer is declined before anything is sent, and the file there is
+kept. An offer that came before `receive`
 started is passed over and said.
 
 ### Without a terminal: the owner's rules

@@ -241,6 +241,32 @@ final class Files
         return self::saveBytes($agreement, $data, $directory);
     }
 
+    /**
+     * Whether something other than the offered file has its name in the folder, so that saveBytes would refuse it. Known
+     * before anything is asked for. False for the file itself, and for one that cannot be read now, as while a sync
+     * program holds it: saveBytes decides that one, as it decides what comes after this.
+     */
+    public static function occupied(array $agreement, string $folder): bool
+    {
+        $path = $folder . DIRECTORY_SEPARATOR . self::nameOnDisk($agreement['name']);
+        clearstatcache(true, $path);
+        if (is_link($path) || (file_exists($path) && !is_file($path))) {
+            return true;
+        }
+        if (!file_exists($path)) {
+            return false;
+        }
+        try {
+            self::verify(self::readBytes($path, $agreement['size']), $agreement);
+        } catch (Invalid) {
+            return true;
+        } catch (FileIo) {
+            return false;
+        }
+
+        return false;
+    }
+
     /** Both direct and external transfers finish with the same no-replace write and read-back. */
     public static function saveBytes(array $agreement, string $data, mixed $directory): array
     {

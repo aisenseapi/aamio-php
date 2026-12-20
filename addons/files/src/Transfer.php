@@ -366,7 +366,9 @@ final class Transfer
                 throw $error;
             }
         }
-        $via = $stored !== null ? null : ($storage?->notice() ?? $link->describe($offer));
+        // Another file has the name, and it is never overwritten: no content is asked for, on any medium.
+        $taken = $stored === null && Files::occupied($offer, $folder);
+        $via = $stored !== null || ($taken && $storage !== null) ? null : ($storage?->notice() ?? $link->describe($offer));
         // The address the offer asked for answers at is the one a send --reply-to back to this partner takes.
         $reply = $link->replyAddress();
         self::say('Avsender: ' . $link->partner . ' (' . $link->key . ")\n" . (is_string($reply) ? 'Svaradresse: ' . $reply . "\n" : '')
@@ -375,8 +377,15 @@ final class Transfer
         if ($rules !== []) {
             // The owner's own rules answer in place of the question; an offer none of them fits is declined.
             [$approved, $why] = AcceptRules::decide($rules, $offer);
-            self::say(($approved ? 'Godtatt: ' : 'Avslått: ') . $why);
-        } else {
+            if (!$approved || !$taken) {
+                self::say(($approved ? 'Godtatt: ' : 'Avslått: ') . $why);
+            }
+        }
+        if ($taken && ($rules === [] || $approved)) {
+            [$approved, $why] = [false, 'navnet er i bruk i mottaksmappa'];
+            self::say('Avslått: mottaksmappa har en annen fil med navnet ' . $offer['name'] . ', og den blir ikke overskrevet. '
+                . 'Flytt den eller velg en annen mappe, og be ' . $link->partner . ' sende på nytt.');
+        } elseif ($rules === []) {
             $why = 'spørsmålet på terminalen';
             $question = $stored !== null ? 'Fila ligger der fra før. Bekrefte det til ' . $link->partner . '?'
                 : ($storage === null ? 'Lagre filen?' : 'Hente fra ekstern lagring og lagre fila?');
