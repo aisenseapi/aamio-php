@@ -3,11 +3,12 @@
 aamio-files for PHP, the add-on and the program `aamio-files`. Dates are the day the version was committed. Every entry
 says what changed for somebody using it. The version number is the add-on's across Python, Node and PHP.
 
-## Unreleased
+## 0.5.0a6 - alpha, 2026-12-20
 
 - An offer is declined at once when another file in the folder has its name, and the terminal says why. Before this the
   whole content was sent first, up to 16 MiB through the storage or minutes over a radio, and refused as it was saved.
   Both programs end with 2 now, as for any other no, where they ended with 1. Nothing is overwritten, as before.
+- The same pre-release as the Python edition's 0.5.0a6 and the Node edition's 0.5.0-alpha.6.
 
 ## 0.5.0a5 - alpha, 2026-12-20
 
