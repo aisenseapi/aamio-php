@@ -96,11 +96,28 @@ foreach (json_decode((string) file_get_contents(__DIR__ . '/../src/mcp-tools.jso
 }
 
 $check(isset($wireTool['inputSchema']['properties']['max_bytes']), 'the local read tool offers a byte budget');
+// A read can visit other channels and finish with POST /watch for pokes.
+// Check exactly one GET for this channel during this dispatch. Report only
+// budgets, never the read keys in the other headers.
+$wireBudgets = static function (int $from) use ($fake, $wireW): array {
+    $budgets = [];
+    foreach (array_slice($fake->seen, $from) as $request) {
+        $path = (string) parse_url($request['url'], PHP_URL_PATH);
+        if ($request['method'] === 'GET' && ($path === '/' . $wireW || str_starts_with($path, '/' . $wireW . '/after/'))) {
+            $budgets[] = $request['headers']['X-Max-Bytes'] ?? null;
+        }
+    }
+
+    return $budgets;
+};
+
 $wireChannel->after = 0;
 $wireChannel->seen = [];
 $wireChannel->seenFrom = [];
+$wireStart = count($fake->seen);
 $wireMcp = (new McpServer($a))->dispatch('aamio_read', ['max_bytes' => 2000]);
-$check(($wireMcp['isError'] ?? true) === false && ($lastHeaders()['X-Max-Bytes'] ?? null) === '2000', 'and a model that sets one reaches the service with it, rather than being quietly ignored', json_encode($lastHeaders()));
+$wireSentBudgets = $wireBudgets($wireStart);
+$check(($wireMcp['isError'] ?? true) === false && $wireSentBudgets === ['2000'], 'and a model that sets one reaches the service with it, rather than being quietly ignored', json_encode($wireSentBudgets));
 
 // 26 September 2026: the budget landed on the Python client and nowhere else, so
 // the same tool was stricter there than here. A caller that names nothing is the
@@ -108,8 +125,10 @@ $check(($wireMcp['isError'] ?? true) === false && ($lastHeaders()['X-Max-Bytes']
 $wireChannel->after = 0;
 $wireChannel->seen = [];
 $wireChannel->seenFrom = [];
+$wireStart = count($fake->seen);
 $wirePlain = (new McpServer($a))->dispatch('aamio_read', []);
-$check(($wirePlain['isError'] ?? true) === false && ($lastHeaders()['X-Max-Bytes'] ?? null) === (string) McpServer::DEFAULT_MAX_BYTES, 'a read that names no budget still sends one, the same number the other two surfaces use', json_encode($lastHeaders()));
+$wireSentBudgets = $wireBudgets($wireStart);
+$check(($wirePlain['isError'] ?? true) === false && $wireSentBudgets === [(string) McpServer::DEFAULT_MAX_BYTES], 'a read that names no budget still sends one, the same number the other two surfaces use', json_encode($wireSentBudgets));
 
 $wireSmall = (new McpServer($a))->dispatch('aamio_read', ['max_bytes' => 100]);
 $check(($wireSmall['isError'] ?? false) === true && str_contains((string) ($wireSmall['structuredContent']['fix'] ?? ''), '65536'), 'a budget too small to answer is refused with what one message can weigh', json_encode($wireSmall['structuredContent'] ?? null));
