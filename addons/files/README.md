@@ -1,9 +1,8 @@
 # aisenseapi/aamio-files
 
 Files for [aamio](https://aamio.at) lets two confirmed partners send files up to
-16 KiB directly. This is 0.5.0a6, a pre-release, which also sends
-[larger files](#larger-files), up to 16 MiB, through encrypted storage both
-partners approve. Each transfer has an id of its
+16 KiB directly. From 0.5.0 it also sends [larger files](#larger-files), up
+to 16 MiB, through encrypted storage both partners approve. Each transfer has an id of its
 own. The receiver sees the sender, the file name, the size and the SHA-256, and
 takes the file after a yes on the terminal or a rule the owner wrote. The
 sender gets a sealed, signed receipt from the chosen key once the file is
@@ -16,12 +15,10 @@ in parts (format 2) are a separate Python preview.
 ## Install
 
 ```bash
-composer require "aisenseapi/aamio-files:^0.5@alpha"
+composer require aisenseapi/aamio-files
 vendor/bin/aamio init
 vendor/bin/aamio addon enable files
 ```
-
-Without the version, Composer installs the stable 0.4.6, for files up to 16 KiB.
 
 It needs aisenseapi/aamio 0.4.13 or later in the 0.4 series, which Composer
 installs with it, and PHP 8.1 or later with sodium and curl. Use the same home to enable
@@ -71,9 +68,9 @@ that fits is enough. An offer no rule fits is declined and never saved.
 ## Larger files
 
 The terminal commands select format 3 for a file of 16385 to 16777216
-bytes on an inbox route. Both partners must run a pre-release, 0.5.0a5 or later
-in PHP or Python or 0.5.0-alpha.5 or later in Node, and choose the same
-provider.
+bytes on an inbox route. Both partners need 0.5.0a5 or later in PHP or Python,
+or 0.5.0-alpha.5 or later in Node, and the same provider. A partner with 0.4.x
+takes files up to 16 KiB.
 Bound local transports stay local. The direct format, add-on process and inspect
 tool retain their original 16 KiB limit.
 

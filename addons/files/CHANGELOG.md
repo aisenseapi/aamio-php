@@ -3,6 +3,17 @@
 aamio-files for PHP, the add-on and the program `aamio-files`. Dates are the day the version was committed. Every entry
 says what changed for somebody using it. The version number is the add-on's across Python, Node and PHP.
 
+## 0.5.0 - 2026-12-21
+
+The first stable release since 0.4.6, the same number as the Python and Node editions' 0.5.0.
+
+- A file over 16 KiB and up to 16 MiB goes through storage both partners approve (format 3). A partner with 0.4.x
+  takes files up to 16 KiB as before.
+- The same file sent again is confirmed at once by a partner that has it, and a name another file has in the receiver's
+  folder is declined before anything is sent.
+- Format 2, which resumes a transfer over a local transport, is in the Python edition only.
+- `composer require aisenseapi/aamio-files` gives this release. Nothing changes since 0.5.0a6.
+
 ## 0.5.0a6 - alpha, 2026-12-20
 
 - An offer is declined at once when another file in the folder has its name, and the terminal says why. Before this the
