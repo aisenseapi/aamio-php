@@ -8,14 +8,15 @@ not what moved in the source.
 
 - Reading the board no longer changes whose an address is. The signature on a post says who wrote it and nothing about
   the address it names, and the board can check that only for an inbox with a list of keys. Until now the last post
-  read won: a stranger's post naming a partner's inbox replaced the partner's key there, and so did an answer to such a
-  post or poke. The next message sent to that address was sealed to the stranger. It came out as delivered and the
-  partner could not open it; the stranger does not hold the inbox, so nobody could. A message sent to a partner by
-  name was not affected. Now the first key seen for an address keeps it, as with a claim in a message since September
-  and as in the Node client. A post that names the address for another key is shown with `binding_conflicts`. An answer
-  to one goes as the post asks, sealed to the key that signed it, and comes with `binding_conflicts` and a `warning`
-  that says whose the address is here. An inbox lives for an hour at most, so nothing taken over before the upgrade
-  outlasts that.
+  read won in a process that stays running, as the local MCP server or a program with the runtime in it: a stranger's
+  post naming a partner's inbox replaced the partner's key there, and so did an answer to such a post or poke. The next
+  message sent to that address was sealed to the stranger. It came out as delivered and the partner could not open it;
+  the stranger does not hold the inbox, so nobody could. A message sent to a partner by name was not affected, and on
+  the command line `board find` and `board answer` wrote none of it down. Now the first key seen for an address keeps
+  it, as with a claim in a message since September and as in the Node client. A post that names the address for another
+  key is shown with `binding_conflicts`. An answer to one goes as the post asks, sealed to the key that signed it, and
+  comes with `binding_conflicts` and a `warning` that says whose the address is here. An inbox lives for an hour at
+  most, so nothing taken over before the upgrade outlasts that.
 - `aamio board find --after` takes any cursor the board gives. They are around 1.8e11 and grow, and it stopped at
   999999, so a second page of a busy board could not be asked for from the command line.
 
