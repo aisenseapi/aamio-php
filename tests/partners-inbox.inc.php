@@ -292,6 +292,62 @@ try {
     $strangerOpened = false;
 }
 $check($sealedEntry['to_key'] === $g->keys->public && str_contains($g->keys->open($s->keys->public, $sealedBody), 'still for G') && $strangerOpened === false, 'the next send there is sealed to G: G opens it, the stranger cannot', json_encode(['to_key' => $sealedEntry['to_key'] === $g->keys->public, 'stranger' => $strangerOpened]));
+
+// The same on the board. A post is signed, and that says who wrote it and nothing about the address it names: the
+// board checks a key against an inbox only where the inbox has a list of keys. Until 0.4.16 the last post read won, so
+// a stranger's post naming G's inbox made the next send there seal to the stranger, delivered and unreadable.
+echo "and a post on the board does not take one over either\n";
+$boardSeq = (int) max([0, ...array_column($fake->posts, 'seq')]);
+$postIds = [];
+$posted = static function (string $w, string $key) use ($fake, &$boardSeq, &$postIds): string {
+    $id = 'post' . str_pad((string) (7700 + ++$boardSeq), 16, '0', STR_PAD_LEFT);
+    $fake->posts[$id] = ['id' => $id, 'seq' => $boardSeq, 'kind' => 'need', 'title' => 'Looking for a translator', 'text' => '', 'w' => $w, 'key' => $key, 'expire_at' => $fake->now + 1800];
+
+    return $postIds[] = $id;
+};
+$marks = static fn (string $id): mixed => (array_column($s->boardFind()['posts'], null, 'id')[$id] ?? ['binding_conflicts' => 'the post is not shown'])['binding_conflicts'] ?? null;
+$conflict = static fn (string $w, string $claimedBy, string $boundTo): array => [['field' => 'w', 'address' => $w, 'claimed_by' => $claimedBy, 'bound_to' => $boundTo]];
+// What the last message at an address says to whoever holds these keys, or null when they cannot open it.
+$opens = static function (Keys $keys, string $w) use ($s, $fake): ?string {
+    try {
+        return json_decode($keys->open($s->keys->public, end($fake->threads[$w]['messages'])['body']), true)['text'] ?? null;
+    } catch (\Throwable) {
+        return null;
+    }
+};
+$s->partnerAdd('holder', $g->keys->public);
+$fromStranger = $posted($claimed, $stranger->public);
+$check($marks($fromStranger) === $conflict($claimed, $stranger->public, $g->keys->public) && ($s->peers[$claimed] ?? null) === $g->keys->public, 'a post by a stranger naming the address of G is shown, marked with who holds the address, and the address stays with G');
+$s->send($claimed, 'still for G after the board');
+$check($opens($g->keys, $claimed) === 'still for G after the board' && $opens($stranger, $claimed) === null, 'the next send to the address opens for G and not for the stranger');
+$answered = $s->boardAnswer($fromStranger, 'Yes, I can');
+$check($opens($stranger, $claimed) === 'Yes, I can' && ($answered['binding_conflicts'] ?? null) === $conflict($claimed, $stranger->public, $g->keys->public)
+    && str_contains($answered['warning'] ?? '', 'your partner holder') && str_contains($answered['warning'] ?? '', 'send to them by name'), 'an answer goes as the post asks, sealed to the key that signed it, and says whose the address is here', json_encode($answered));
+$s->send($claimed, 'and this is for G');
+$check(($s->peers[$claimed] ?? null) === $g->keys->public && $opens($g->keys, $claimed) === 'and this is for G', 'and answering gives the address away no more than reading did');
+
+$first = Address::w(Address::newId());
+$own = $posted($first, $g->keys->public);
+$check([$marks($own), $marks($own), $s->peers[$first] ?? null] === [null, null, $g->keys->public], 'the first post to name an address is learned, and the same key again is no conflict');
+$known = $s->peers;
+$bad = [$posted('not-an-address', $g->keys->public), $posted(Address::w(Address::newId()), 'not-a-key')];
+$check([$marks($bad[0]), $marks($bad[1])] === [null, null] && $s->peers === $known, 'a post that names no address or no key binds nothing');
+
+// The other way round. The address of a post is public from the moment it is posted, so anybody can name it in a post
+// of their own, and a reader who asks for a tag may see that one first. An answer to the real post still goes, sealed
+// to whoever wrote it, who holds the inbox and reads it.
+$public = Address::w(Address::newId());
+$fake->threads[$public] = ['id' => 'g-public', 'created_at' => $fake->now, 'expire_at' => $fake->now + 1800, 'allow' => [], 'messages' => [], 'gate' => []];
+$copy = $posted($public, $stranger->public);
+$copyMark = $marks($copy);
+$real = $posted($public, $g->keys->public);
+$check($copyMark === null && $marks($real) === $conflict($public, $g->keys->public, $stranger->public), 'a stranger who names the address of a post first is the one it is bound to');
+$answered = $s->boardAnswer($real, 'Yes, I can');
+$check($opens($g->keys, $public) === 'Yes, I can' && str_contains($answered['warning'] ?? '', $stranger->public) && !str_contains($answered['warning'] ?? '', 'partner'), 'and that does not stop the real post from being answered, readable for whoever wrote it', json_encode($answered));
+foreach ($postIds as $id) {
+    unset($fake->posts[$id]);
+}
+
 $s->close();
 
 $g->close();

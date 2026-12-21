@@ -121,6 +121,22 @@ echo "contacts\n";
         return $two->$side;
     };
 
+    // ------------- a poke whose address another key has here is answered, and takes nothing over (21 December 2026)
+    foreach (['a stranger who named it on the board first' => false, 'a partner' => true] as $who => $isPartner) {
+        $two = $pair('open');
+        [$postId, $sent] = $invited($two);
+        $holder = \Aamio\Keys::generate()->public;
+        if ($isPartner) {
+            $two->receiver->partnerAdd('friend', $holder);
+        }
+        $two->receiver->peers[$sent['inbox']] = $holder;
+        $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
+        $check($answer['outcome'] === 'delivered' && in_array('Hi.', $texts($two->sender), true) && $two->receiver->peers[$sent['inbox']] === $holder
+            && ($answer['binding_conflicts'] ?? null) === [['field' => 'w', 'address' => $sent['inbox'], 'claimed_by' => $two->sender->keys->public, 'bound_to' => $holder]]
+            && str_contains($answer['warning'] ?? '', $isPartner ? 'your partner friend' : $holder),
+            'a poke whose address belongs to ' . $who . ' is answered, its sender reads it, and the address stays where it was', json_encode($answer));
+    }
+
     // ------------------------------------------------------- whoever knocks, and whoever answers, holds a contact
     foreach (['open', 'scope', 'door'] as $place) {
         $two = $pair($place);
@@ -135,7 +151,7 @@ echo "contacts\n";
         $pass($two->clock, 60);
         $answer = $two->receiver->pokeAnswer($postId, 'Hi.');
         $theirs = ['id' => $postId, 'role' => 'answerer', 'state' => 'open', 'hash_prefix' => $two->sender->keys->hashPrefix, 'key' => $two->sender->keys->public, 'w' => $sent['inbox'], 'lan' => null, 'via' => [], 'card' => false, 'ends_in' => 3540];
-        $check($answer['outcome'] === 'delivered' && !array_key_exists('contact_note', $answer) && !array_key_exists('contact', $answer) && $two->receiver->contactList() === [$theirs]
+        $check($answer['outcome'] === 'delivered' && !array_key_exists('contact_note', $answer) && !array_key_exists('warning', $answer) && !array_key_exists('binding_conflicts', $answer) && !array_key_exists('contact', $answer) && $two->receiver->contactList() === [$theirs]
             && $two->receiver->pokeList()['contacts'] === [$theirs] && $two->sender->contactList() === [array_merge($sent['contact'], ['ends_in' => 3540])],
             'whoever answers holds a contact from the answer for as long as the poke\'s inbox takes writes, and the knocker\'s ends with it: ' . $place, json_encode($two->receiver->contactList()));
         // Each was opened for the hour a thread can have: the poke's inbox with the poke, and the answer's with the answer.

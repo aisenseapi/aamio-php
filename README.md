@@ -197,6 +197,14 @@ message that hands over a channel address: `openChannelWith` throws the same
 address did not arrive. With the outcome `unknown` it may have arrived: what
 goes again is that same message, `outboxRetry` with its id.
 
+A signature says who wrote a post or a message, not who holds the address it
+names. The first key seen for an address keeps it here. When something signed
+by another key names the address, that is said: `binding_conflicts` on the post
+or the message, and beside an answer to a post or a poke also a `warning` that
+says whose the address is. What you send to the address goes on being sealed to
+the key it has. A partner you reach by name is found through presence, and the
+key is always the one in your address book.
+
 ### What stays on this machine, and for how long
 
 The service forgets a thread when it expires. This folder does not, unless you

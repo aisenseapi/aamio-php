@@ -2589,12 +2589,16 @@ final class Runtime
         if ($found['status'] !== 200) {
             throw new CodedRuntime(self::boardCode((int) $found['status']), 'board find failed: ' . $found['status'] . ' ' . json_encode($found['body']));
         }
-        foreach ((array) ($found['body']['posts'] ?? []) as $post) {
-            if (!empty($post['w']) && !empty($post['key'])) {
-                $this->peers[$post['w']] = $post['key'];
-            }
-        }
         $body = $found['body'];
+        if (is_array($body['posts'] ?? null)) {
+            foreach ($body['posts'] as &$post) {
+                $conflict = is_array($post) ? $this->bindPosted($post['w'] ?? null, $post['key'] ?? null) : null;
+                if ($conflict !== null) {
+                    $post['binding_conflicts'] = [$conflict];
+                }
+            }
+            unset($post);
+        }
         if ($held !== null) {
             $body['scope_name'] = $held['name'];
         }
@@ -2692,7 +2696,7 @@ final class Runtime
         if ($channel->expireAt < (int) ($post['expire_at'] ?? 0)) {
             $this->logged(sprintf('your reply address expires %d s before the post does', (int) $post['expire_at'] - $channel->expireAt));
         }
-        $this->peers[$post['w']] = $post['key'];
+        $conflict = $this->bindPosted($post['w'], $post['key']);
         $body = ['post' => $post['id'], 'reply_to' => $channel->w, 'from' => $this->keys->hashPrefix];
         if ($text !== null) {
             $body['text'] = $text;
@@ -2739,6 +2743,7 @@ final class Runtime
         if ($archiveError !== null) {
             $answer['archive_error'] = $archiveError;
         }
+        $this->sayConflict($answer, $conflict);
         if ($ownPost) {
             $answer['warning'] = 'You answered your own post. The answer is sealed to your own key, so it reaches nobody but you.';
         }
@@ -5102,7 +5107,8 @@ final class Runtime
             'action_key' => $action, 'action_kind' => 'contact_reply', 'action_fingerprint' => Contact::fingerprint($record, $text), 'request_text_sha256' => $digest,
             'post_id' => $postId, 'contact_reply_to' => $channel->w, 'contact_reply_expires_at' => $channel->expireAt, 'w_seconds_left' => $remaining,
         ]);
-        $this->peers[$w] = $key;
+        // A poke is a post, and binds as one.
+        $conflict = $this->bindPosted($w, $key);
         $stopped = null;
         $status = 0;
         try {
@@ -5120,6 +5126,7 @@ final class Runtime
         if ($stopped !== null) {
             $answer['stopped'] = $stopped;
         }
+        $this->sayConflict($answer, $conflict);
         // From the moment the answer has left, the two are in contact. A home that holds eight says so beside the
         // outcome, and the answer stands as it went.
         $full = $this->contactAnswered($entry)[1];
@@ -7166,6 +7173,53 @@ final class Runtime
         }
 
         return strlen(Codec::json($entry));
+    }
+
+    /**
+     * The address a post on the board names, bound to the key that signed the
+     * post, once. The conflict when another key has it, or null.
+     *
+     * The board checks that a post is signed, and that its key may write to the
+     * address where that inbox has a list of keys. For an inbox open to any key
+     * it cannot, so a post naming somebody else's address says only that its
+     * writer wrote it. Until 0.4.16 the last post read won: a stranger's post
+     * naming a partner's inbox replaced that partner's key, and the next
+     * message sent to the address was sealed to the stranger, so the partner
+     * could not read it and it looked delivered. The rule is the one for a
+     * message now, and the one the Node client has had: the first is learned,
+     * the same key again changes nothing, and another key leaves the binding
+     * as it is and is said.
+     *
+     * @return array{field: string, address: string, claimed_by: string, bound_to: string}|null
+     */
+    private function bindPosted(mixed $address, mixed $key): ?array
+    {
+        if (!is_string($address) || !Address::isW($address) || !is_string($key) || !Codec::isKey($key)) {
+            return null;
+        }
+        $bound = $this->peers[$address] ??= $key;
+
+        return $bound === $key ? null : ['field' => 'w', 'address' => $address, 'claimed_by' => $key, 'bound_to' => $bound];
+    }
+
+    /**
+     * Beside an answer that went to an address another key has here.
+     *
+     * It went as the post asked, sealed to the key that signed it. Refusing it
+     * would let anybody stop a real post from being answered, with a post of
+     * their own that names the same address and is read first.
+     *
+     * @param array<string, mixed> $answer
+     * @param array{field: string, address: string, claimed_by: string, bound_to: string}|null $conflict
+     */
+    private function sayConflict(array &$answer, ?array $conflict): void
+    {
+        if ($conflict === null) {
+            return;
+        }
+        $name = $this->nameForKey($conflict['bound_to']);
+        $answer['binding_conflicts'] = [$conflict];
+        $answer['warning'] = 'The address ' . $conflict['address'] . ' belongs to ' . ($name !== null ? 'your partner ' . $name : 'the key ' . $conflict['bound_to']) . ' here, and what you answered is signed by another key. A signature proves who wrote it, not who holds the address it names, so this answer may have reached somebody who cannot open it. Messages to that address go on being sealed to ' . ($name ?? 'that key') . '.' . ($name !== null ? ' To write to ' . $name . ', send to them by name.' : '');
     }
 
     /** Something a caller has to hear about, even though the read returned no messages. */

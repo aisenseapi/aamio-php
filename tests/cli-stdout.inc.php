@@ -102,6 +102,13 @@ if (trim($able) !== 'yes') {
         [$usageStatus, $usageOut, $usageErr] = $cliRun(array_merge($childPhp, [dirname(__DIR__) . '/bin/aamio', '--home', $unmade, '--host', 'http://127.0.0.1:9'], $words));
         $check($usageStatus === 2 && $usageOut === '' && trim($usageErr) !== '' && !file_exists($unmade), implode(' ', $words) . ' is refused before the home, on stderr with 2', json_encode([$usageStatus, $usageOut, $usageErr]));
     }
+    // The board numbers its posts by the clock, so its cursors are around 1.8e11 and grow. A ceiling of 999999 refused the
+    // very cursor the board gave, and a second page could not be asked for (0.4.16). --host does not move the board, so
+    // this names a scope the home does not hold: the number is taken, and the answer comes before anything is asked.
+    [$cursorStatus, $cursorOut, $cursorErr] = $failing('board', 'find', '--after', '179572988926', '--scope', 'nosuch');
+    $check($cursorStatus === 1 && (json_decode($cursorOut, true)['error_code'] ?? null) === 'unknown_scope', 'board find --after takes a cursor as large as the board gives', json_encode([$cursorStatus, $cursorOut, $cursorErr]));
+    [$cursorStatus, $cursorOut, $cursorErr] = $failing('board', 'find', '--after', '-1', '--scope', 'nosuch');
+    $check($cursorStatus === 2 && $cursorOut === '' && str_contains($cursorErr, '--after is a whole number, 0 or more.'), 'and what is no cursor is refused as before', json_encode([$cursorStatus, $cursorOut, $cursorErr]));
     // A command's own help, before the home: 0, the route of an answer, and no home made. board answer --help was
     // refused with 2 (a review of 22 November 2026).
     foreach ([['board', 'answer', '--help'], ['board', 'answer', '-h']] as $at => $words) {

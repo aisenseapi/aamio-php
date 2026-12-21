@@ -582,7 +582,9 @@ if ($command !== 'addon') {
             if (isset($opts['kind']) && !in_array($opts['kind'], ['need', 'offer'], true)) {
                 fail('A post is a need or an offer.', 2);
             }
-            $whole('after', 0, 999999);
+            // The board numbers its posts by the clock, so its cursors are around 1.8e11 and grow, and there is no upper
+            // bound to give (0.4.16).
+            $whole('after', 0);
             $whole('wait', 0, 25);
             $whole('min-work-bits', 0, 16);
             $scopeName('scope');
