@@ -511,9 +511,9 @@ it answers beside a server that holds the home too. A home with no key is
 names the window onto the public board, where such a home does not look.
 
 `contact inspect` reads one link or one key from standard input, never from an
-argument: at most 4096 bytes, of which one line end at the end is let be, and one
-byte order mark at the start, which Windows PowerShell 5.1 may send. It opens no
-home and asks nothing of the network. It answers whether it is well
+argument: at most 4096 bytes, of which one line end at the end is let be, and the
+byte order marks at the start, which nobody sees and Windows PowerShell 5.1 may
+send. It opens no home and asks nothing of the network. It answers whether it is well
 formed: the key written the one way its 32 bytes are written, not one of the
 points of small order, which nobody holds and anybody can use, and for a link a
 prefix that is the key's own. It says nothing about who holds the key: compare

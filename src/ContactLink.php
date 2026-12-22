@@ -90,9 +90,10 @@ final class ContactLink
         if (preg_match('//u', $given) !== 1) {
             throw new CodedInvalidArgument('contact_unknown', 'what came is not UTF-8 text, so it is neither a contact link nor a key');
         }
-        // One byte order mark, which nobody sees: Windows PowerShell 5.1 sends one before what it pipes when its window is
-        // set to UTF-8, and a file saved as UTF-8 with a mark begins with one.
-        if (str_starts_with($given, "\xEF\xBB\xBF")) {
+        // The byte order marks at the start, which nobody sees: Windows PowerShell 5.1 sends one before what it pipes when
+        // its window is set to UTF-8 and one more when $OutputEncoding is, and a file saved as UTF-8 with a mark begins
+        // with one.
+        while (str_starts_with($given, "\xEF\xBB\xBF")) {
             $given = substr($given, 3);
         }
         // One line end, as a file or echo leaves it, and only one: what is left must be the contact exactly.
