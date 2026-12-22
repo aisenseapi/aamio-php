@@ -221,6 +221,7 @@ require dirname(__DIR__) . '/addons/files/tests/format.inc.php';
 require __DIR__ . '/card-vectors.inc.php';
 require __DIR__ . '/poke-vectors.inc.php';
 require __DIR__ . '/contact-vectors.inc.php';
+require __DIR__ . '/contact-link.inc.php';
 require __DIR__ . '/pair-vectors.inc.php';
 require __DIR__ . '/knock-vectors.inc.php';
 

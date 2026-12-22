@@ -105,6 +105,11 @@ final class McpServer
     {
         $spec = json_decode((string) file_get_contents(__DIR__ . '/mcp-tools.json'), true, 512, JSON_THROW_ON_ERROR);
         $this->core = array_column($spec['tools'], null, 'name');
+        // A contact that is empty or too long is the contact's own refusal, contact_empty or contact_too_long, as on the
+        // command line and in every client, and its limit is 4096 bytes where maxLength counts characters. So the
+        // arguments of aamio_contact_inspect are held to everything in its schema but the two lengths, and the contact's
+        // rules say the rest. The list a client is given keeps both.
+        unset($this->core['aamio_contact_inspect']['inputSchema']['properties']['contact']['minLength'], $this->core['aamio_contact_inspect']['inputSchema']['properties']['contact']['maxLength']);
         // The core's tools, and the ones the add-ons enabled in this runtime's home bring beside them.
         $this->tools = array_merge(self::objects($spec['tools']), self::objects(Addons::tools($spec['tools'], null, $runtime->home)));
         $this->instructions = $spec['instructions'];
@@ -1030,6 +1035,15 @@ final class McpServer
                 case 'aamio_scope_card':
                     // The name, the time and the media as they came: the runtime judges each, as aamio-python's does.
                     return self::resultOf($r->scopeCard(self::text($a, 'scope', true), $a['name'] ?? null, $a['valid_for'] ?? null, $a['via'] ?? null));
+                case 'aamio_contact_show':
+                    // This runtime's own key, and the service and board it was given: a link from a home on another
+                    // service would ask for pokes on a board that home does not read.
+                    ContactLink::checkPublic($r->host, $r->board->host);
+
+                    return self::resultOf(ContactLink::card($r->keys->public));
+                case 'aamio_contact_inspect':
+                    // The string's bytes, by the rules aamio contact inspect holds standard input to.
+                    return self::resultOf(ContactLink::inspect(self::text($a, 'contact', true)));
             }
 
             // And the tools an installed add-on brings; null when no one has the tool.

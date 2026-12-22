@@ -635,7 +635,7 @@ echo "pokes\n";
 
     // ------------------------------------------------------------------------------------- the tools over MCP
     $tools = array_column(McpServer::coreTools(), null, 'name');
-    $check(count($tools) === 29 && array_keys(array_slice($tools, 13, 4, true)) === ['aamio_pokes', 'aamio_poke_send', 'aamio_poke_answer', 'aamio_poke_pair']
+    $check(count($tools) === 31 && array_keys(array_slice($tools, 13, 4, true)) === ['aamio_pokes', 'aamio_poke_send', 'aamio_poke_answer', 'aamio_poke_pair']
         && $tools['aamio_pokes']['annotations'] === ['readOnlyHint' => true, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => true]
         && $tools['aamio_poke_send']['annotations'] === ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => false, 'openWorldHint' => true]
         && $tools['aamio_poke_answer']['annotations'] === ['readOnlyHint' => false, 'destructiveHint' => false, 'idempotentHint' => true, 'openWorldHint' => true]

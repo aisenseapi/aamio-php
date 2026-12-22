@@ -21,6 +21,8 @@ declare(strict_types=1);
  *   ask PARTNER QUESTION [--wait N] [--verbose]
  *   (ask a model partner one question as a key made for it: PARTNER is its key, its poke link or https://aamio.at/ask.
  *   No home is used. Exit 0 with an answer, 3 with the partner's error, 4 when none came in time, 1 when it could not be asked)
+ *   contact show                 (this home's contact link, https://poke.aamio.at/PREFIX#key=KEY, from its key file alone: nothing is made and nothing goes online)
+ *   contact inspect < FILE       (one contact link or public key from standard input, at most 4096 bytes, checked here and not online; never who holds the key)
  *   trace [WHO] [--limit N]   (what was sent to one counterpart and what came back, as hashes)
  *   read [--wait N] [--limit N] [--max-bytes N]
  *   (read orders the messages it returns from every inbox and transport by when they arrived; what --limit or --max-bytes leaves waits for the next read, and may have arrived earlier)
@@ -93,9 +95,13 @@ use Aamio\Ask;
 use Aamio\AskFailed;
 use Aamio\Codec;
 use Aamio\CodedInvalidArgument;
+use Aamio\CodedRuntime;
 use Aamio\Compat;
+use Aamio\ContactLink;
 use Aamio\GateStop;
+use Aamio\Hosts;
 use Aamio\Http;
+use Aamio\Keys;
 use Aamio\LocalStatus;
 use Aamio\McpServer;
 use Aamio\Runtime;
@@ -138,6 +144,78 @@ function askCommand(array $given, array $opts): int
     out($reply);
 
     return $reply['kind'] === 'answer' ? 0 : 3;
+}
+
+/**
+ * aamio contact show and aamio contact inspect, before the add-ons and before any home. show reads the home's key file
+ * and nothing else, and inspect reads standard input and nothing else: neither makes a folder, a key, a lock or a file,
+ * and neither asks the network. An answer is JSON with 0, a refusal JSON with its error_code and 1, the same as in every
+ * client, and a command given wrong is said on stderr with 2.
+ */
+function contactCommand(array $args, array $opts): int
+{
+    $which = $args[1] ?? null;
+    $named = in_array($which, ['show', 'inspect'], true) ? 'contact ' . $which : 'contact';
+    // Help comes before anything is read, so inspect --help never waits for standard input.
+    if (isset($opts['help']) || in_array('-h', array_slice($args, 1), true)) {
+        $usage = (string) preg_replace('/^ \* ?/m', '', (string) preg_replace('!^.*?/\*\*(.*?)\*/.*$!s', '$1', (string) file_get_contents(__FILE__)));
+        $said = [];
+        foreach (explode("\n", $usage) as $line) {
+            if (str_starts_with(trim($line), $named . ' ')) {
+                $said[] = 'aamio ' . trim($line);
+            }
+        }
+        fwrite(STDOUT, implode("\n", $said) . "\n");
+
+        return 0;
+    }
+    if ($named === 'contact') {
+        fail('aamio contact show, or aamio contact inspect with the link or key on standard input. Run aamio help for usage.', 2);
+    }
+    if (count($args) > 2) {
+        fail($named . ' takes no arguments' . ($which === 'inspect' ? ': it reads the link or key from standard input, as in aamio contact inspect < contact.txt' : '') . '. Run aamio help for usage.', 2);
+    }
+    // The options every command takes, and no other.
+    foreach (array_keys($opts) as $name) {
+        if (!in_array($name, ['home', 'host', 'tags', 'no-archive', 'version'], true)) {
+            fail($named . ' does not take --' . $name . '. Run aamio help for usage.', 2);
+        }
+    }
+    try {
+        if ($which === 'show') {
+            // The service and the board as the runtime would be given them come first: a link from a home on another
+            // service reaches nobody, whatever its key file holds.
+            ContactLink::checkPublic(($opts['host'] ?? null) ?: (getenv('AAMIO_HOST') ?: Hosts::DEFAULT_HOST), getenv('AAMIO_BOARD') ?: Hosts::DEFAULT_BOARD);
+            // The home and its key as the runtime finds them, and nothing else of the home: the key file is only read, so
+            // this answers beside a server that holds the home, and a home that is not there stays not there.
+            $home = ($opts['home'] ?? null) ?: Runtime::homeDir();
+            $path = $home . DIRECTORY_SEPARATOR . 'key';
+            if (!file_exists($path)) {
+                throw new CodedRuntime('identity_required', 'there is no key at ' . $path . ', so this home has no contact link: check that --home or AAMIO_HOME names the home you mean, or make its key with aamio init');
+            }
+            $text = @file_get_contents($path);
+            if ($text === false) {
+                throw new CodedRuntime('key_unreadable', $path . ' could not be opened. Nothing was changed, and every other command stops at the same file: restore access to it');
+            }
+            out(ContactLink::card(Keys::fromSeedHex(ContactLink::seedOf($text, $path))->public));
+
+            return 0;
+        }
+        // One value from standard input, and never from an argument: what a shell hands over is not always what was
+        // typed, since # and & are some shells' own, and a terminal's code page can change the letters.
+        if (stream_isatty(STDIN)) {
+            fail('contact inspect reads the link or key from standard input, as in aamio contact inspect < contact.txt, and not from a terminal.', 2);
+        }
+        // One byte past the limit is enough to know that more came, and nothing more is read.
+        $given = stream_get_contents(STDIN, ContactLink::LIMIT + 1);
+        out(ContactLink::inspect(is_string($given) ? $given : ''));
+
+        return 0;
+    } catch (CodedRuntime | CodedInvalidArgument $refused) {
+        out(['error' => $refused->getMessage(), 'error_code' => $refused->errorCode()]);
+
+        return 1;
+    }
 }
 
 function fail(string $message, int $code = 1): never
@@ -221,6 +299,11 @@ if ($command === 'status') {
     }
     out(LocalStatus::read($opts['home'] ?? Runtime::homeDir()));
     exit(0);
+}
+// Early as well, and for more than the lock: loading the add-ons reads addons.json in the home and runs what AAMIO_ADDONS
+// names, and contact show reads the home's key file and nothing else, contact inspect nothing of the home at all.
+if ($command === 'contact') {
+    exit(contactCommand($args, $opts));
 }
 // As aamio-python and the Node runtime print it. It printed the help instead
 // (a check of 13 November 2026).

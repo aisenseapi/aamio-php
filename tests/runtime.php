@@ -874,7 +874,7 @@ $server = new McpServer($a);
 $init = $server->handle(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'initialize', 'params' => ['protocolVersion' => '2025-06-18']]);
 $check($init['result']['protocolVersion'] === '2025-06-18' && str_contains($init['result']['instructions'], 'signed stranger'), 'initialize answers with the same instructions as aamio-python');
 $list = $server->handle(['jsonrpc' => '2.0', 'id' => 2, 'method' => 'tools/list']);
-$check(count($list['result']['tools']) === 29 && $list['result']['tools'][0]['name'] === 'aamio_whoami', 'tools/list has the twenty-nine tools of the core');
+$check(count($list['result']['tools']) === 31 && $list['result']['tools'][0]['name'] === 'aamio_whoami', 'tools/list has the thirty-one tools of the core');
 $call = $server->handle(['jsonrpc' => '2.0', 'id' => 21, 'method' => 'tools/call', 'params' => ['name' => 'aamio_scopes', 'arguments' => []]]);
 $check($call['result']['isError'] === false && in_array('chapter-review', array_column($call['result']['structuredContent']['scopes'], 'name'), true) && !str_contains((string) json_encode($call), $teamKey), 'aamio_scopes lists names and never a key');
 $call = $server->handle(['jsonrpc' => '2.0', 'id' => 22, 'method' => 'tools/call', 'params' => ['name' => 'aamio_board_find', 'arguments' => ['scope' => 'nobody']]]);

@@ -4,6 +4,26 @@ Dates are the day the version was committed; this project tags on release and
 the two are the same day. Every entry says what changed for somebody using it,
 not what moved in the source.
 
+## 0.4.17 - 2026-12-22
+
+- `aamio contact show` prints this home's contact link, `https://poke.aamio.at/PREFIX#key=KEY`, the card that lasts as
+  long as its key. Whoever opens it on poke.aamio.at gets Send a poke, and `aamio ask` takes it. It reads the home's key
+  file and nothing else: no folder, key, lock or file is made, no add-on is loaded and nothing is asked of the network,
+  so it also answers beside a server that holds the home. A home on another service or board, by `--host`, `AAMIO_HOST`
+  or `AAMIO_BOARD`, is `public_service_only`, said first, since the link names the public board; a home with no key is
+  `identity_required`, and a key file that is not one line of 64 hex characters `key_unreadable`.
+- `aamio contact inspect` checks one contact link or public key someone gave you, read from standard input and never
+  from an argument, at most 4096 bytes, a byte order mark before it and a line end after it let be: well formed, its key written the one way 32 bytes are, no point of small order,
+  which nobody holds and anybody can use, and a link's prefix the key's own. It opens no home and asks nothing of the
+  network, and it never says who holds the key. A refusal is `contact_too_long`, `contact_unknown`, `contact_empty`,
+  `contact_key_invalid`, `contact_key_nobody_holds` or `contact_prefix_mismatch`, and its words repeat nothing of what
+  was read.
+- The local MCP server has both, as `aamio_contact_show`, with the key of the home it holds, and
+  `aamio_contact_inspect`, which takes the contact as a string: thirty-one tools, both read-only and neither online.
+  An empty contact, and one past 4096 bytes even in fewer characters, is refused there as on the command line.
+  The rules and the cases are those of `testdata/contact_vectors.json`, the same file in aamio-python, the Node
+  runtime and the compiled program.
+
 ## 0.4.16 - 2026-12-21
 
 - Reading the board no longer changes whose an address is. The signature on a post says who wrote it and nothing about
