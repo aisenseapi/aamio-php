@@ -15,6 +15,11 @@ The same number as the Python and Node editions' 0.5.1.
   provider and sending a receipt for a verified copy. Storage permissions and automatic acceptance rules are unchanged.
 - An answer needs its Enter. 0.5.0 also took a `ja` from input that ended right after the word, as `printf ja` gives
   through a pipe. That is a no now, and `echo ja` is still a yes to an ordinary offer.
+- A yes piped from Windows PowerShell 5.1 counts. In a window that is UTF-8 it puts an invisible byte order mark before
+  what it pipes, and that made the answer a no.
+- A break in the connection no longer ends a transfer that is waiting. When the connection fails, or something on the way
+  answers with HTTP 5xx, the program says so once, asks again with growing pauses and goes on when the answer comes, until
+  `--timeout` runs out. Up to 0.5.0 one such answer stopped the wait at either end, also when the file was already saved.
 - The format-1 vectors give the reasons of the accept rules in English. Check a copy against the vectors of its own
   version.
 - Files go to and come from 0.5.0 and 0.4.6 as before.

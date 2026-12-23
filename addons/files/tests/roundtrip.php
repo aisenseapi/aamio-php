@@ -54,9 +54,22 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-const [checkout, out] = process.argv.slice(2);
+const [checkout, out, broken] = process.argv.slice(2);
 const { FakeAamio, BOARD } = await import(pathToFileURL(join(checkout, "test", "fake-aamio.mjs")).href);
 const fake = new FakeAamio({ now: Math.floor(Date.now() / 1000) });
+// With broken, every other read that waits on a channel fails, the first of them too: dropped, and then a proxy's 502.
+const reads = new Map();
+if (broken) {
+  const answer = fake.answer.bind(fake);
+  fake.answer = async (url, init) => {
+    const at = init.method === "GET" && /^\/([a-z2-7]{20})\/.*wait\//.exec(url.pathname)?.[1];
+    if (!at) return answer(url, init);
+    reads.set(at, (reads.get(at) ?? 0) + 1);
+    if (reads.get(at) % 2 === 0) return answer(url, init);
+    if (reads.get(at) % 4 === 1) throw new Error("the connection is dropped here");
+    return new Response("<html>Bad gateway</html>", { status: 502, headers: { "Content-Type": "text/html" } });
+  };
+}
 const objects = new Map();
 const sha = data => createHash("sha256").update(data).digest("hex");
 const uuid = "abbc1234-fabc-47bd-abcd-001122334455";
@@ -226,11 +239,11 @@ $copy = static function (string $from, string $to) use (&$copy): void {
  * A world for one transfer: the fake service of its own, and homes of each runtime's kind that know each other, with
  * the add-on in them and, over lan, the lan transport bound both ways.
  */
-$world = static function (string $label, array $kinds, bool $lan) use ($root, $node, $js, $python, $pyCheckout, $pyFiles, $core, $filesDir, $lanDir, $envWith, $start, $finished, $run, $freeUdpPort, $copy, $null): array {
+$world = static function (string $label, array $kinds, bool $lan, bool $broken = false) use ($root, $node, $js, $python, $pyCheckout, $pyFiles, $core, $filesDir, $lanDir, $envWith, $start, $finished, $run, $freeUdpPort, $copy, $null): array {
     $dir = $root . DIRECTORY_SEPARATOR . preg_replace('/[^a-z0-9]+/i', '-', $label);
     mkdir($dir, 0700, true);
     $ready = $dir . DIRECTORY_SEPARATOR . 'fake.json';
-    $fake = $start([$node, $root . DIRECTORY_SEPARATOR . 'serve.mjs', $js, $ready], $envWith([]), basename($dir) . '-fake');
+    $fake = $start(array_merge([$node, $root . DIRECTORY_SEPARATOR . 'serve.mjs', $js, $ready], $broken ? ['broken'] : []), $envWith([]), basename($dir) . '-fake');
     $until = microtime(true) + 30;
     while (!is_file($ready) && microtime(true) < $until) {
         usleep(100000);
@@ -312,8 +325,8 @@ $world = static function (string $label, array $kinds, bool $lan) use ($root, $n
 };
 
 /** card sends a file to pc. null selects a rule, a string supplies the exact input, '' closes stdin without a line. */
-$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null, ?string $there = null) use ($world, $start, $finished, $lineWith): array {
-    $w = $world($label, [$from, $to], $lan);
+$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null, ?string $there = null, bool $broken = false) use ($world, $start, $finished, $lineWith): array {
+    $w = $world($label, [$from, $to], $lan, $broken);
     $dir = $w['dir'];
     $source = $dir . DIRECTORY_SEPARATOR . ($lan ? 'rapport.txt' : 'måling.bin');
     file_put_contents($source, $lan ? str_repeat("over lokalnettet\n", 400) : implode('', array_map('chr', array_map(static fn (int $i): int => $i % 256, range(0, 16383)))));
@@ -408,10 +421,10 @@ if ($wanted('https-php-php-yes')) {
     $result = $transfer('https php php yes', 'php', 'php', false, "ja\n");
     $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'], 'a yes on the terminal takes the file', $said($result));
 }
-foreach (['y' => "y\n", 'yes-full' => " YES\t\r\n", 'empty' => "\n", 'eof' => '', 'partial' => 'yes', 'invalid' => "yesterday\n"] as $case => $answer) {
+foreach (['y' => "y\n", 'yes-full' => " YES\t\r\n", 'marked' => "\u{FEFF}y\r\n", 'empty' => "\n", 'eof' => '', 'partial' => 'yes', 'invalid' => "yesterday\n"] as $case => $answer) {
     if ($wanted('https-php-php-' . $case)) {
         $result = $transfer('https php php ' . $case, 'php', 'php', false, $answer);
-        $ok = in_array($case, ['y', 'yes-full'], true);
+        $ok = in_array($case, ['y', 'yes-full', 'marked'], true);
         $status = $ok ? 0 : 2;
         $filesOk = $ok ? $result['same'] : array_diff(scandir($result['folder']), ['.', '..']) === [];
         $check($result['from'][0] === $status && $result['to'][0] === $status && $filesOk,
@@ -432,6 +445,16 @@ foreach ($pairs as [$from, $to]) {
     $result = $transfer('https ' . $from . ' ' . $to, $from, $to, false);
     $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Received by pc') && $result['same'],
         'a file goes from ' . $named[$from] . "'s aamio-files to " . $named[$to] . "'s over HTTPS, and is saved there", $said($result));
+}
+
+foreach (array_merge([['php', 'php']], $pairs) as [$from, $to]) {
+    if (!$wanted('broken-' . $from . '-' . $to)) {
+        continue;
+    }
+    $result = $transfer('broken ' . $from . ' ' . $to, $from, $to, false, null, null, null, true);
+    $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Received by pc') && $result['same']
+        && str_contains($result['from'][2], 'No answer from aamio (no connection). Trying again.') && str_contains($result['to'][2], 'No answer from aamio (no connection). Trying again.'),
+        'a file from ' . $named[$from] . ' to ' . $named[$to] . ' comes through a network that breaks every other read, and both ends are told', $said($result));
 }
 
 echo "files: external storage over loopback and a shared folder\n";

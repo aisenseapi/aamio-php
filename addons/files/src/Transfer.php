@@ -309,7 +309,9 @@ final class Transfer
 
     private static function accepts(mixed $line): bool
     {
-        return is_string($line) && in_array(strtolower(trim($line, " \t\r\n")), ['y', 'yes', 'ja'], true);
+        // Windows PowerShell 5.1 puts a byte order mark before what it pipes when its window is UTF-8, and one more when
+        // $OutputEncoding is UTF-8. Nobody typed it.
+        return is_string($line) && preg_match('/\A(?:\xEF\xBB\xBF)*[ \t\r\n]*(?:y|yes|ja)[ \t\r\n]*\z/i', $line) === 1;
     }
 
     /** An answer is complete only after Enter. fgets may return a fragment at EOF. */

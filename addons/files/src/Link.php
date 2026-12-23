@@ -22,6 +22,7 @@ final class Link
     /** @var array<string, true> reply addresses another key holds, each said once */
     private array $heldByOthers = [];
     public bool $followsInbox;
+    private bool $silent = false;
     public string $checkpoint;
     /** @var list<Reader> */
     public array $readers;
@@ -125,7 +126,34 @@ final class Link
         }
     }
 
-    /** One read of each channel, the newest waited on: 'messages', 'empty' or 'limit'. */
+    /**
+     * One read of a channel, or null when it says nothing about the channel and is to be asked again: a rate limit, a
+     * connection that broke, a service or a proxy on its way up. Until 0.5.1 one such answer ended a transfer that had
+     * minutes left to wait. Said once for each stretch without an answer.
+     *
+     * @return array{int, mixed}|null
+     */
+    private function ask(Reader $reader, int $wait, int $limit): ?array
+    {
+        $read = $this->runtime->client->read($reader->channel->w, $reader->channel->readKey, $reader->after, $wait, null, $limit);
+        $status = (int) $read['status'];
+        if ($status === 429) {
+            return null;
+        }
+        if ($status === 0 || $status >= 500) {
+            if (!$this->silent) {
+                Transfer::warn('No answer from aamio (' . ($status === 0 ? 'no connection' : 'HTTP ' . $status) . '). Trying again.');
+            }
+            $this->silent = true;
+
+            return null;
+        }
+        $this->silent = false;
+
+        return [$status, $read['body'] ?? null];
+    }
+
+    /** One read of each channel, the newest waited on: 'messages', 'empty' or 'again'. */
     private function readBatch(float $end): string
     {
         $outcome = 'empty';
@@ -133,12 +161,11 @@ final class Link
             $newest = $reader === $this->readers[count($this->readers) - 1];
             // Only the newest channel is waited on; an older one is looked at in passing.
             $wait = $newest ? min(3, max(0, (int) ($end - Transfer::now()))) : 0;
-            $read = $this->runtime->client->read($reader->channel->w, $reader->channel->readKey, $reader->after, $wait, null, 32);
-            $status = (int) $read['status'];
-            $page = $read['body'] ?? null;
-            if ($status === 429) {
-                return 'limit';
+            $answer = $this->ask($reader, $wait, 32);
+            if ($answer === null) {
+                return 'again';
             }
+            [$status, $page] = $answer;
             $why = self::ended($reader, $status, $page);
             if ($why !== null) {
                 if (!$newest) {
@@ -186,9 +213,9 @@ final class Link
                 }
                 $outcome = $this->readBatch($end);
                 if ($outcome !== 'messages') {
-                    Transfer::sleep(min($outcome === 'limit' ? $backoff : 0.25, max(0.0, $end - Transfer::now())));
+                    Transfer::sleep(min($outcome === 'again' ? $backoff : 0.25, max(0.0, $end - Transfer::now())));
                 }
-                $backoff = $outcome === 'limit' ? min(8.0, $backoff * 2) : 0.5;
+                $backoff = $outcome === 'again' ? min(8.0, $backoff * 2) : 0.5;
                 continue;
             }
             $entry = array_shift($this->pending);
@@ -238,14 +265,22 @@ final class Link
 
     /**
      * What the channels hold now came before this receive started: an offer among it is passed over, as one a sender gave
-     * up on may be. The service's count of the thread marks it, so no clock is asked.
+     * up on may be. The service's count of the thread marks it, so no clock is asked. Without that count an old offer
+     * would be taken for a new one, so it is asked for until it comes.
      */
     public function startFresh(): void
     {
+        $end = Transfer::now() + $this->timeout;
+        $backoff = 0.5;
         foreach ($this->readers as $reader) {
-            $read = $this->runtime->client->read($reader->channel->w, $reader->channel->readKey, $reader->after, 0, null, 1);
-            $status = (int) $read['status'];
-            $page = $read['body'] ?? null;
+            while (($answer = $this->ask($reader, 0, 1)) === null) {
+                if (Transfer::now() >= $end) {
+                    throw new TimedOut('Timed out waiting for aamio to answer.');
+                }
+                Transfer::sleep(min($backoff, max(0.0, $end - Transfer::now())));
+                $backoff = min(8.0, $backoff * 2);
+            }
+            [$status, $page] = $answer;
             $why = self::ended($reader, $status, $page);
             if ($why !== null) {
                 throw new ChannelGone($why);

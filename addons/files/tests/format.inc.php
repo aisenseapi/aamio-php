@@ -271,10 +271,12 @@ echo "files: the rules, the log, saving and the command line\n";
     @rmdir($dir);
 
     $accepts = (new \ReflectionMethod(Transfer::class, 'accepts'))->getClosure();
-    foreach (['y', 'Y', 'yes', 'YeS', " \tYES\r\n", 'ja', 'JA', " jA\t"] as $answer) {
+    // Windows PowerShell 5.1 puts a byte order mark before what it pipes, and one more with $OutputEncoding set to UTF-8.
+    foreach (['y', 'Y', 'yes', 'YeS', " \tYES\r\n", 'ja', 'JA', " jA\t", "\u{FEFF}y\r\n", "\u{FEFF}\u{FEFF}JA\r\n"] as $answer) {
         $check($accepts($answer), 'terminal accepts the complete answer ' . json_encode($answer));
     }
-    foreach (['', " \t\r\n", 'n', 'No', 'nei', 'j', 'ye', 'yesterday', 'yes please', 'ja!', 'yeſ', "y\0", "\0ja", "y\nes", null, true, 1] as $answer) {
+    foreach (['', " \t\r\n", 'n', 'No', 'nei', 'j', 'ye', 'yesterday', 'yes please', 'ja!', 'yeſ', "y\0", "\0ja", "y\nes", "\u{FEFF}\r\n",
+        "\u{FEFF}n\r\n", "y\u{FEFF}", " \u{FEFF}y", "\xEF\xBBy", null, true, 1] as $answer) {
         $check(!$accepts($answer), 'terminal declines ' . json_encode($answer));
     }
     foreach ([Transfer::HELP, Transfer::HELP_SEND, Transfer::HELP_RECEIVE] as $help) {

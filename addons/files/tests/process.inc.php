@@ -15,9 +15,14 @@ require_once dirname(__DIR__) . '/autoload.php';
 
 use Aamio\AddonProcess;
 use Aamio\Addons;
+use Aamio\Http;
+use Aamio\Keys;
 use Aamio\McpServer;
 use Aamio\Runtime;
+use Aamio\Files\ChannelGone;
 use Aamio\Files\Files;
+use Aamio\Files\Link;
+use Aamio\Files\TransferError;
 
 echo "files: through the core\n";
 
@@ -96,4 +101,58 @@ echo "files: through the core\n";
     [$code, , $err] = $program(['--home', $home, 'send', 'pc', $file]);
     $check($code === 2 && str_contains($err, 'Enable the add-on in this home first, with aamio addon enable files.'), 'and a home where files is not enabled', trim($err));
     AddonProcess::resetLimits();
+
+    // A wait goes on through what says nothing about the channel. The answers are given by a stand-in for the network, in
+    // turn and the last of them from then on, and only for the reads of this link's channel.
+    $service = Http::$override;
+    $runtime = new Runtime($home, 'https://fake.test', null, false, $quiet);
+    $partner = Keys::generate()->public;
+    $runtime->partnerAdd('kari', $partner);
+    $channel = $runtime->ensureInbox();
+    $page = ['exists' => true, 'messages' => [], 'instance' => $channel->instance, 'created_at' => $channel->createdAt];
+    $reads = 0;
+    $answer = static function (array $answers) use (&$reads, $service, $channel): void {
+        $reads = 0;
+        Http::$override = static function (string $method, string $url, ...$more) use (&$answers, &$reads, $service, $channel): array {
+            if ($method !== 'GET' || !str_contains($url, '/' . $channel->w)) {
+                return $service($method, $url, ...$more);
+            }
+            $reads++;
+
+            return count($answers) > 1 ? array_shift($answers) : $answers[0];
+        };
+    };
+    $nothing = [0, ['error' => 'no answer: Empty reply from server'], []];
+    $ends = static function (callable $wait): array {
+        try {
+            $wait();
+        } catch (TransferError $error) {
+            return [$error::class, $error->getMessage()];
+        }
+
+        return ['', 'it ended without an error'];
+    };
+    try {
+        $link = new Link($runtime, 'kari', $channel, 10);
+        $answer([$nothing, [502, '<html>', []], [200, $page, []], [503, null, []], [410, ['error' => 'Thread has expired'], []]]);
+        [$class, $why] = $ends(static fn () => $link->wait(['offer'], 20.0));
+        $check($class === ChannelGone::class && $reads === 5 && str_contains($why, 'has expired'), 'a wait goes on through a dropped connection, a 502 and a 503, until the channel ends', $reads . ' ' . $class . ' ' . $why);
+        $answer([$nothing]);
+        [, $why] = $ends(static fn () => $link->wait(['offer'], 2.0));
+        $check(str_starts_with($why, 'Timed out waiting for offer') && $reads >= 2 && $reads <= 4, 'a break that lasts ends when the wait does, asked in growing pauses', $reads . ' ' . $why);
+        foreach ([302, 400, 401, 403, 404] as $status) {
+            $answer([[$status, ['error' => 'no'], []]]);
+            [, $why] = $ends(static fn () => $link->wait(['offer'], 10.0));
+            $check($why === 'Could not read the file channel (HTTP ' . $status . ').' && $reads === 1, 'and HTTP ' . $status . ' about the read itself still ends it at once', $reads . ' ' . $why);
+        }
+        $answer([$nothing, [502, '<html>', []], [429, ['error' => 'Too many'], []], [200, ['count' => 7] + $page, []]]);
+        $link->startFresh();
+        $check($link->readers[0]->floor === 7 && $reads === 4, 'a receive asks until it knows what was there before it started', $reads . ' ' . json_encode($link->readers[0]->floor));
+        $answer([$nothing]);
+        [, $why] = $ends(static fn () => (new Link($runtime, 'kari', $channel, 1))->startFresh());
+        $check($why === 'Timed out waiting for aamio to answer.', 'and says so when no answer comes', $why);
+    } finally {
+        Http::$override = $service;
+        $runtime->close();
+    }
 })();
