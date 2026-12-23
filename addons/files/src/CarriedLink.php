@@ -88,7 +88,7 @@ final class CarriedLink
 
                 return;
             }
-            throw new TransferError(($sent['via'] ?? 'Transporten') . ' fikk ingen kvittering for ' . $frame['kind'] . ', og partneren kan ha fått det eller ikke. Se aamio transport list før nytt forsøk.');
+            throw new TransferError(($sent['via'] ?? 'The transport') . ' got no receipt for ' . $frame['kind'] . ', and the partner may or may not have it. Check aamio transport list before you try again.');
         }
         if (($sent['status'] ?? null) !== 'confirmed' && !empty($sent['mark'])) {
             // The core goes on sending it while this program runs: what becomes of it is looked at in watch.
@@ -104,13 +104,13 @@ final class CarriedLink
     {
         $what = $frame['kind'] . ':' . ($frame['id'] ?? '');
         if (isset($this->again[$what])) {
-            throw new TransferError($this->partner . 's aamio tok ikke imot ' . $frame['kind'] . ' i en ny samtale heller. Start begge sider på nytt, og prøv igjen.');
+            throw new TransferError($this->partner . "'s aamio did not take " . $frame['kind'] . ' in a new session either. Restart both sides and try again.');
         }
         $this->again[$what] = true;
         $why = $ended === 'not_stored'
-            ? $this->partner . 's aamio tok ikke imot ' . $frame['kind'] . ', fordi samtalen den gikk i, var utløpt der.'
-            : $this->partner . 's aamio kjenner ikke samtalen ' . $frame['kind'] . ' gikk i, og kan ha fått den eller ikke.';
-        Transfer::warn($why . ' Sender på nytt i en ny samtale.');
+            ? $this->partner . "'s aamio did not take " . $frame['kind'] . ', because the session it went in had ended there.'
+            : $this->partner . "'s aamio does not know the session " . $frame['kind'] . ' went in, and may or may not have it.';
+        Transfer::warn($why . ' Sending it again in a new session.');
         $this->send($frame);
     }
 
@@ -130,8 +130,8 @@ final class CarriedLink
                 if (in_array($now['ended'] ?? null, Transfer::ENDED, true)) {
                     $this->sendAgain($frame, (string) $now['ended']);
                 } else {
-                    throw new TransferError('Det kom ingen kvittering for ' . $frame['kind'] . ' fra ' . $this->partner . ', og alle forsøkene er brukt. '
-                        . 'Partneren kan ha fått det eller ikke. Se aamio transport list før nytt forsøk.');
+                    throw new TransferError('No receipt for ' . $frame['kind'] . ' came from ' . $this->partner . ', and all the tries are used. '
+                        . 'The partner may or may not have it. Check aamio transport list before you try again.');
                 }
             }
         }
@@ -141,8 +141,8 @@ final class CarriedLink
                 continue;
             }
             $this->turned[$what] = true;
-            $told = $refusal['answered'] ? $this->partner . 's aamio får beskjed om det.' : $this->partner . 's aamio får ikke beskjed om det over transporten.';
-            Transfer::warn('En melding fra ' . $this->partner . ' ble avvist her: ' . Transfer::TURNED_AWAY[$refusal['code']] . '. ' . $told);
+            $told = $this->partner . ($refusal['answered'] ? "'s aamio is told." : "'s aamio is not told over the transport.");
+            Transfer::warn('A message from ' . $this->partner . ' was turned away here: ' . Transfer::TURNED_AWAY[$refusal['code']] . '. ' . $told);
         }
     }
 
@@ -172,7 +172,7 @@ final class CarriedLink
             }
             $this->pause(min(0.5, max(0.0, $end - Transfer::now())));
         }
-        throw new TransferError('Tidsavbrudd i påvente av ' . implode('/', $kinds) . '. Kontroller begge terminalene.');
+        throw new TransferError('Timed out waiting for ' . implode('/', $kinds) . '. Check both terminals.');
     }
 
     /**
@@ -193,20 +193,20 @@ final class CarriedLink
     {
         $need = Transfer::carriedSize($offer['size']);
         $said = $this->limits($need);
-        $route = $said['via'] . ' (profilen ' . $said['profile'] . ')';
+        $route = $said['via'] . ' (profile ' . $said['profile'] . ')';
         if (!$said['sealed']) {
-            throw new Refused('Ruten til ' . $this->partner . ' over ' . $route . ' er lesbar, og filer sendes bare forseglet. Bind partneren med en forseglet profil.');
+            throw new Refused('The route to ' . $this->partner . ' over ' . $route . ' is readable, and files are only sent sealed. Bind the partner with a sealed profile.');
         }
         if ($need > $said['max_content']) {
             $most = max(0, 3 * intdiv($said['max_content'] - Transfer::carriedSize(0), 4));
-            throw new Refused('Fila er for stor for ' . $route . ': ' . $offer['size'] . ' byte, og høyst ' . $most . ' byte går i én melding der med rammer på ' . $said['frame'] . ' byte. Ingenting er sendt.');
+            throw new Refused('The file is too large for ' . $route . ': ' . $offer['size'] . ' bytes, and at most ' . $most . ' bytes fit in one message there with frames of ' . $said['frame'] . ' bytes. Nothing was sent.');
         }
         // The time the frames take is the least a transfer takes, and what the owner's limit is held against.
         $seconds = $this->least($offer['size']);
         if ($seconds > $this->maxSeconds) {
-            throw new Refused('Rammene bruker ' . Transfer::spoken($seconds) . ' over ' . $route . ', og grensen er ' . $this->maxSeconds . ' s. Hev den med --max-seconds, eller send en mindre fil. Ingenting er sendt.');
+            throw new Refused('The frames take ' . Transfer::spoken($seconds) . ' over ' . $route . ', and the limit is ' . $this->maxSeconds . ' s. Raise it with --max-seconds, or send a smaller file. Nothing was sent.');
         }
-        Transfer::say('Over ' . $said['via'] . ': rammene bruker ' . Transfer::spoken($seconds) . ' på mediet. Venting og rammer som sendes på nytt, kommer i tillegg.');
+        Transfer::say('Over ' . $said['via'] . ': the frames take ' . Transfer::spoken($seconds) . ' on the medium. Waiting and frames sent again come on top.');
     }
 
     /** The wait for the file and its receipt: as long as asked, and at least three times what a send of it waits. */
@@ -223,7 +223,7 @@ final class CarriedLink
 
     public function describe(array $offer): ?string
     {
-        return 'Via: ' . $this->service->limits($this->pk)['via'] . ', ' . Transfer::spoken($this->least($offer['size'])) . ' på mediet';
+        return 'Via: ' . $this->service->limits($this->pk)['via'] . ', ' . Transfer::spoken($this->least($offer['size'])) . ' on the medium';
     }
 
     /** null: there is no reply address on a transport, where the binding is the route both ways. */

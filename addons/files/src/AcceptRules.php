@@ -8,7 +8,7 @@ namespace Aamio\Files;
  * The owner's rules for taking a file offer without being asked (receive --accept-if).
  *
  * A rule is the owner's consent, written on the command line before anything arrives. It names the file, or its
- * SHA-256, and may bound its size: name=rapport-*.txt,max-bytes=4096 or sha256=<64 hex>. Every condition in a rule must
+ * SHA-256, and may bound its size: name=report-*.txt,max-bytes=4096 or sha256=<64 hex>. Every condition in a rule must
  * hold, and any one rule may accept. An offer no rule fits is declined, never taken. Without rules the owner is asked on
  * the terminal. The same as aamio-python's aamio_files.accept_rules, in the same words.
  */
@@ -25,16 +25,16 @@ final class AcceptRules
             $at = strpos($part, '=');
             [$key, $value] = $at === false ? [$part, ''] : [substr($part, 0, $at), substr($part, $at + 1)];
             if ($at === false || !in_array($key, ['name', 'max-bytes', 'sha256'], true) || array_key_exists($key, $rule) || $value === '') {
-                throw new \InvalidArgumentException('«' . $text . '» er ikke en regel. Skriv name=…, max-bytes=… og sha256=…, skilt med komma, hver høyst én gang.');
+                throw new \InvalidArgumentException('"' . $text . '" is not a rule. Write name=..., max-bytes=... and sha256=..., separated by commas, each at most once.');
             }
             if ($key === 'max-bytes') {
                 if (strlen($value) > strlen((string) $limit) || preg_match('/\A[0-9]+\z/', $value) !== 1 || (int) $value > $limit) {
-                    throw new \InvalidArgumentException('max-bytes er et heltall fra 0 til ' . $limit . '.');
+                    throw new \InvalidArgumentException('max-bytes is a whole number from 0 to ' . $limit . '.');
                 }
                 $rule[$key] = (int) $value;
             } elseif ($key === 'sha256') {
                 if (preg_match('/\A[0-9a-fA-F]{64}\z/', $value) !== 1) {
-                    throw new \InvalidArgumentException('sha256 er 64 heksadesimale tegn.');
+                    throw new \InvalidArgumentException('sha256 is 64 hexadecimal characters.');
                 }
                 $rule[$key] = strtolower($value);
             } else {
@@ -52,13 +52,13 @@ final class AcceptRules
                     }
                 }
                 if (!$fits || !$plain) {
-                    throw new \InvalidArgumentException('name er et filnavn, eller et mønster med * og ?, med minst ett vanlig tegn og uten skråstrek.');
+                    throw new \InvalidArgumentException('name is a filename, or a pattern with * and ?, with at least one ordinary character and no slashes.');
                 }
                 $rule[$key] = $value;
             }
         }
         if (!array_key_exists('name', $rule) && !array_key_exists('sha256', $rule)) {
-            throw new \InvalidArgumentException('«' . $text . '» må ha name eller sha256, så en regel aldri godtar hva som helst.');
+            throw new \InvalidArgumentException('"' . $text . '" needs name or sha256, so that a rule never accepts just anything.');
         }
 
         return $rule;
@@ -85,13 +85,13 @@ final class AcceptRules
     public static function mismatch(array $rule, array $offer): ?string
     {
         if (array_key_exists('name', $rule) && !self::matches((string) $offer['name'], $rule['name'])) {
-            return 'navnet ' . $offer['name'] . ' passer ikke med ' . $rule['name'];
+            return 'the name ' . $offer['name'] . ' does not fit ' . $rule['name'];
         }
         if (array_key_exists('max-bytes', $rule) && $offer['size'] > $rule['max-bytes']) {
-            return $offer['size'] . ' byte er mer enn ' . $rule['max-bytes'];
+            return $offer['size'] . ' bytes is more than ' . $rule['max-bytes'];
         }
         if (array_key_exists('sha256', $rule) && $offer['sha256'] !== $rule['sha256']) {
-            return 'SHA-256 er en annen enn regelen sier';
+            return 'the SHA-256 is not the one in the rule';
         }
 
         return null;
@@ -104,11 +104,11 @@ final class AcceptRules
         foreach (array_values($rules) as $index => $rule) {
             $why = self::mismatch($rule, $offer);
             if ($why === null) {
-                return [true, 'regel ' . ($index + 1) . ' passet'];
+                return [true, 'rule ' . ($index + 1) . ' fits'];
             }
-            $reasons[] = 'regel ' . ($index + 1) . ': ' . $why;
+            $reasons[] = 'rule ' . ($index + 1) . ': ' . $why;
         }
 
-        return [false, 'ingen regel passet (' . implode('; ', $reasons) . ')'];
+        return [false, 'no rule fits (' . implode('; ', $reasons) . ')'];
     }
 }

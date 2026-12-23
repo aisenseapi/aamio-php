@@ -311,7 +311,7 @@ $world = static function (string $label, array $kinds, bool $lan) use ($root, $n
     return ['dir' => $dir, 'homes' => $homes, 'fake' => $fake];
 };
 
-/** card sends a file to pc, which takes it by a rule, or answers the question on the terminal. */
+/** card sends a file to pc. null selects a rule, a string supplies the exact input, '' closes stdin without a line. */
 $transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null, ?string $there = null) use ($world, $start, $finished, $lineWith): array {
     $w = $world($label, [$from, $to], $lan);
     $dir = $w['dir'];
@@ -349,16 +349,20 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
         file_put_contents($folder . DIRECTORY_SEPARATOR . basename($source), $there);
     }
     $receive = $start(array_merge($pc['program'], ['receive', 'card', $folder], $rule), $pc['env'], basename($dir) . '-receive');
-    $waiting = $lineWith($receive, 'Venter');
+    $waiting = $lineWith($receive, 'Waiting for a file offer from');
     if ($storage === 'pipe') {
-        fwrite($receive['stdin'], "ja\n");
+        fwrite($receive['stdin'], "yes\n");
     }
     $send = $start(array_merge($card['program'], ['send', 'pc', $source], $sendOptions), $card['env'], basename($dir) . '-send');
     fclose($send['stdin']);
     $send['stdin'] = null;
     if ($consent !== null) {
-        $lineWith($receive, 'Lagre filen?', 90.0);
-        fwrite($receive['stdin'], $consent . "\n");
+        if (!$lineWith($receive, 'Accept and save this file? [y/N]', 30.0)) {
+            throw new \RuntimeException('Missing terminal question for ' . $label);
+        }
+        if ($consent !== '') {
+            fwrite($receive['stdin'], $consent);
+        }
     }
     fclose($receive['stdin']);
     $receive['stdin'] = null;
@@ -381,28 +385,38 @@ $wanted = static fn (string $name): bool => $only === [] || in_array($name, $onl
 echo "files: whole transfers over HTTPS\n";
 if ($wanted('https-php-php')) {
     $result = $transfer('https php php rule', 'php', 'php', false);
-    $check($result['waiting'] && $result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Tilbud sendt til pc: måling.bin (16384 byte)')
-        && preg_match('/Mottatt av pc: måling\.bin  SHA-256 [0-9a-f]{64}/u', $result['from'][1]) === 1 && str_contains($result['to'][1], 'Godtatt: regel 1 passet')
-        && str_contains($result['to'][1], 'Lagret og kontrollert:') && $result['same'],
+    $check($result['waiting'] && $result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Offer sent to pc: måling.bin (16384 bytes), transfer ')
+        && preg_match('/Received by pc: måling\.bin  SHA-256 [0-9a-f]{64}/u', $result['from'][1]) === 1 && str_contains($result['to'][1], 'Accepted: rule 1 fits')
+        && str_contains($result['to'][1], 'Saved and checked:') && $result['same'],
         'a file of 16 KiB goes from PHP to PHP, taken by the owner\'s rule, checked and saved', $said($result));
 }
 if ($wanted('https-php-php-no')) {
-    $result = $transfer('https php php no', 'php', 'php', false, 'nei');
-    $check($result['from'][0] === 2 && $result['to'][0] === 2 && str_contains($result['from'][1], 'Mottakeren avslo. Ingen filinnhold sendt.')
-        && str_contains($result['to'][1], 'Avslått.') && array_values(array_diff((array) scandir($result['folder']), ['.', '..'])) === [],
+    $result = $transfer('https php php no', 'php', 'php', false, "nei\n");
+    $check($result['from'][0] === 2 && $result['to'][0] === 2 && str_contains($result['from'][1], 'The receiver declined. No file content was sent.')
+        && str_contains($result['to'][1], 'Declined.') && array_values(array_diff((array) scandir($result['folder']), ['.', '..'])) === [],
         'a no on the terminal declines, both ends say so with code 2, and nothing is saved', $said($result));
 }
-$refusedFor = static fn (array $result): bool => $result['from'][0] === 2 && $result['to'][0] === 2 && str_contains($result['from'][1], 'Mottakeren avslo. Ingen filinnhold sendt.')
-    && str_contains($result['to'][1], 'mottaksmappa har en annen fil med navnet måling.bin, og den blir ikke overskrevet')
-    && !str_contains($result['to'][1], 'Ekstern lagring') && !$result['archivedReference']
+$refusedFor = static fn (array $result): bool => $result['from'][0] === 2 && $result['to'][0] === 2 && str_contains($result['from'][1], 'The receiver declined. No file content was sent.')
+    && str_contains($result['to'][1], 'the receiving folder has another file named måling.bin, and it is not overwritten')
+    && !str_contains($result['to'][1], 'External storage') && !$result['archivedReference']
     && file_get_contents($result['folder'] . DIRECTORY_SEPARATOR . 'måling.bin') === 'keep';
 if ($wanted('https-php-php-taken')) {
     $result = $transfer('https php php taken', 'php', 'php', false, null, null, 'keep');
     $check($refusedFor($result), 'a name another file has in the folder is declined before the content is sent, and the file there is kept', $said($result));
 }
 if ($wanted('https-php-php-yes')) {
-    $result = $transfer('https php php yes', 'php', 'php', false, 'ja');
+    $result = $transfer('https php php yes', 'php', 'php', false, "ja\n");
     $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'], 'a yes on the terminal takes the file', $said($result));
+}
+foreach (['y' => "y\n", 'yes-full' => " YES\t\r\n", 'empty' => "\n", 'eof' => '', 'partial' => 'yes', 'invalid' => "yesterday\n"] as $case => $answer) {
+    if ($wanted('https-php-php-' . $case)) {
+        $result = $transfer('https php php ' . $case, 'php', 'php', false, $answer);
+        $ok = in_array($case, ['y', 'yes-full'], true);
+        $status = $ok ? 0 : 2;
+        $filesOk = $ok ? $result['same'] : array_diff(scandir($result['folder']), ['.', '..']) === [];
+        $check($result['from'][0] === $status && $result['to'][0] === $status && $filesOk,
+            'terminal consent ' . $case, $said($result));
+    }
 }
 $pairs = [];
 if ($withPython) {
@@ -416,7 +430,7 @@ foreach ($pairs as [$from, $to]) {
         continue;
     }
     $result = $transfer('https ' . $from . ' ' . $to, $from, $to, false);
-    $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Mottatt av pc') && $result['same'],
+    $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Received by pc') && $result['same'],
         'a file goes from ' . $named[$from] . "'s aamio-files to " . $named[$to] . "'s over HTTPS, and is saved there", $said($result));
 }
 
@@ -429,14 +443,15 @@ foreach (['custom', 'folder', 'webdav', 'again', 'taken', 'decline', 'pipe', 'of
     if ($name === 'taken') {
         $check($refusedFor($result), 'and so is a large one, before it is uploaded', $said($result));
     } elseif ($name === 'again') {
-        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && str_contains($result['from'][1], 'har fila fra før')
-            && str_contains($result['from'][1], 'Mottatt av pc') && str_contains($result['to'][1], 'Fila lå der fra før') && !str_contains($result['to'][1], 'Ekstern lagring'),
+        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && str_contains($result['from'][1], 'already has the file, so it was not uploaded again.')
+            && str_contains($result['from'][1], 'Received by pc') && str_contains($result['to'][1], 'The file was already here, and is checked') && !str_contains($result['to'][1], 'External storage'),
             'a file the receiver has from before is confirmed at once, and nothing goes to the store', $said($result));
     } elseif (in_array($name, ['decline', 'pipe', 'off'], true)) {
-        $check($result['from'][0] === 2 && $result['to'][0] === 2 && !$result['same'] && str_contains($result['from'][1], 'Mottakeren avslo'),
+        $check($result['from'][0] === 2 && $result['to'][0] === 2 && array_diff(scandir($result['folder']), ['.', '..']) === []
+            && str_contains($result['from'][1], 'The receiver declined'),
             'no external transfer with ' . ['decline' => 'approval for another key', 'pipe' => 'a piped yes', 'off' => 'storage off'][$name], $said($result));
     } else {
-        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && !$result['archivedReference'] && str_contains($result['from'][1], 'Mottatt av pc'),
+        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && !$result['archivedReference'] && str_contains($result['from'][1], 'Received by pc'),
             $name . ' transfers encrypted bytes, confirms saving and keeps the reference out of the sent archive', $said($result));
     }
 }
@@ -448,9 +463,9 @@ foreach ($lanPairs as [$from, $to]) {
         continue;
     }
     $result = $transfer('lan ' . $from . ' ' . $to, $from, $to, true);
-    $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Over lan: rammene bruker under ett sekund på mediet')
-        && str_contains($result['from'][1], 'Mottatt av pc: rapport.txt') && str_contains($result['to'][1], 'Via: lan, under ett sekund på mediet')
-        && str_contains($result['to'][1], 'card har kvittert for beskjeden om at fila er lagret.') && $result['same'],
+    $check($result['from'][0] === 0 && $result['to'][0] === 0 && str_contains($result['from'][1], 'Over lan: the frames take less than one second on the medium')
+        && str_contains($result['from'][1], 'Received by pc: rapport.txt') && str_contains($result['to'][1], 'Via: lan, less than one second on the medium')
+        && str_contains($result['to'][1], 'card has acknowledged that the file is saved.') && $result['same'],
         'a file goes over the local network from ' . $named[$from] . ' to ' . $named[$to] . ', both homes bound to the lan transport', $said($result));
 }
 if (!$withPython) {

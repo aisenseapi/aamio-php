@@ -12,7 +12,7 @@ final class SharedFolder
         $absolute = PHP_OS_FAMILY === 'Windows' ? preg_match('~\A[A-Za-z]:[\\\\/]~', $path) === 1 : str_starts_with($path, '/');
         if (!$absolute || preg_match('/[\x00-\x1f\x7f]/', $path) || is_link(rtrim($path, '/\\'))
             || !is_dir($path) || ($base = realpath($path)) === false) {
-            throw new Refused('Velg en eksisterende, absolutt mappe i AAMIO_STORAGE_DIR.');
+            throw new Refused('Set AAMIO_STORAGE_DIR to the absolute path of an existing folder that is not a symbolic link.');
         }
 
         return $base;
@@ -22,7 +22,7 @@ final class SharedFolder
     {
         clearstatcache();
         if (!preg_match('/\A[0-9a-f]{32}\z/', $id) || is_link($base) || realpath($base) !== $base) {
-            throw new TransferError('Ugyldig mappe eller objektreferanse.');
+            throw new TransferError('The shared folder or the file reference is not valid.');
         }
 
         return $base . DIRECTORY_SEPARATOR . $id;
@@ -33,7 +33,7 @@ final class SharedFolder
         $path = self::path($base, $id);
         $handle = @fopen($path, 'xb');
         if (!$handle) {
-            throw new TransferError('Kunne ikke skrive kryptert fil til delt mappe.');
+            throw new TransferError('Could not write the encrypted file to the shared folder.');
         }
         try {
             if (!Files::writeComplete($handle, $blob)) {
@@ -41,7 +41,7 @@ final class SharedFolder
                 fclose($handle);
                 $handle = null;
                 @unlink($path);
-                throw new TransferError('Kunne ikke skrive kryptert fil til delt mappe.');
+                throw new TransferError('Could not write the encrypted file to the shared folder.');
             }
         } finally {
             if ($handle !== null) {
@@ -59,12 +59,12 @@ final class SharedFolder
     {
         $until = Transfer::now() + $seconds;
         while (true) {
-            $why = 'Filen i delt mappe er ikke ferdig synkronisert etter ' . $seconds . ' s.';
+            $why = 'The file in the shared folder was not fully synced after ' . $seconds . ' s.';
             $path = self::path($base, $id);
             $info = @lstat($path);
             if ($info !== false) {
                 if (is_link($path) || ($info['mode'] & 0170000) !== 0100000 || $info['size'] > $length) {
-                    throw new TransferError('Ugyldig objekt i delt mappe.');
+                    throw new TransferError('The file in the shared folder is not the one that was uploaded.');
                 }
                 if ($info['size'] === $length) {
                     $handle = @fopen($path, 'rb');
@@ -78,7 +78,7 @@ final class SharedFolder
                     if (is_string($blob) && Files::digest($blob) === $digest) {
                         return $blob;
                     }
-                    $why = is_string($blob) ? 'Feil kontrollsum på den krypterte filen i delt mappe.' : 'Kunne ikke lese kryptert fil fra delt mappe.';
+                    $why = is_string($blob) ? 'The encrypted file in the shared folder has the wrong checksum.' : 'Could not read the encrypted file from the shared folder.';
                 }
             }
             if (Transfer::now() >= $until) {

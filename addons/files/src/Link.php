@@ -32,15 +32,15 @@ final class Link
     {
         $peer = $runtime->partnerByKey($partner) ?? $runtime->partnerByName($partner);
         if ($peer === null) {
-            throw new TransferError('Ukjent partner. Registrer den bekreftede offentlige nøkkelen med aamio partner add.');
+            throw new TransferError('Unknown partner. Register the confirmed public key with aamio partner add.');
         }
         $this->partner = $peer['name'];
         $this->key = $peer['key'];
         if (Transfer::boundPartner($runtime, $this->key)) {
-            throw new TransferError('Partneren bruker en lokal transport. Denne versjonen støtter AAMIO-innbokser over HTTP(S).');
+            throw new TransferError('The partner uses a local transport. This version supports AAMIO inboxes over HTTP(S).');
         }
         if ($address !== null && $address !== '' && ($runtime->peers[$address] ?? null) !== $this->key) {
-            throw new TransferError('Svaradressen er ikke bekreftet for denne partneren. Les først det signerte svaret fra poken.');
+            throw new TransferError('The reply address is not confirmed for this partner. Read the signed answer to the poke first.');
         }
         $this->address = $address;
         // The inbox is the runtime's, and the runtime renews it before it expires: a new address, while the old one is
@@ -79,7 +79,7 @@ final class Link
         }
         $this->readers[] = new Reader($current, $current->after, $current->instance);
         $this->runtime->publishPresence(true);
-        Transfer::warn('Innboksen er fornyet, med ny adresse ' . $current->w . '. Den gamle leses til den går ut.');
+        Transfer::warn('The inbox is renewed, with the new address ' . $current->w . '. The old one is read until it expires.');
     }
 
     /** What to tell the owner when the service says the channel has ended, or null while it holds. */
@@ -87,19 +87,19 @@ final class Link
     {
         $channel = $reader->channel;
         if ($status === 410) {
-            $why = 'er utløpt';
+            $why = 'has expired';
         } elseif ($status === 200 && is_array($page) && (($page['exists'] ?? null) === false || !empty($page['reset'])
             || ($reader->instance && ($page['instance'] ?? null) !== $reader->instance)
             || ($channel->createdAt && ($page['created_at'] ?? null) !== $channel->createdAt))) {
-            $why = 'finnes ikke lenger hos tjenesten, eller er erstattet av en annen tråd';
+            $why = 'is no longer at the service, or has been replaced by another thread';
         } else {
             return null;
         }
         if ($channel->label === 'inbox') {
-            return 'Innboksen (' . $channel->w . ') ' . $why . '. Start på nytt, så får du en ny innboks.';
+            return 'The inbox (' . $channel->w . ') ' . $why . '. Start again to get a new inbox.';
         }
 
-        return 'Kanalen ' . $channel->label . ' (' . $channel->w . ') ' . $why . '. Åpne en ny med receive --open-channel, og gi partneren den nye adressen.';
+        return 'The channel ' . $channel->label . ' (' . $channel->w . ') ' . $why . '. Open a new one with receive --open-channel, and give the partner the new address.';
     }
 
     public function send(array $frame): void
@@ -149,7 +149,7 @@ final class Link
                 throw new ChannelGone($why);
             }
             if ($status !== 200 || !is_array($page) || !is_array($page['messages'] ?? null)) {
-                throw new TransferError('Kunne ikke lese filkanalen (HTTP ' . $status . ').');
+                throw new TransferError('Could not read the file channel (HTTP ' . $status . ').');
             }
             $reader->instance = isset($page['instance']) && is_string($page['instance']) ? $page['instance'] : null;
             foreach ($page['messages'] as $raw) {
@@ -210,8 +210,8 @@ final class Link
                 // answered and not rebound, as in a read. Said once for the address.
                 if (!isset($this->heldByOthers[$reply])) {
                     $this->heldByOthers[$reply] = true;
-                    Transfer::warn('Hoppet over en melding fra ' . $this->partner . ': den oppgir svaradressen ' . $reply . ', som dette hjemmet har bundet til en annen nøkkel. '
-                        . 'Ingenting er sendt dit. Partneren kan sende fra en annen kanal.');
+                    Transfer::warn('Skipped a message from ' . $this->partner . ': it names the reply address ' . $reply . ', which this home has bound to another key. '
+                        . 'Nothing was sent there. The partner can send from another channel.');
                 }
                 continue;
             }
@@ -223,8 +223,8 @@ final class Link
                 try {
                     $this->runtime->saveState();
                 } catch (\RuntimeException $error) {
-                    Transfer::warn('Svaradressen fra ' . $this->partner . ' er ikke skrevet ned i dette hjemmet (' . $error->getMessage() . '). Overføringen fortsetter. '
-                        . 'Før en send --reply-to til den adressen binder aamio read den.');
+                    Transfer::warn('The reply address from ' . $this->partner . ' is not saved in this home (' . $error->getMessage() . '). The transfer continues. '
+                        . 'Run aamio read to bind the address before a send --reply-to to it.');
                 }
             }
             if ($frame['kind'] === 'offer') {
@@ -233,7 +233,7 @@ final class Link
 
             return $frame;
         }
-        throw new TimedOut('Tidsavbrudd i påvente av ' . implode('/', $kinds) . '. Kontroller begge terminalene.');
+        throw new TimedOut('Timed out waiting for ' . implode('/', $kinds) . '. Check both terminals.');
     }
 
     /**

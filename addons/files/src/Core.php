@@ -37,8 +37,8 @@ final class Core
      */
     public static function tooOld(): string
     {
-        return sprintf('aamio-files krever en kjerne med det tillegget bruker for filer over en lokal transport (aisenseapi/aamio 0.4.13 eller nyere i 0.4-serien). '
-            . 'Her er aamio %s lastet fra %s. Installer aamio-files på nytt med composer require aisenseapi/aamio-files. Ingenting er sendt eller tatt imot.',
+        return sprintf('This version needs aisenseapi/aamio 0.4.13 or later in the 0.4 series for files over a local transport. '
+            . 'The aamio loaded here is %s, from %s. Install aamio-files again with composer require aisenseapi/aamio-files. Nothing was sent or received.',
             Http::VERSION, self::folder());
     }
 }

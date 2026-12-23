@@ -25,7 +25,7 @@ final class BigFile
             || !is_string($offer['id']) || !preg_match('/\A[0-9a-f]{32}\z/', $offer['id'])
             || !self::hex64($offer['sha256']) || !in_array($offer['provider'], Storage::PROVIDERS, true)
             || !is_int($offer['size']) || $offer['size'] <= Files::LIMIT || $offer['size'] > self::LIMIT) {
-            throw new Invalid('invalid_offer', 'Ugyldig tilbud om ekstern fillagring.');
+            throw new Invalid('invalid_offer', 'Request a new storage offer of 16385 to 16777216 bytes.');
         }
         Files::nameOnDisk($offer['name']);
 
@@ -65,7 +65,7 @@ final class BigFile
     {
         self::inspect($offer);
         if ($offer['provider'] !== $storage->provider) {
-            throw new TransferError('Ulik lagringstjeneste.');
+            throw new TransferError('The storage is not the one in the accepted offer.');
         }
         $bytes = Files::readBytes($path, self::LIMIT);
         Files::verify($bytes, $offer);
@@ -86,14 +86,14 @@ final class BigFile
             || !Files::sameKeys($packet, ['v', 'kind', 'id', 'sha256', 'object', 'key', 'blob_sha256'])
             || $packet['v'] !== 3 || $packet['kind'] !== 'data' || $packet['id'] !== $offer['id']
             || $packet['sha256'] !== $offer['sha256'] || !self::hex64($packet['key']) || !self::hex64($packet['blob_sha256'])) {
-            throw new TransferError('Ugyldig referanse til den avtalte fila.');
+            throw new TransferError('Request the matching file reference.');
         }
         $blob = $storage->download($packet['object'], $packet['blob_sha256'], $offer['size'] + self::OVERHEAD);
         $bytes = sodium_crypto_secretbox_open(substr($blob, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES),
             substr($blob, 0, SODIUM_CRYPTO_SECRETBOX_NONCEBYTES), hex2bin($packet['key']));
         unset($blob);
         if ($bytes === false) {
-            throw new TransferError('Den krypterte fila kunne ikke godkjennes.');
+            throw new TransferError('The encrypted file cannot be authenticated.');
         }
 
         return Files::saveBytes($offer, $bytes, $directory);

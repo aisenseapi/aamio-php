@@ -45,7 +45,7 @@ echo "files: through the core\n";
     }
     $commands = $row['commands'] ?? [];
     sort($commands);
-    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.5.0' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
+    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.5.1' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
         && $commands === ['inspect', 'offer', 'pack', 'save'] && ($row['mcp_tools'] ?? null) === ['aamio_addon_files_inspect'],
         'the core reads the manifest and lists files without running it', substr($out, 0, 200));
 
@@ -86,14 +86,14 @@ echo "files: through the core\n";
     $runtime->close();
 
     [$code, $out] = $program(['--help']);
-    $check($code === 0 && str_starts_with($out, 'usage: aamio-files [-h] [--home HOME]') && str_contains($out, 'Send én liten fil'), 'the program says how it is used');
+    $check($code === 0 && str_starts_with($out, 'usage: aamio-files [-h] [--home HOME]') && str_contains($out, 'Send one file to a confirmed AAMIO partner'), 'the program says how it is used');
     [$code, , $err] = $program(['send', 'pc']);
     $check($code === 2 && str_contains($err, 'aamio-files send: error: the following arguments are required: file'), 'and refuses a command line it cannot use, with code 2');
     [$code, , $err] = $program(['--home', $root . DIRECTORY_SEPARATOR . 'nowhere', 'send', 'pc', $file]);
-    $check($code === 2 && str_contains($err, 'Velg et eksisterende AAMIO-hjem'), 'and a home that does not exist');
+    $check($code === 2 && str_contains($err, 'Choose an existing AAMIO home'), 'and a home that does not exist');
     putenv('AAMIO_ADDONS');
     Addons::reset();
     [$code, , $err] = $program(['--home', $home, 'send', 'pc', $file]);
-    $check($code === 2 && str_contains($err, 'Aktiver først tillegget i dette hjemmet med aamio addon enable files.'), 'and a home where files is not enabled', trim($err));
+    $check($code === 2 && str_contains($err, 'Enable the add-on in this home first, with aamio addon enable files.'), 'and a home where files is not enabled', trim($err));
     AddonProcess::resetLimits();
 })();

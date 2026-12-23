@@ -42,20 +42,24 @@ vendor/bin/aamio-files receive Ola .
 Ola chooses Kari and a local file:
 
 ```bash
-vendor/bin/aamio-files send Kari maaling.csv
+vendor/bin/aamio-files send Kari measurements.csv
 ```
 
-Kari sees the key, the file and where it will be saved, and types `ja` to take
-it; anything else declines. The file goes as one message after the yes. A file
-of the same name with the same bytes is taken as saved. When another file has
-the name, the offer is declined before anything is sent, and the file there is
-kept. An offer that came before `receive`
-started is passed over and said.
+Kari checks Ola's key, the file and the destination. At
+`Accept and save this file? [y/N]`, type `y`, `yes` or `ja` and press Enter.
+Capitalization and surrounding spaces or tabs do not matter. Enter alone,
+any other answer or closing input before Enter declines the offer.
+Versions before 0.5.1 ask in Norwegian and say `Skriv ja`: answer `ja` there.
+
+The file goes as one message after approval. A file of the same name
+with the same bytes counts as saved. If the contents differ, the receiver
+declines before any file data moves and keeps the existing file.
+The receiver skips and reports offers that arrived before `receive` started.
 
 ### Without a terminal: the owner's rules
 
 ```bash
-vendor/bin/aamio-files receive Ola . --accept-if "name=rapport-*.txt,max-bytes=4096"
+vendor/bin/aamio-files receive Ola . --accept-if "name=report-*.txt,max-bytes=4096"
 vendor/bin/aamio-files receive Ola . --accept-if "sha256=<64 hex characters>"
 ```
 
@@ -85,9 +89,14 @@ vendor/bin/aamio-files send Kari report.pdf --allow-storage
 vendor/bin/aamio-files send Kari report.pdf --big-files-storage off
 ```
 
-Without prior approval the terminal shows the destination and asks for
-`ja`. An unattended receiver needs **both** a matching rule and storage
-approval. Piping a yes into the program does not grant storage access.
+Without prior approval, Ola checks the provider and Kari's key before
+allowing an upload. The upload waits for Kari to accept downloading and
+saving the file via that provider. If Kari already has a verified copy,
+the question asks only whether to send Ola a receipt. No upload or download
+is needed. All these prompts use the same `[y/N]` answers.
+
+An unattended receiver needs **both** a matching rule and storage approval.
+Piping a yes into the program does not grant storage access.
 `--allow-storage` applies to one operation with the selected partner.
 For repeated use set `AAMIO_STORAGE_PARTNER_KEY` to that partner's verified
 full public key in your environment. Unset it to revoke approval for future
@@ -141,7 +150,7 @@ that has already been sent.
 address. `--channel LABEL` before `receive` waits on a channel the home has, as
 one from a poke answer, and `send --reply-to ADDRESS` sends to the partner's
 known address there. `receive` says the address the offer asked answers at on
-the line `Svaradresse:`, so a file can go back with `send --reply-to` at once.
+the line `Reply address:`, so a file can go back with `send --reply-to` at once.
 
 ### Over a local transport
 

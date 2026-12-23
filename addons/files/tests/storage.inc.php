@@ -3,9 +3,11 @@
 declare(strict_types=1);
 
 // Included by format.inc.php. No provider calls leave the machine.
+use Aamio\Files\Addon;
 use Aamio\Files\BigFile;
 use Aamio\Files\Files;
-use Aamio\Files\Invalid;
+use Aamio\Files\Link;
+use Aamio\Files\Refused;
 use Aamio\Files\SharedFolder;
 use Aamio\Files\Storage;
 use Aamio\Files\Transfer;
@@ -52,9 +54,27 @@ echo "files: external storage\n";
             && $throws(fn () => Transfer::check(['allowStorage' => false] + $args))
             && $throws(fn () => Transfer::check(['bigFilesStorage' => 'off'] + $args)), 'a larger rule needs explicit storage approval, and storage');
         $check(array_map(Storage::secondsFor(...), [1, 6, 60, 180, 3600]) === [1, 5, 50, 150, 150], 'one upload or download has five sixths of the timeout, and 150 seconds at most');
-        $said = (new \ReflectionMethod(Transfer::class, 'said'))->getClosure();
-        $check($said(new Invalid('name_in_use', 'Check it.')) === Transfer::REFUSED['name_in_use'] && str_contains($said(new Invalid('file_limit', 'Select.')), '16 MiB')
-            && $said(new TransferError('som det er')) === 'som det er', 'the terminal says a refusal of a large file as it says one of a small file');
+        // Refused before anything of the partner is looked at, so neither the link nor the add-on is asked.
+        $link = (new \ReflectionClass(Link::class))->newInstanceWithoutConstructor();
+        $addon = (new \ReflectionClass(Addon::class))->newInstanceWithoutConstructor();
+        $stops = static function (string $name, int $size) use ($dir, $link, $addon): string {
+            $path = $dir . DIRECTORY_SEPARATOR . $name;
+            $file = fopen($path, 'wb');
+            ftruncate($file, $size);
+            fclose($file);
+            try {
+                Transfer::sendFile($link, $addon, $path, 5, null, 'aisense', true);
+            } catch (Refused $error) {
+                return $error->getMessage();
+            } finally {
+                unlink($path);
+            }
+
+            return '';
+        };
+        $check($stops('a (1).bin', Files::LIMIT + 1) === 'Use a short filename with letters, digits, spaces, dots, dashes or underscores.'
+            && $stops('a.bin', BigFile::LIMIT + 1) === 'Select a regular file of at most 16777216 bytes.',
+            'a large file the add-on does not take stops the send, in the words an agent gets for a small one');
 
         $bad = ['http://example.org', 'https://user:password@example.org', 'https://example.org/dav?x', 'https://example.org/a/../b',
             'https://example.org/dav#fragment', 'https://example.org:70000/', 'file:///tmp', 'https://example.org/%2F'];
@@ -163,7 +183,7 @@ echo "files: external storage\n";
         file_put_contents($path, $changed);
         $wrong = $why($read);
         unlink($path);
-        $check(str_contains($wrong, 'Feil kontrollsum') && str_contains($why($read), 'ikke ferdig synkronisert etter 2 s'),
+        $check(str_contains($wrong, 'has the wrong checksum') && str_contains($why($read), 'was not fully synced after 2 s'),
             'and one that never gets right is refused when the time is out, with the reason');
 
         $server = proc_open([PHP_BINARY, '-n', __DIR__ . DIRECTORY_SEPARATOR . 'store-server.php', $dir], [], $pipes);
@@ -178,10 +198,10 @@ echo "files: external storage\n";
             return new Storage('webdav', null, $seconds);
         };
         $check(preg_match('/\A[0-9a-f]{32}\z/', $at('late', 5)->upload($blob, '')) === 1, 'a store may answer an upload late');
-        $check(str_contains($why(fn () => $at('never', 1)->upload($blob, '')), 'ikke ferdig på 1 s. Hev --timeout i begge ender.')
-            && str_contains($why(fn () => $at('drips', 1)->download(str_repeat('0', 32), str_repeat('0', 64), 4096)), 'ikke ferdig på 1 s.'),
+        $check(str_contains($why(fn () => $at('never', 1)->upload($blob, '')), 'did not finish in 1 s. Raise --timeout at both ends.')
+            && str_contains($why(fn () => $at('drips', 1)->download(str_repeat('0', 32), str_repeat('0', 64), 4096)), 'did not finish in 1 s.'),
             'and one that never ends is given up when the time is out');
-        $check($why(fn () => $at('full', 5)->upload($blob, '')) === 'Lagringstjenesten svarte med HTTP 429.', 'one that refuses is quoted');
+        $check($why(fn () => $at('full', 5)->upload($blob, '')) === 'The storage service answered with HTTP 429.', 'one that refuses is quoted');
         file_put_contents($dir . '/stop', '');
         proc_close($server);
     } finally {

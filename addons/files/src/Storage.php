@@ -33,7 +33,7 @@ final class Storage
         $env = getenv('AAMIO_BIG_FILES_STORAGE');
         $provider = $option ?? ($env === false ? 'aisense' : $env);
         if ($provider !== 'off' && !in_array($provider, self::PROVIDERS, true)) {
-            throw new Usage('Velg aisense, custom, webdav, folder eller off med --big-files-storage.');
+            throw new Usage('Choose aisense, custom, webdav, folder or off with --big-files-storage.');
         }
 
         return $provider;
@@ -51,7 +51,7 @@ final class Storage
     public function __construct(public readonly string $provider, ?string $destination = null, private readonly int $seconds = self::SECONDS)
     {
         if (!in_array($provider, self::PROVIDERS, true)) {
-            throw new Refused('Ekstern fillagring er slått av.');
+            throw new Refused('External storage is off.');
         }
         if ($provider === 'folder') {
             $this->base = SharedFolder::resolve((string) getenv('AAMIO_STORAGE_DIR'));
@@ -59,7 +59,7 @@ final class Storage
                 $base = rtrim($this->base, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
                 $prefix = substr($destination . DIRECTORY_SEPARATOR, 0, strlen($base));
                 if ($prefix === $base || (PHP_OS_FAMILY === 'Windows' && strcasecmp($prefix, $base) === 0)) {
-                    throw new Refused('Velg en privat mottaksmappe utenfor den delte mappen.');
+                    throw new Refused('Choose a private receiving folder outside the shared folder.');
                 }
             }
             $this->authorization = '';
@@ -73,24 +73,24 @@ final class Storage
             || ($parts[1] === 'http' && $parts[2] !== '127.0.0.1')
             || ($parts[3] !== '' && ((int) $parts[3] < 1 || (int) $parts[3] > 65535))
             || array_intersect(['.', '..'], explode('/', $parts[4])) !== []) {
-            throw new Refused('Velg en gyldig HTTPS-adresse i AAMIO_STORAGE_URL.');
+            throw new Refused('Set AAMIO_STORAGE_URL to an HTTPS address without credentials, a query or a fragment.');
         }
         $this->base = rtrim($base, '/');
         $this->authorization = in_array($provider, ['custom', 'webdav'], true) ? (string) getenv('AAMIO_STORAGE_AUTHORIZATION') : '';
         if (preg_match('/[^\x20-\x7e]/', $this->authorization)) {
-            throw new Refused('Ugyldig AAMIO_STORAGE_AUTHORIZATION.');
+            throw new Refused('AAMIO_STORAGE_AUTHORIZATION is not valid.');
         }
     }
 
     public function notice(): string
     {
         if ($this->provider === 'folder') {
-            return 'Delt mappe: ' . $this->base . '. Synkroniseringstjenesten kan se IP-adresse, tidspunkt og størrelsen på den krypterte fila.';
+            return 'Shared folder: ' . $this->base . '. The sync service can see your IP address, the time and the size of the encrypted file.';
         }
 
         $port = parse_url($this->base, PHP_URL_PORT);
-        return 'Ekstern lagring: ' . $this->provider . ' (' . parse_url($this->base, PHP_URL_HOST) . ($port ? ':' . $port : '')
-            . '). Tjenesten ser IP-adresse, tidspunkt og størrelsen på den krypterte fila.';
+        return 'External storage: ' . $this->provider . ' (' . parse_url($this->base, PHP_URL_HOST) . ($port ? ':' . $port : '')
+            . '). The service can see your IP address, the time and the size of the encrypted file.';
     }
 
     private function usesUuid(): bool
@@ -122,7 +122,7 @@ final class Storage
         $metadata = json_decode($answer, true, 12);
         if (!$this->validObject($metadata['storage_id'] ?? null) || ($metadata['sha256_hash'] ?? null) !== $digest
             || ($metadata['bytes'] ?? null) !== strlen($blob)) {
-            throw new TransferError('Lagringstjenesten bekreftet ikke objektet, størrelsen og SHA-256.');
+            throw new TransferError('The storage service did not confirm the upload.');
         }
 
         return $metadata['storage_id'];
@@ -131,12 +131,12 @@ final class Storage
     public function download(mixed $id, string $digest, int $length): string
     {
         if (!$this->validObject($id) || !preg_match('/\A[0-9a-f]{64}\z/', $digest)) {
-            throw new TransferError('Ugyldig objektreferanse.');
+            throw new TransferError('The file reference is not valid.');
         }
         $path = '/' . $id . ($this->usesUuid() ? '/sha256/' . $digest : '');
         $blob = $this->provider === 'folder' ? SharedFolder::read($this->base, $id, $length, $digest, $this->seconds) : $this->request('GET', $path, null, $length);
         if (strlen($blob) !== $length || Files::digest($blob) !== $digest) {
-            throw new TransferError('Det krypterte objektet har feil størrelse eller SHA-256.');
+            throw new TransferError('The encrypted file is incomplete or changed.');
         }
 
         return $blob;
@@ -187,20 +187,20 @@ final class Storage
         $status = $curl ? (int) curl_getinfo($curl, CURLINFO_RESPONSE_CODE) : 0;
         // A store that refuses may answer and hang up before it has taken it all. Its answer says why.
         if ($status !== 0 && !in_array($status, $method === 'GET' ? [200] : [200, 201, 204], true)) {
-            throw new TransferError('Lagringstjenesten svarte med HTTP ' . $status . '.');
+            throw new TransferError('The storage service answered with HTTP ' . $status . '.');
         }
         if (!$done) {
             if (!$curl || curl_errno($curl) !== CURLE_OPERATION_TIMEDOUT) {
-                throw new TransferError('Kunne ikke fullføre forespørselen til lagringstjenesten.');
+                throw new TransferError('Could not complete the request to the storage service.');
             }
             if (curl_getinfo($curl, CURLINFO_CONNECT_TIME) == 0) {
-                throw new TransferError('Fikk ikke kontakt med lagringstjenesten.');
+                throw new TransferError('Could not reach the storage service.');
             }
             if (curl_getinfo($curl, CURLINFO_TOTAL_TIME) < $this->seconds - 0.5) {
-                throw new TransferError('Det har ikke kommet noe fra lagringstjenesten på ' . self::IDLE . ' s.');
+                throw new TransferError('Nothing has come from the storage service for ' . self::IDLE . ' s.');
             }
-            throw new TransferError('Overføringen til eller fra lagringstjenesten ble ikke ferdig på ' . $this->seconds . ' s.'
-                . ($this->seconds < self::SECONDS ? ' Hev --timeout i begge ender.' : ''));
+            throw new TransferError('The transfer to or from the storage service did not finish in ' . $this->seconds . ' s.'
+                . ($this->seconds < self::SECONDS ? ' Raise --timeout at both ends.' : ''));
         }
 
         return $response;

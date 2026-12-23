@@ -17,12 +17,15 @@ require_once dirname(__DIR__) . '/autoload.php';
 
 use Aamio\Codec;
 use Aamio\Files\AcceptRules;
+use Aamio\Files\Addon;
 use Aamio\Files\Files;
 use Aamio\Files\Invalid;
 use Aamio\Files\JsonError;
 use Aamio\Files\Process;
 use Aamio\Files\PyJson;
+use Aamio\Files\Refused;
 use Aamio\Files\Transfer;
+use Aamio\Files\TransferError;
 use Aamio\Files\TransferLog;
 use Aamio\Files\Usage;
 
@@ -46,8 +49,8 @@ echo "files: the format-1 vectors\n";
         $check($wrong === [], $part . ($wrong === [] ? '' : ': ' . implode('; ', array_slice($wrong, 0, 6))));
     };
 
-    $check($vectors['format'] === 1 && $vectors['limit'] === Files::LIMIT && str_starts_with((string) $vectors['edition'], 'aamio-files 0.4.'),
-        'the vectors are format 1, with the limit of 16384 bytes, from aamio-files 0.4 for Python');
+    $check($vectors['format'] === 1 && $vectors['limit'] === Files::LIMIT && preg_match('/\Aaamio-files \d+\.\d+\.\d+ \(Python\)\z/', (string) $vectors['edition']) === 1,
+        "the vectors are format 1, with the limit of 16384 bytes, from the Python edition");
 
     $wrong = [];
     foreach ($vectors['names'] as $case) {
@@ -164,16 +167,16 @@ echo "files: the rules, the log, saving and the command line\n";
 (static function () use ($check): void {
     $manifest = json_decode((string) file_get_contents(dirname(__DIR__) . '/aamio-addon.json'), true);
     $composer = json_decode((string) file_get_contents(dirname(__DIR__) . '/composer.json'), true);
-    $check(($manifest['version'] ?? null) === '0.5.0' && Process::version() === '0.5.0'
+    $check(($manifest['version'] ?? null) === '0.5.1' && Process::version() === '0.5.1'
         && ($manifest['process'] ?? null) === ['python' => 'aamio_files.process', 'php' => 'process.php']
         && array_keys($manifest['commands'] ?? []) === ['offer', 'inspect', 'pack', 'save']
         && array_column($manifest['tools'] ?? [], 'name') === ['aamio_addon_files_inspect'],
-        "the manifest is aamio-files 0.5.0's, with the PHP process beside Python's");
+        "the manifest is aamio-files 0.5.1's, with the PHP process beside Python's");
     $check(($composer['name'] ?? null) === 'aisenseapi/aamio-files' && ($composer['type'] ?? null) === 'aamio-addon'
         && ($composer['extra']['aamio-addon'] ?? null) === ['name' => 'files', 'contract' => 2] && ($composer['require']['aisenseapi/aamio'] ?? null) === '>=0.4.13 <0.5'
         && ($composer['bin'] ?? null) === ['bin/aamio-files'] && ($composer['license'] ?? null) === 'MIT-0',
         'composer.json says the add-on, the core it needs, the program and the licence');
-    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.5.0'],
+    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.5.1'],
         'the probe answers with the name and the version');
 
     $refused = static function (string $text, string $said): bool {
@@ -187,16 +190,16 @@ echo "files: the rules, the log, saving and the command line\n";
     };
     $check(AcceptRules::parseRule('name=rapport-*.txt,max-bytes=4096') === ['name' => 'rapport-*.txt', 'max-bytes' => 4096]
         && AcceptRules::parseRule('sha256=' . str_repeat('AB', 32)) === ['sha256' => str_repeat('ab', 32)]
-        && $refused('max-bytes=10', 'må ha name eller sha256') && $refused('name=*', 'minst ett vanlig tegn') && $refused('name=a/b', 'uten skråstrek')
-        && $refused('name=[a].txt', 'uten skråstrek') && $refused('name=a,name=b', 'er ikke en regel') && $refused('navn=a', 'er ikke en regel')
-        && $refused('name=', 'er ikke en regel') && $refused('name=a,max-bytes=16385', 'fra 0 til 16384') && $refused('name=a,max-bytes=1e3', 'fra 0 til 16384')
-        && $refused('sha256=abc', '64 heksadesimale tegn'),
-        "a rule names the file or its SHA-256, may bound its size, and is refused in the owner's language when it is not one");
+        && $refused('max-bytes=10', 'needs name or sha256') && $refused('name=*', 'at least one ordinary character') && $refused('name=a/b', 'no slashes')
+        && $refused('name=[a].txt', 'no slashes') && $refused('name=a,name=b', 'is not a rule. Write name=...') && $refused('navn=a', 'is not a rule. Write name=...')
+        && $refused('name=', 'is not a rule. Write name=...') && $refused('name=a,max-bytes=16385', 'from 0 to 16384') && $refused('name=a,max-bytes=1e3', 'from 0 to 16384')
+        && $refused('sha256=abc', '64 hexadecimal characters'),
+        "a rule names the file or its SHA-256, may bound its size, and is refused with what to write when it is not one");
     $offer = ['name' => 'Rapport-3.txt', 'size' => 100, 'sha256' => str_repeat('cd', 32)];
-    $check(AcceptRules::decide([AcceptRules::parseRule('name=Rapport-?.txt')], $offer) === [true, 'regel 1 passet']
-        && AcceptRules::decide([AcceptRules::parseRule('name=rapport-?.txt')], $offer) === [false, 'ingen regel passet (regel 1: navnet Rapport-3.txt passer ikke med rapport-?.txt)']
-        && AcceptRules::decide([AcceptRules::parseRule('name=*.txt,max-bytes=10'), AcceptRules::parseRule('sha256=' . str_repeat('cd', 32))], $offer) === [true, 'regel 2 passet']
-        && AcceptRules::decide([AcceptRules::parseRule('name=*.txt,max-bytes=10')], $offer)[1] === 'ingen regel passet (regel 1: 100 byte er mer enn 10)'
+    $check(AcceptRules::decide([AcceptRules::parseRule('name=Rapport-?.txt')], $offer) === [true, 'rule 1 fits']
+        && AcceptRules::decide([AcceptRules::parseRule('name=rapport-?.txt')], $offer) === [false, 'no rule fits (rule 1: the name Rapport-3.txt does not fit rapport-?.txt)']
+        && AcceptRules::decide([AcceptRules::parseRule('name=*.txt,max-bytes=10'), AcceptRules::parseRule('sha256=' . str_repeat('cd', 32))], $offer) === [true, 'rule 2 fits']
+        && AcceptRules::decide([AcceptRules::parseRule('name=*.txt,max-bytes=10')], $offer)[1] === 'no rule fits (rule 1: 100 bytes is more than 10)'
         && AcceptRules::matches('a.b.txt', '*.txt') && !AcceptRules::matches('atxt', 'a.txt') && AcceptRules::matches('a-b', 'a?b'),
         'an offer fits a rule when every condition holds, case and all, and any rule may take it');
 
@@ -267,6 +270,39 @@ echo "files: the rules, the log, saving and the command line\n";
     @unlink($path);
     @rmdir($dir);
 
+    $accepts = (new \ReflectionMethod(Transfer::class, 'accepts'))->getClosure();
+    foreach (['y', 'Y', 'yes', 'YeS', " \tYES\r\n", 'ja', 'JA', " jA\t"] as $answer) {
+        $check($accepts($answer), 'terminal accepts the complete answer ' . json_encode($answer));
+    }
+    foreach (['', " \t\r\n", 'n', 'No', 'nei', 'j', 'ye', 'yesterday', 'yes please', 'ja!', 'yeſ', "y\0", "\0ja", "y\nes", null, true, 1] as $answer) {
+        $check(!$accepts($answer), 'terminal declines ' . json_encode($answer));
+    }
+    foreach ([Transfer::HELP, Transfer::HELP_SEND, Transfer::HELP_RECEIVE] as $help) {
+        $check(str_contains($help, '[y/N]') && str_contains($help, 'y, yes or ja'), 'terminal help lists the explicit answers');
+    }
+
+    // Stands in for the core: the answer it is handed comes back, with the exit code a refusal has.
+    $bin = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'aamio-files-stand-in-' . getmypid() . '-' . bin2hex(random_bytes(3)) . '.php';
+    file_put_contents($bin, "<?php echo end(\$argv); exit(2);\n");
+    $refusal = static function (string $command, array $answer) use ($bin): \Throwable {
+        try {
+            (new Addon(sys_get_temp_dir(), $bin))->call($command, (string) json_encode((object) $answer));
+        } catch (TransferError $error) {
+            return $error;
+        }
+
+        return new \LogicException('not refused');
+    };
+    $check($refusal('offer', ['reason' => 'file_limit', 'fix' => 'A fix.', 'error' => 'An error.'])->getMessage() === 'A fix.'
+        && $refusal('offer', ['reason' => 'something_new', 'fix' => 'A fix the program does not know.'])->getMessage() === 'A fix the program does not know.'
+        && $refusal('offer', ['error' => 'An error.'])->getMessage() === 'An error.'
+        && $refusal('offer', [])->getMessage() === 'The add-on refused the call.',
+        'a refusal of the add-on is said in its own words');
+    $before = static fn (string $command, string $reason): bool => $refusal($command, ['reason' => $reason, 'fix' => 'A fix.']) instanceof Refused;
+    $check($before('offer', 'file_limit') && $before('offer', 'invalid_name') && !$before('pack', 'file_limit') && !$before('offer', 'content_changed'),
+        'and stops the send before any offer only for the file chosen');
+    @unlink($bin);
+
     $args = Transfer::parse(['--home', 'h', '--timeout', '30', 'receive', 'card', 'ut', '--accept-if', 'name=a.txt', '--open-channel', '--ttl', '60']);
     $usage = static function (array $argv, string $said): bool {
         try {
@@ -290,7 +326,7 @@ echo "files: the rules, the log, saving and the command line\n";
     $entry = static fn (array $frame, array $more = []): array => array_merge(['verified' => true, 'encrypted' => true, 'signed' => true, 'from_key' => $key, 'body' => ['data' => ['files' => $frame]]], $more);
     $accept = ['v' => 1, 'kind' => 'accept', 'id' => str_repeat('a', 32), 'sha256' => str_repeat('b', 64)];
     $empty = ['from' => str_repeat('0', 8), 'text' => 'aamio-files data', 'data' => ['files' => ['v' => 1, 'kind' => 'data', 'id' => str_repeat('0', 32), 'sha256' => str_repeat('0', 64), 'base64' => '']], 'seen' => str_repeat('0', 64)];
-    $check(Transfer::spoken(0.4) === 'under ett sekund' && Transfer::spoken(41.9) === 'minst 41 s'
+    $check(Transfer::spoken(0.4) === 'less than one second' && Transfer::spoken(41.9) === 'at least 41 s'
         && Transfer::carriedSize(0) === strlen((string) json_encode($empty)) && Transfer::carriedSize(16384) - Transfer::carriedSize(0) === 4 * intdiv(16384 + 2, 3)
         && Transfer::frameOf($entry($accept), $key, ['accept'], ['id' => $accept['id'], 'sha256' => $accept['sha256']]) === $accept
         && Transfer::frameOf($entry($accept, ['encrypted' => false]), $key, ['accept']) === null

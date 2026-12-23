@@ -85,7 +85,7 @@ final class TransferLog
             if ($this->written === 0) {
                 throw $error;
             }
-            fwrite(STDERR, 'Linjen ' . $event . ' kom ikke i loggen ' . $this->path . ' (' . $error->getMessage() . "). Overføringen fortsetter.\n");
+            fwrite(STDERR, 'The line ' . $event . ' did not reach the log ' . $this->path . ' (' . $error->getMessage() . "). The transfer continues.\n");
 
             return null;
         }
