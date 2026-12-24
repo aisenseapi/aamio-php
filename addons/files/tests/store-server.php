@@ -30,6 +30,8 @@ while (!is_file($folder . '/stop') && microtime(true) < $until) {
     if ($client === false) {
         continue;
     }
+    // The test adds and removes files here between two requests, and PHP 8.1 remembers one that is gone.
+    clearstatcache();
     $text = '';
     while (!str_contains($text, "\r\n\r\n") && !feof($client)) {
         $text .= (string) fread($client, 4096);
