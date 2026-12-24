@@ -18,9 +18,13 @@ final class Storage
      */
     public const SECONDS = 150;
     private const IDLE = 30;
+    /** Deleting is the last a transfer does, after the outcome is told, so a slow store is not waited for longer than this. */
+    private const DELETING = 15;
 
     private readonly string $base;
     private readonly string $authorization;
+    /** By object, the token that deletes it. For this process alone: never sent to the partner, shown or logged. */
+    private array $tokens = [];
 
     /** The time one of them has with --timeout: five sixths, so the partner, who waits all of it, hears how it went. */
     public static function secondsFor(int $timeout): int
@@ -124,8 +128,31 @@ final class Storage
             || ($metadata['bytes'] ?? null) !== strlen($blob)) {
             throw new TransferError('The storage service did not confirm the upload.');
         }
+        $token = $metadata['delete_token'] ?? null;
+        if (is_string($token) && preg_match('/\A[0-9a-f]{64}\z/', $token) === 1) {
+            $this->tokens[$metadata['storage_id']] = $token;
+        }
 
         return $metadata['storage_id'];
+    }
+
+    /** Deletes what this object uploaded, before it expires. False for webdav and folder, where the owner cleans up. */
+    public function delete(string $id): bool
+    {
+        if (!$this->usesUuid()) {
+            return false;
+        }
+        $token = $this->tokens[$id] ?? null;
+        unset($this->tokens[$id]);
+        if ($token === null) {
+            throw new TransferError('The storage service gave no token to delete it with.');
+        }
+        $answer = json_decode($this->request('POST', '/' . $id . '/delete', '', 65536, $token), true, 12);
+        if (!is_array($answer) || ($answer['id'] ?? null) !== $id || ($answer['deleted'] ?? null) !== true) {
+            throw new TransferError('The storage service did not confirm the deletion.');
+        }
+
+        return true;
     }
 
     public function download(mixed $id, string $digest, int $length): string
@@ -143,8 +170,9 @@ final class Storage
     }
 
     /** No redirects or proxies. Never echo a storage URL, credentials, curl errors or a response body. */
-    private function request(string $method, string $path, ?string $body, int $limit): string
+    private function request(string $method, string $path, ?string $body, int $limit, ?string $token = null): string
     {
+        $seconds = $token === null ? $this->seconds : min($this->seconds, self::DELETING);
         $curl = curl_init($this->base . $path);
         $response = '';
         $headers = ['Accept-Encoding: identity', 'Expect:'];
@@ -152,7 +180,11 @@ final class Storage
             $headers[] = 'Content-Type: application/octet-stream';
             $headers[] = 'If-None-Match: *';
         }
-        if ($this->authorization !== '') {
+        if ($token !== null) {
+            $headers[] = 'Authorization: Bearer ' . $token;
+            // Nothing is sent but the headers, and curl would call that a form.
+            $headers[] = 'Content-Type:';
+        } elseif ($this->authorization !== '') {
             $headers[] = 'Authorization: ' . $this->authorization;
         }
         $options = [
@@ -160,7 +192,7 @@ final class Storage
             CURLOPT_FOLLOWLOCATION => false,
             CURLOPT_PROXY => '',
             CURLOPT_CONNECTTIMEOUT => 15,
-            CURLOPT_TIMEOUT => $this->seconds,
+            CURLOPT_TIMEOUT => $seconds,
             // Not for an upload: curl counts what the system has taken, and on a slow line much of that is still on its way.
             CURLOPT_LOW_SPEED_LIMIT => $body === null ? 1 : 0,
             CURLOPT_LOW_SPEED_TIME => $body === null ? self::IDLE : 0,
@@ -178,7 +210,7 @@ final class Storage
         }
         if ($body !== null) {
             // AiSense accepts binary data as a multipart file. Never expose the original name.
-            $options[CURLOPT_POSTFIELDS] = $method === 'POST'
+            $options[CURLOPT_POSTFIELDS] = $method === 'POST' && $body !== ''
                 ? ['file' => new \CURLStringFile($body, 'blob.bin', 'application/octet-stream')]
                 : $body;
         }
@@ -192,6 +224,9 @@ final class Storage
         if (!$done) {
             if (!$curl || curl_errno($curl) !== CURLE_OPERATION_TIMEDOUT) {
                 throw new TransferError('Could not complete the request to the storage service.');
+            }
+            if ($token !== null) {
+                throw new TransferError('The storage service did not answer in ' . $seconds . ' s.');
             }
             if (curl_getinfo($curl, CURLINFO_CONNECT_TIME) == 0) {
                 throw new TransferError('Could not reach the storage service.');

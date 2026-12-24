@@ -293,10 +293,37 @@ final class Transfer
         self::unconfirmed($link, [], $timeout);
         if ($result['kind'] === 'failed') {
             $log->event('failed_by_peer');
+            self::discard($storage, $packet, $log);
             throw new TransferError('The receiver could not save and check the file.');
         }
+        self::confirmed($link, $offer, $log);
+        self::discard($storage, $packet, $log);
 
-        return self::confirmed($link, $offer, $log);
+        return true;
+    }
+
+    /**
+     * The partner has answered, and fetches the encrypted file no more: it is deleted where it was uploaded. Without an
+     * answer it is left until it expires, since the partner may still be fetching it. How this goes changes nothing that
+     * was decided before it.
+     */
+    private static function discard(?Storage $storage, array $packet, TransferLog $log): void
+    {
+        if ($storage === null) {
+            return;
+        }
+        try {
+            if (!$storage->delete($packet['object'])) {
+                return;
+            }
+        } catch (TransferError $error) {
+            $log->event('object_left', null, ['detail' => $error->getMessage()]);
+            self::warn('The encrypted file is not deleted from the storage service. ' . $error->getMessage() . ' It stays there until it expires.');
+
+            return;
+        }
+        $log->event('object_deleted');
+        self::say('The encrypted file is deleted from the storage service.');
     }
 
     private static function confirmed(Link|CarriedLink $link, array $offer, TransferLog $log): bool

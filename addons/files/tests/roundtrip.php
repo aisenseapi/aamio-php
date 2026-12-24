@@ -73,17 +73,32 @@ if (broken) {
 const objects = new Map();
 const sha = data => createHash("sha256").update(data).digest("hex");
 const uuid = "abbc1234-fabc-47bd-abcd-001122334455";
+// The token each upload gives for its deletion, and the requests of a store. /custom takes the deletion, /changed gives
+// other bytes than it was given, /refuses does not delete, /hangs does not answer the deletion, and /silent not the fetch.
+const deleting = "d".repeat(64);
+const uuidStores = ["custom", "changed", "refuses", "hangs", "silent"];
+const seen = [];
 function storage(req, res, body) {
   const [, provider, id] = req.url.split("/");
   const error = () => { res.writeHead(400); res.end(); };
+  seen.push([req.method, req.url]);
+  writeFileSync(out + ".seen", JSON.stringify(seen));
+  if (uuidStores.includes(provider) && req.method === "POST" && req.url === `/${provider}/${uuid}/delete`) {
+    if (req.headers.authorization !== "Bearer " + deleting || req.headers["content-length"] !== "0") return error();
+    if (provider === "hangs") return undefined;
+    if (provider === "refuses") return error();
+    objects.delete(uuid);
+    return res.end(JSON.stringify({ ok: true, id: uuid, deleted: true }));
+  }
   if (req.headers.authorization !== "Bearer local-test") return error();
   if (req.method === "GET") {
     const stored = objects.get(id);
-    if (!stored || (provider === "custom" && req.url !== "/custom/" + uuid + "/sha256/" + sha(stored))) return error();
-    return res.end(stored);
+    if (!stored || (uuidStores.includes(provider) && req.url !== `/${provider}/${uuid}/sha256/${sha(stored)}`)) return error();
+    if (provider === "silent") return undefined;
+    return res.end(provider === "changed" ? Buffer.alloc(stored.length) : stored);
   }
   if (body.includes("private-content")) return error();
-  if (provider === "custom" && req.method === "POST" && req.url === "/custom/max_downloads/3") {
+  if (uuidStores.includes(provider) && req.method === "POST" && req.url === `/${provider}/max_downloads/3`) {
     const boundary = /^multipart\/form-data; boundary=([-a-zA-Z0-9]+)$/.exec(req.headers["content-type"])?.[1];
     if (!boundary) return error();
     const start = Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="blob.bin"\r\nContent-Type: application/octet-stream\r\n\r\n');
@@ -92,7 +107,8 @@ function storage(req, res, body) {
     body = body.subarray(start.length, -end.length);
     if (body.length !== 65536 + 40) return error();
     objects.set(uuid, body);
-    return res.end(JSON.stringify({ storage_id: uuid, sha256_hash: sha(body), bytes: body.length }));
+    return res.end(JSON.stringify({ storage_id: uuid, sha256_hash: sha(body), bytes: body.length, delete_token: deleting,
+      delete_url: "https://invalid.example/elsewhere" }));
   }
   if (provider !== "webdav" || body.length !== 65536 + 40 || req.headers["content-type"] !== "application/octet-stream") return error();
   if (req.method !== "PUT" || req.headers["if-none-match"] !== "*" || !/^[a-f0-9]{32}$/.test(id) || objects.has(id)) return error();
@@ -105,7 +121,7 @@ function listen(origin) {
     try {
       const parts = [];
       for await (const part of request) parts.push(part);
-      if (/^\/(custom|webdav)\//.test(request.url)) return storage(request, response, Buffer.concat(parts));
+      if (/^\/(custom|changed|refuses|hangs|silent|webdav)\//.test(request.url)) return storage(request, response, Buffer.concat(parts));
       const init = { method: request.method, headers: { ...request.headers } };
       if (request.method !== "GET" && request.method !== "HEAD") init.body = Buffer.concat(parts).toString("utf8");
       const answer = await fake.fetch(origin + request.url, init);
@@ -321,7 +337,7 @@ $world = static function (string $label, array $kinds, bool $lan, bool $broken =
         ($homes['card']['call'])('transport', 'bind', 'pc', 'lan');
     }
 
-    return ['dir' => $dir, 'homes' => $homes, 'fake' => $fake];
+    return ['dir' => $dir, 'homes' => $homes, 'fake' => $fake, 'seen' => $ready . '.seen'];
 };
 
 /** card sends a file to pc. null selects a rule, a string supplies the exact input, '' closes stdin without a line. */
@@ -340,9 +356,10 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
         file_put_contents($source, 'private-content' . random_bytes(65536 - 15));
         $shared = $dir . DIRECTORY_SEPARATOR . 'shared';
         mkdir($shared, 0700);
-        $provider = in_array($storage, ['decline', 'pipe', 'off', 'again', 'taken'], true) ? 'custom' : $storage;
+        $provider = in_array($storage, ['folder', 'webdav'], true) ? $storage : 'custom';
         $params = [
-            'AAMIO_BIG_FILES_STORAGE' => $provider, 'AAMIO_STORAGE_URL' => $card['env']['AAMIO_HOST'] . '/' . $provider,
+            'AAMIO_BIG_FILES_STORAGE' => $provider,
+            'AAMIO_STORAGE_URL' => $card['env']['AAMIO_HOST'] . '/' . (in_array($storage, ['changed', 'refuses', 'hangs', 'silent'], true) ? $storage : $provider),
             'AAMIO_STORAGE_AUTHORIZATION' => 'Bearer local-test', 'AAMIO_STORAGE_DIR' => $shared,
         ];
         $card['env'] = $params + $card['env'];
@@ -369,6 +386,14 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
     $send = $start(array_merge($card['program'], ['send', 'pc', $source], $sendOptions), $card['env'], basename($dir) . '-send');
     fclose($send['stdin']);
     $send['stdin'] = null;
+    if ($storage === 'silent') {
+        // The receiver is gone in the middle of its download, so the sender never hears how it went.
+        $until = microtime(true) + 30;
+        while (!str_contains((string) @file_get_contents($w['seen']), '"GET"') && microtime(true) < $until) {
+            usleep(100000);
+        }
+        proc_terminate($receive['process']);
+    }
     if ($consent !== null) {
         if (!$lineWith($receive, 'Accept and save this file? [y/N]', 30.0)) {
             throw new \RuntimeException('Missing terminal question for ' . $label);
@@ -387,8 +412,16 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
     $saved = $folder . DIRECTORY_SEPARATOR . basename($source);
 
     $archive = (string) @file_get_contents($card['home'] . '/archive/sent.jsonl');
+    $told = $sentOut . $sentErr . $takenOut . $takenErr;
+    foreach ([$card['home'], $pc['home']] as $home) {
+        foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($home, \FilesystemIterator::SKIP_DOTS)) as $file) {
+            $told .= $file->isFile() ? (string) @file_get_contents($file->getPathname()) : '';
+        }
+    }
+
     return ['waiting' => $waiting, 'from' => [$sentCode, $sentOut, $sentErr], 'to' => [$takenCode, $takenOut, $takenErr],
-        'archivedReference' => str_contains($archive, 'blob_sha256'),
+        'archivedReference' => str_contains($archive, 'blob_sha256'), 'tokenTold' => str_contains($told, str_repeat('d', 64)),
+        'store' => array_map(static fn (array $row): string => $row[0] . (str_ends_with($row[1], '/delete') ? ' delete' : ''), json_decode((string) @file_get_contents($w['seen']), true) ?? []),
         'same' => is_file($saved) && file_get_contents($saved) === file_get_contents($source), 'folder' => $folder];
 };
 $said = static fn (array $result): string => "send: " . $result['from'][0] . "\n" . $result['from'][1] . $result['from'][2] . "receive: " . $result['to'][0] . "\n" . $result['to'][1] . $result['to'][2];
@@ -458,7 +491,31 @@ foreach (array_merge([['php', 'php']], $pairs) as [$from, $to]) {
 }
 
 echo "files: external storage over loopback and a shared folder\n";
-foreach (['custom', 'folder', 'webdav', 'again', 'taken', 'decline', 'pipe', 'off'] as $name) {
+$deleted = "The encrypted file is deleted from the storage service.\n";
+foreach (array_merge([['php', 'php']], $pairs) as [$from, $to]) {
+    foreach (['custom', 'changed', 'refuses', 'hangs', 'silent'] as $name) {
+        // The deletion is the sender's own, so every sender is tried with it, and one of them with each way it may go.
+        if (!$wanted('deletion-' . $name . '-' . $from . '-' . $to) || ($name !== 'custom' && $from . $to !== 'phpphp')) {
+            continue;
+        }
+        $result = $transfer('deletion ' . $name . ' ' . $from . ' ' . $to, $from, $to, false, null, $name);
+        [$code, $out, $err] = $result['from'];
+        $left = static fn (string $why): bool => str_contains(str_replace("\r\n", "\n", $err), 'The encrypted file is not deleted from the storage service. ' . $why . " It stays there until it expires.\n");
+        $out = str_replace("\r\n", "\n", $out);
+        $received = preg_match('/\nReceived by pc: [^\n]*\n(.*)\z/su', $out, $after) === 1 ? $after[1] : null;
+        $check(!$result['tokenTold'] && match ($name) {
+            'custom' => $code === 0 && $result['to'][0] === 0 && $result['same'] && $received === $deleted && $result['store'] === ['POST', 'GET', 'POST delete'],
+            'changed' => $code === 1 && $result['to'][0] === 1 && !$result['same'] && $received === null && str_ends_with($out, "\n" . $deleted)
+                && str_contains($err, 'The receiver could not save and check the file.') && $result['store'] === ['POST', 'GET', 'POST delete'],
+            'refuses' => $code === 0 && $result['same'] && $received === '' && $left('The storage service answered with HTTP 400.'),
+            'hangs' => $code === 0 && $result['same'] && $received === '' && $left('The storage service did not answer in 15 s.'),
+            'silent' => $code === 1 && $received === null && str_contains($err, 'Saving is not confirmed.') && !str_contains($out . $err, 'The encrypted file') && $result['store'] === ['POST', 'GET'],
+        }, 'a large file from ' . $named[$from] . ' to ' . $named[$to] . ': ' . ['custom' => 'the sender deletes the encrypted file when it is received', 'changed' => 'and when the receiver could not check it',
+            'refuses' => 'a store that refuses to delete it is quoted, and the send is still done', 'hangs' => 'and one that does not answer is waited for 15 seconds',
+            'silent' => 'it is left when the receiver is gone without a word'][$name], $said($result) . json_encode($result['store']));
+    }
+}
+foreach (['folder', 'webdav', 'again', 'taken', 'decline', 'pipe', 'off'] as $name) {
     if (!$wanted('storage-' . $name)) {
         continue;
     }
@@ -474,7 +531,8 @@ foreach (['custom', 'folder', 'webdav', 'again', 'taken', 'decline', 'pipe', 'of
             && str_contains($result['from'][1], 'The receiver declined'),
             'no external transfer with ' . ['decline' => 'approval for another key', 'pipe' => 'a piped yes', 'off' => 'storage off'][$name], $said($result));
     } else {
-        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && !$result['archivedReference'] && str_contains($result['from'][1], 'Received by pc'),
+        $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same'] && !$result['archivedReference'] && str_contains($result['from'][1], 'Received by pc')
+            && !str_contains($result['from'][1] . $result['from'][2], 'The encrypted file'),
             $name . ' transfers encrypted bytes, confirms saving and keeps the reference out of the sent archive', $said($result));
     }
 }

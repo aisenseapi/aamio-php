@@ -138,7 +138,7 @@ echo "files: external storage\n";
         $here = BigFile::already($offer, realpath($dir));
         $taken = [Files::occupied($offer, realpath($dir))];
         $others = [];
-        foreach (['x' . substr($bytes, 1), $bytes . 'x', substr($bytes, 1), ''] as $content) {
+        foreach ([chr(ord($bytes[0]) ^ 1) . substr($bytes, 1), $bytes . 'x', substr($bytes, 1), ''] as $content) {
             file_put_contents($src, $content);
             $others[] = BigFile::already($offer, realpath($dir));
             $taken[] = Files::occupied($offer, realpath($dir));
@@ -202,6 +202,86 @@ echo "files: external storage\n";
             && str_contains($why(fn () => $at('drips', 1)->download(str_repeat('0', 32), str_repeat('0', 64), 4096)), 'did not finish in 1 s.'),
             'and one that never ends is given up when the time is out');
         $check($why(fn () => $at('full', 5)->upload($blob, '')) === 'The storage service answered with HTTP 429.', 'one that refuses is quoted');
+
+        // What the sender uploaded it can delete, with the token the answer to the upload gave.
+        $api = 'http://127.0.0.1:' . $port . '/api';
+        $own = 'Basic b3duZXI6cGFzcw==';
+        $open = static function (string $provider, int $seconds = 30) use ($api, $own): Storage {
+            putenv('AAMIO_STORAGE_URL=' . $api);
+            putenv('AAMIO_STORAGE_AUTHORIZATION=' . $own);
+            if ($provider !== 'aisense') {
+                return new Storage($provider, null, $seconds);
+            }
+            // Its address is fixed in the program, so this one is given another from inside.
+            $storage = (new \ReflectionClass(Storage::class))->newInstanceWithoutConstructor();
+            \Closure::bind(function () use ($api, $seconds): void {
+                $this->provider = 'aisense';
+                $this->base = $api;
+                $this->authorization = '';
+                $this->seconds = $seconds;
+            }, $storage, Storage::class)();
+
+            return $storage;
+        };
+        $seen = static function () use ($dir): array {
+            $rows = array_map(static fn (string $line): array => json_decode($line, true), @file($dir . '/seen') ?: []);
+            @unlink($dir . '/seen');
+
+            return $rows;
+        };
+        $digest = Files::digest($blob);
+        foreach (['aisense' => null, 'custom' => $own] as $provider => $header) {
+            $storage = $open($provider);
+            $id = $storage->upload($blob, $digest);
+            $there = $storage->download($id, $digest, strlen($blob)) === $blob;
+            $done = $storage->delete($id);
+            $gone = $why(fn () => $storage->download($id, $digest, strlen($blob)));
+            $rows = $seen();
+            $token = $rows[0]['token'] ?? '';
+            $ok = $there && $done === true && $gone === 'The storage service answered with HTTP 404.'
+                && array_column($rows, 'authorization') === [$header, $header, 'Bearer ' . $token, $header]
+                && [$rows[2]['method'], $rows[2]['id'], $rows[2]['action'], $rows[2]['length'], $rows[2]['typed'], $rows[2]['left']] === ['POST', $id, 'delete', 0, false, 0];
+            $check($ok, 'an object in ' . $provider . ' is deleted with its own token, which takes the place of the owner\'s authorization there and nowhere else'
+                . ($ok ? '' : ': ' . json_encode($rows)));
+            $check($why(fn () => $storage->delete($id)) === 'The storage service gave no token to delete it with.' && $seen() === [], 'and the token is used once');
+        }
+        putenv('AAMIO_STORAGE_DIR=' . $dir);
+        $check($open('webdav')->delete(str_repeat('0', 32)) === false && $open('folder')->delete(str_repeat('0', 32)) === false && $seen() === [],
+            'a WebDAV store and a shared folder are the owner\'s to clean up');
+        $says = static fn (string $body, int $status = 200): string => "HTTP/1.1 $status Status\r\nLocation: /api/x/delete\r\nContent-Length: " . strlen(str_replace('NAME', str_repeat('0', 36), $body)) . "\r\n\r\n" . $body;
+        $unconfirmed = 'The storage service did not confirm the deletion.';
+        $wrong = [];
+        foreach ([[$says('{"error":"no"}', 403), 'The storage service answered with HTTP 403.'], [$says('', 500), 'The storage service answered with HTTP 500.'],
+            [$says('', 302), 'The storage service answered with HTTP 302.'], [$says('<html>Welcome</html>'), $unconfirmed],
+            ["HTTP/1.1 204 No Content\r\n\r\n", $unconfirmed], [$says('[true]'), $unconfirmed], [$says('null'), $unconfirmed],
+            [$says('{"ok":true,"id":"NAME","deleted":false}'), $unconfirmed], [$says('{"ok":true,"deleted":true}'), $unconfirmed],
+            [$says('{"ok":true,"id":"x","deleted":true}'), $unconfirmed], [$says('{"ok":true,"id":"NAME","deleted":1}'), $unconfirmed],
+            ['', 'Could not complete the request to the storage service.'], ['late', 'The storage service did not answer in 2 s.'],
+            [$says('{"ok":true,"id":"NAME","deleted":true}'), '']] as [$answer, $expected]) {
+            $storage = $open('custom', $answer === 'late' ? 2 : 30);
+            $id = $storage->upload($blob, $digest);
+            file_put_contents($dir . '/answer', $answer);
+            $said = $why(fn () => $storage->delete($id));
+            unlink($dir . '/answer');
+            if ($said !== $expected) {
+                $wrong[] = $said . ' in place of ' . $expected . ' for ' . $answer;
+            }
+        }
+        $check($wrong === [], 'a deletion the store does not confirm is not taken for one, and the reason is given' . ($wrong === [] ? '' : ': ' . implode('; ', $wrong)));
+        $seen();
+        $good = str_repeat('ab', 32);
+        $wrong = [];
+        foreach ([[], ['delete_token' => null], ['delete_token' => ''], ['delete_token' => substr($good, 1)], ['delete_token' => $good . '0'], ['delete_token' => strtoupper($good)],
+            ['delete_token' => str_repeat('g', 64)], ['delete_token' => $good . "\n"], ['delete_token' => $good . "\r\nX-Other: 1"], ['delete_token' => 5], ['delete_token' => [$good]]] as $given) {
+            file_put_contents($dir . '/given', json_encode((object) $given));
+            $storage = $open('custom');
+            $id = $storage->upload($blob, $digest);
+            if ($why(fn () => $storage->delete($id)) !== 'The storage service gave no token to delete it with.' || count($seen()) !== 1) {
+                $wrong[] = json_encode($given);
+            }
+        }
+        unlink($dir . '/given');
+        $check($wrong === [], 'only a token as the store makes them is sent' . ($wrong === [] ? '' : ': ' . implode('; ', $wrong)));
         file_put_contents($dir . '/stop', '');
         proc_close($server);
     } finally {

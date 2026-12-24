@@ -108,8 +108,8 @@ Set `AAMIO_BIG_FILES_STORAGE` on each machine or override it on `send` or
 
 | Value | How to configure it |
 |---|---|
-| `aisense` (default) | [AiSense Storage](https://www.aisense.no/free-public-api-storage-api-endpoint) needs no account. Objects expire after 24 hours or three downloads. Service quotas apply. |
-| `custom` | Set `AAMIO_STORAGE_URL` to a compatible API base. Files posts a multipart file to `/max_downloads/3`, checks `storage_id`, `bytes` and `sha256_hash`, then fetches `/{uuid}/sha256/{digest}`. |
+| `aisense` (default) | [AiSense Storage](https://www.aisense.no/free-public-api-storage-api-endpoint) needs no account. Objects expire after 24 hours or three downloads, and the sender [deletes them](#the-encrypted-copy-is-deleted) before that, when the partner has answered. Service quotas apply. |
+| `custom` | Set `AAMIO_STORAGE_URL` to a compatible API base. Files posts a multipart file to `/max_downloads/3`, checks `storage_id`, `bytes` and `sha256_hash`, fetches `/{uuid}/sha256/{digest}`, and posts to `/{uuid}/delete` to delete. |
 | `webdav` | Set `AAMIO_STORAGE_URL` to an existing collection that supports conditional PUT and GET for new object names. |
 | `folder` | Point `AAMIO_STORAGE_DIR` to the absolute path of an existing shared folder on each computer, for example one synced by Dropbox or Google Drive. Use a dedicated folder separate from your download destination. The receiver waits for the whole object, for as long as a download may take. |
 | `off` | Refuse external transfers even with an approval. Direct transfers still work. |
@@ -138,9 +138,36 @@ does not confirm delivery. When the receipt did not come in time, run the
 same two commands again: a receiver that has the file from before, with the
 same name, size and SHA-256, confirms it at once, and nothing is uploaded.
 Protect both local aamio homes and archives.
-Clean up shared-folder and WebDAV objects yourself, including any left
-after interrupted transfers. Revocation cannot recall an object or a key
-that has already been sent.
+Revocation cannot recall an object or a key that has already been sent.
+
+### The encrypted copy is deleted
+
+With `aisense` and `custom` the sender deletes the encrypted copy as soon as the
+partner has answered that the file is saved, or that it could not be. The
+receiver has no part in it, so any version can be at that end. The terminal and
+the log say how it went:
+
+```text
+Received by Kari: measurements.csv  SHA-256 2f05…
+The encrypted file is deleted from the storage service.
+```
+
+The service gives the sender a `delete_token` with the upload. It stays in the
+program that sent the file and goes back to that service alone: never to the
+partner, the terminal, the log or the aamio home. With `custom` it takes the
+place of `AAMIO_STORAGE_AUTHORIZATION` in that one request. The program asks
+once and waits for 15 seconds at most.
+
+The copy stays until it expires, after 24 hours in AiSense Storage, when
+
+- no answer comes, or you stop the command before one has. The partner may still
+  be fetching the file,
+- the service gives no `delete_token`, refuses or does not answer. The terminal
+  says which, on standard error, and the log has the event `object_left` with
+  the reason. The transfer and its exit code are the same as without it.
+
+Clean up shared-folder and WebDAV objects yourself, including any left after
+interrupted transfers. The program deletes nothing there.
 
 ### A channel of its own, or one from a poke
 

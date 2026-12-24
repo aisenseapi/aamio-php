@@ -19,10 +19,15 @@ use Aamio\Http;
 use Aamio\Keys;
 use Aamio\McpServer;
 use Aamio\Runtime;
+use Aamio\Files\Addon;
+use Aamio\Files\BigFile;
 use Aamio\Files\ChannelGone;
 use Aamio\Files\Files;
 use Aamio\Files\Link;
+use Aamio\Files\Storage;
+use Aamio\Files\Transfer;
 use Aamio\Files\TransferError;
+use Aamio\Files\TransferLog;
 
 echo "files: through the core\n";
 
@@ -50,7 +55,7 @@ echo "files: through the core\n";
     }
     $commands = $row['commands'] ?? [];
     sort($commands);
-    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.5.1' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
+    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.5.2' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
         && $commands === ['inspect', 'offer', 'pack', 'save'] && ($row['mcp_tools'] ?? null) === ['aamio_addon_files_inspect'],
         'the core reads the manifest and lists files without running it', substr($out, 0, 200));
 
@@ -154,5 +159,139 @@ echo "files: through the core\n";
     } finally {
         Http::$override = $service;
         $runtime->close();
+    }
+
+    // Whole sends of a large file, with the partner's side answering in this process as soon as a message has come to it.
+    $told = new class () extends \php_user_filter {
+        public static array $told = [];
+
+        public function filter($in, $out, &$consumed, bool $closing): int
+        {
+            while ($bucket = stream_bucket_make_writeable($in)) {
+                self::$told[$this->params] = (self::$told[$this->params] ?? '') . $bucket->data;
+                $consumed += $bucket->datalen;
+            }
+
+            return PSFS_FEED_ME;
+        }
+    };
+    stream_filter_register('aamio-files.told', $told::class);
+    $store = $root . DIRECTORY_SEPARATOR . 'files-store';
+    $shared = $root . DIRECTORY_SEPARATOR . 'files-shared';
+    mkdir($store);
+    mkdir($shared);
+    $source = $folder . DIRECTORY_SEPARATOR . 'large.bin';
+    $bytes = random_bytes(Files::LIMIT + 1);
+    file_put_contents($source, $bytes);
+    $server = proc_open([PHP_BINARY, '-n', __DIR__ . DIRECTORY_SEPARATOR . 'store-server.php', $store], [], $pipes);
+    for ($i = 0; $i < 100 && !is_file($store . '/port'); $i++) {
+        usleep(50000);
+    }
+    $names = ['AAMIO_STORAGE_URL', 'AAMIO_STORAGE_AUTHORIZATION', 'AAMIO_STORAGE_DIR'];
+    $before = array_map(getenv(...), array_combine($names, $names));
+    putenv('AAMIO_STORAGE_AUTHORIZATION');
+    putenv('AAMIO_STORAGE_DIR=' . $shared);
+    $homes = $runtimes = [];
+    foreach (['ola', 'kari'] as $name) {
+        $homes[$name] = $root . DIRECTORY_SEPARATOR . 'files-' . $name;
+        $runtimes[$name] = new Runtime($homes[$name], 'https://fake.test', null, true, $quiet);
+    }
+    $runtimes['ola']->partnerAdd('kari', $runtimes['kari']->keys->public);
+    $runtimes['kari']->partnerAdd('ola', $runtimes['ola']->keys->public);
+    $inbox = $runtimes['kari']->ensureInbox();
+    $runtimes['kari']->publishPresence(true);
+    // Not .jsonl: the core's own checks take one outside an archive for a message that ended up in the wrong place.
+    $logPath = $folder . DIRECTORY_SEPARATOR . 'sent.log';
+
+    /** [what sendFile returned or threw, what it said, the events, the store's requests, the data packet] */
+    $send = static function (string $decision, ?string $last, string $provider = 'custom', string $at = 'api', int $timeout = 60) use ($service, $runtimes, $inbox, $source, $bytes, $store, $logPath, $told, $quiet): array {
+        putenv('AAMIO_STORAGE_URL=http://127.0.0.1:' . file_get_contents($store . '/port') . '/' . $at);
+        $partner = new Link($runtimes['kari'], 'ola', $inbox, 5);
+        $offer = $packet = null;
+        Http::$override = static function (string $method, string $url, ...$more) use ($service, $partner, $inbox, $decision, $last, $provider, $at, $bytes, &$offer, &$packet): array {
+            $answer = $service($method, $url, ...$more);
+            if ($method !== 'POST' || !str_ends_with($url, '/' . $inbox->w)) {
+                return $answer;
+            }
+            if ($offer === null) {
+                $offer = $partner->wait(['offer'], 5.0);
+                $partner->send(Transfer::response($decision, $offer));
+            } else {
+                $packet = $partner->wait(['data'], 5.0, $offer);
+                if ($at !== 'dav' && (new Storage($provider))->download($packet['object'], $packet['blob_sha256'], strlen($bytes) + 40) === '') {
+                    throw new \RuntimeException('nothing was fetched');
+                }
+                if ($last !== null) {
+                    $partner->send(Transfer::response($last, $offer));
+                }
+            }
+
+            return $answer;
+        };
+        @unlink($store . '/seen');
+        @unlink($logPath);
+        $told::$told = ['out' => '', 'err' => ''];
+        $filters = [stream_filter_append(STDOUT, 'aamio-files.told', STREAM_FILTER_WRITE, 'out'), stream_filter_append(STDERR, 'aamio-files.told', STREAM_FILTER_WRITE, 'err')];
+        try {
+            $ended = Transfer::sendFile(new Link($runtimes['ola'], 'kari', $runtimes['ola']->ensureInbox(), $timeout), (new \ReflectionClass(Addon::class))->newInstanceWithoutConstructor(),
+                $source, $timeout, new TransferLog($logPath, 'send', 'kari', $partner->key), $provider, true);
+        } catch (TransferError $error) {
+            $ended = $error->getMessage();
+        } finally {
+            array_map(stream_filter_remove(...), $filters);
+            Http::$override = $service;
+        }
+        $rows = static fn (string $path): array => array_map(static fn (string $line): array => json_decode($line, true), @file($path) ?: []);
+
+        return ['ended' => $ended, 'out' => $told::$told['out'], 'err' => $told::$told['err'], 'log' => $rows($logPath), 'seen' => $rows($store . '/seen'), 'packet' => $packet];
+    };
+    $events = static fn (array $sent): array => array_slice(array_column($sent['log'], 'event'), -2);
+    $asked = static fn (array $sent): array => array_map(static fn (array $row): string => $row['method'] . ' ' . $row['action'], $sent['seen']);
+    // The token is for the sender's process and the store. Nothing else gets it, not even the sender's own home.
+    $leaks = static function (array $sent) use ($homes, $logPath): array {
+        $token = array_values(array_filter(array_column($sent['seen'], 'token')))[0] ?? null;
+        $places = ['out' => $sent['out'], 'err' => $sent['err'], 'packet' => json_encode($sent['packet']), 'log' => (string) @file_get_contents($logPath)];
+        foreach ($homes as $home) {
+            foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($home, \FilesystemIterator::SKIP_DOTS)) as $file) {
+                $places[$file->getPathname()] = (string) @file_get_contents($file->getPathname());
+            }
+        }
+
+        return $token === null ? ['no token was given'] : array_keys(array_filter($places, static fn (string $text): bool => str_contains($text, $token)));
+    };
+    $deleted = "The encrypted file is deleted from the storage service.\n";
+    $holds = static fn (bool $ok, string $label, array $detail) => $check($ok, $label, $ok ? '' : (string) json_encode($detail));
+    try {
+        $sent = $send('accept', 'saved');
+        $holds($sent['ended'] === true && preg_match('/\nReceived by kari: large\.bin  SHA-256 [0-9a-f]{64}\n' . $deleted . '\z/', $sent['out']) === 1 && $sent['err'] === ''
+            && $events($sent) === ['saved_receipt', 'object_deleted'] && $asked($sent) === ['POST 3', 'GET sha256', 'POST delete'] && $sent['seen'][2]['left'] === 0,
+            'the sender deletes the encrypted file when the partner has saved it', $sent);
+        $holds($leaks($sent) === [], 'and the token it does it with is told to nobody', $leaks($sent));
+        $sent = $send('accept', 'failed');
+        $holds($sent['ended'] === 'The receiver could not save and check the file.' && str_ends_with($sent['out'], "\n" . $deleted) && $events($sent) === ['failed_by_peer', 'object_deleted']
+            && $sent['seen'][2]['left'] === 0 && $leaks($sent) === [], 'and when the partner could not', $sent);
+        $sent = $send('accept', null, 'custom', 'api', 3);
+        $holds(str_starts_with((string) $sent['ended'], 'The file content was sent. Saving is not confirmed. Timed out waiting for saved/failed.') && !str_contains($sent['out'] . $sent['err'], 'The encrypted file')
+            && $asked($sent) === ['POST 3', 'GET sha256'] && end($sent['log'])['event'] === 'data_sent', 'without an answer it is left, since the partner may still be fetching it', $sent);
+        $sent = [$send('decline', null), $send('saved', null)];
+        $holds(array_column($sent, 'ended') === [false, true] && array_column($sent, 'seen') === [[], []] && !str_contains($sent[0]['out'] . $sent[1]['out'], 'The encrypted file'),
+            'a decline and a file that was there from before ask nothing of the store', $sent);
+        $sent = [$send('accept', 'saved', 'folder'), $send('accept', 'saved', 'webdav', 'dav')];
+        $holds(array_column($sent, 'ended') === [true, true] && !str_contains($sent[0]['out'] . $sent[1]['out'], 'The encrypted file') && $sent[0]['err'] . $sent[1]['err'] === ''
+            && array_values(array_diff(scandir($shared), ['.', '..'])) === [$sent[0]['packet']['object']], 'and a shared folder and a WebDAV store are left to their owner', $sent);
+        file_put_contents($store . '/answer', "HTTP/1.1 500 Status\r\nContent-Length: 0\r\n\r\n");
+        $sent = $send('accept', 'saved');
+        unlink($store . '/answer');
+        $why = 'The storage service answered with HTTP 500.';
+        $holds($sent['ended'] === true && $sent['err'] === 'The encrypted file is not deleted from the storage service. ' . $why . " It stays there until it expires.\n"
+            && preg_match('/\nReceived by kari: [^\n]*\n\z/', $sent['out']) === 1 && $events($sent) === ['saved_receipt', 'object_left'] && end($sent['log'])['detail'] === $why
+            && $leaks($sent) === [], 'a deletion that does not go through is said, and changes nothing', $sent);
+    } finally {
+        file_put_contents($store . '/stop', '');
+        proc_close($server);
+        foreach ($before as $name => $value) {
+            putenv($value === false ? $name : $name . '=' . $value);
+        }
+        array_map(static fn (Runtime $one) => $one->close(), $runtimes);
     }
 })();
