@@ -148,7 +148,8 @@ final class Storage
             throw new TransferError('The storage service gave no token to delete it with.');
         }
         $answer = json_decode($this->request('POST', '/' . $id . '/delete', '', 65536, $token), true, 12);
-        if (!is_array($answer) || ($answer['id'] ?? null) !== $id || ($answer['deleted'] ?? null) !== true) {
+        // ok is not asked for, but one that is there must not say the opposite.
+        if (!is_array($answer) || ($answer['id'] ?? null) !== $id || ($answer['deleted'] ?? null) !== true || ($answer + ['ok' => true])['ok'] !== true) {
             throw new TransferError('The storage service did not confirm the deletion.');
         }
 

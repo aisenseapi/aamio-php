@@ -305,7 +305,7 @@ final class Transfer
     /**
      * The partner has answered, and fetches the encrypted file no more: it is deleted where it was uploaded. Without an
      * answer it is left until it expires, since the partner may still be fetching it. How this goes changes nothing that
-     * was decided before it.
+     * was decided before it. One that is not confirmed may have been done all the same, with only the word of it lost.
      */
     private static function discard(?Storage $storage, array $packet, TransferLog $log): void
     {
@@ -317,8 +317,8 @@ final class Transfer
                 return;
             }
         } catch (TransferError $error) {
-            $log->event('object_left', null, ['detail' => $error->getMessage()]);
-            self::warn('The encrypted file is not deleted from the storage service. ' . $error->getMessage() . ' It stays there until it expires.');
+            $log->event('deletion_unconfirmed', null, ['detail' => $error->getMessage()]);
+            self::warn('Deletion of the encrypted file was not confirmed. ' . $error->getMessage() . ' The copy may remain until it expires.');
 
             return;
         }

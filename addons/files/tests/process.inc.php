@@ -260,6 +260,7 @@ echo "files: through the core\n";
         return $token === null ? ['no token was given'] : array_keys(array_filter($places, static fn (string $text): bool => str_contains($text, $token)));
     };
     $deleted = "The encrypted file is deleted from the storage service.\n";
+    $unconfirmed = static fn (string $why): string => 'Deletion of the encrypted file was not confirmed. ' . $why . " The copy may remain until it expires.\n";
     $holds = static fn (bool $ok, string $label, array $detail) => $check($ok, $label, $ok ? '' : (string) json_encode($detail));
     try {
         $sent = $send('accept', 'saved');
@@ -283,9 +284,14 @@ echo "files: through the core\n";
         $sent = $send('accept', 'saved');
         unlink($store . '/answer');
         $why = 'The storage service answered with HTTP 500.';
-        $holds($sent['ended'] === true && $sent['err'] === 'The encrypted file is not deleted from the storage service. ' . $why . " It stays there until it expires.\n"
-            && preg_match('/\nReceived by kari: [^\n]*\n\z/', $sent['out']) === 1 && $events($sent) === ['saved_receipt', 'object_left'] && end($sent['log'])['detail'] === $why
-            && $leaks($sent) === [], 'a deletion that does not go through is said, and changes nothing', $sent);
+        $holds($sent['ended'] === true && $sent['err'] === $unconfirmed($why)
+            && preg_match('/\nReceived by kari: [^\n]*\n\z/', $sent['out']) === 1 && $events($sent) === ['saved_receipt', 'deletion_unconfirmed'] && end($sent['log'])['detail'] === $why
+            && $leaks($sent) === [], 'a deletion that is not confirmed is said, and changes nothing', $sent);
+        file_put_contents($store . '/lost', '');
+        $sent = $send('accept', 'saved');
+        unlink($store . '/lost');
+        $holds($sent['ended'] === true && $sent['seen'][2]['left'] === $sent['seen'][1]['left'] - 1 && $sent['err'] === $unconfirmed('Could not complete the request to the storage service.')
+            && !str_contains($sent['out'], $deleted) && $events($sent) === ['saved_receipt', 'deletion_unconfirmed'], 'and a copy that is gone, with the word of it lost, is not said to be there', $sent);
     } finally {
         file_put_contents($store . '/stop', '');
         proc_close($server);

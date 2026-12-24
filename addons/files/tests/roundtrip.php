@@ -500,7 +500,7 @@ foreach (array_merge([['php', 'php']], $pairs) as [$from, $to]) {
         }
         $result = $transfer('deletion ' . $name . ' ' . $from . ' ' . $to, $from, $to, false, null, $name);
         [$code, $out, $err] = $result['from'];
-        $left = static fn (string $why): bool => str_contains(str_replace("\r\n", "\n", $err), 'The encrypted file is not deleted from the storage service. ' . $why . " It stays there until it expires.\n");
+        $left = static fn (string $why): bool => str_contains(str_replace("\r\n", "\n", $err), 'Deletion of the encrypted file was not confirmed. ' . $why . " The copy may remain until it expires.\n");
         $out = str_replace("\r\n", "\n", $out);
         $received = preg_match('/\nReceived by pc: [^\n]*\n(.*)\z/su', $out, $after) === 1 ? $after[1] : null;
         $check(!$result['tokenTold'] && match ($name) {

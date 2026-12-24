@@ -256,8 +256,9 @@ echo "files: external storage\n";
             ["HTTP/1.1 204 No Content\r\n\r\n", $unconfirmed], [$says('[true]'), $unconfirmed], [$says('null'), $unconfirmed],
             [$says('{"ok":true,"id":"NAME","deleted":false}'), $unconfirmed], [$says('{"ok":true,"deleted":true}'), $unconfirmed],
             [$says('{"ok":true,"id":"x","deleted":true}'), $unconfirmed], [$says('{"ok":true,"id":"NAME","deleted":1}'), $unconfirmed],
+            [$says('{"ok":false,"id":"NAME","deleted":true}'), $unconfirmed], [$says('{"ok":null,"id":"NAME","deleted":true}'), $unconfirmed],
             ['', 'Could not complete the request to the storage service.'], ['late', 'The storage service did not answer in 2 s.'],
-            [$says('{"ok":true,"id":"NAME","deleted":true}'), '']] as [$answer, $expected]) {
+            [$says('{"id":"NAME","deleted":true}'), ''], [$says('{"ok":true,"id":"NAME","deleted":true}'), '']] as [$answer, $expected]) {
             $storage = $open('custom', $answer === 'late' ? 2 : 30);
             $id = $storage->upload($blob, $digest);
             file_put_contents($dir . '/answer', $answer);

@@ -76,7 +76,7 @@ while (!is_file($folder . '/stop') && microtime(true) < $until) {
                 $answer = $json(403, ['error' => 'The delete_token does not belong to this id']);
                 if ($action === 'delete' && $body === '' && $authorization === 'Bearer ' . ($tokens[$id] ?? '?')) {
                     unset($objects[$id]);
-                    $answer = $json(200, ['ok' => true, 'id' => $id, 'deleted' => true]);
+                    $answer = is_file($folder . '/lost') ? '' : $json(200, ['ok' => true, 'id' => $id, 'deleted' => true]);
                 }
             }
             $row = ['method' => $method, 'id' => $id, 'action' => $action, 'authorization' => $authorization, 'length' => $length,
