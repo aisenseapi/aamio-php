@@ -1109,7 +1109,10 @@ final class TransportService
         $state = $this->carry();
         $rows = [];
         foreach (array_keys($state->durable['outbox']) as $key) {
-            $rows[] = ['mark' => (string) $key, 'outcome' => $state->outcome((string) $key)];
+            // A message exported as a file is not a transport's: aamio carry list, in aamio-python, says how it stands.
+            if ($state->oneWayDeadline((string) $key) === null) {
+                $rows[] = ['mark' => (string) $key, 'outcome' => $state->outcome((string) $key)];
+            }
         }
 
         return $rows;

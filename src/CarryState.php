@@ -534,6 +534,17 @@ final class CarryState
         return $session;
     }
 
+    /**
+     * The deadline of a message of this party's that went in a session without a challenge (A6.4), as one exported as a
+     * file does (aamio carry export, in aamio-python), or null for one in a session with a challenge.
+     */
+    public function oneWayDeadline(string $key): ?int
+    {
+        $out = $this->durable['outgoing'][substr($key, 0, (int) strrpos($key, ':'))] ?? null;
+
+        return $out === null || $out['answered'] ? null : $out['deadline'];
+    }
+
     /** An envelope sent before, for a receipt to be matched against. */
     public function rememberSent(string $partnerPk, string $session, int $counter, string $envelope, int $most = self::TRIES_DEFAULT): void
     {

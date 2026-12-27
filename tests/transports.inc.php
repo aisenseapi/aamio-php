@@ -692,6 +692,30 @@ try {
         json_encode([$service->status(), $service->outbox(), $notes]));
     $from->close();
 
+    // A message exported as a file by aamio-python is left as it is: it waits while the transport runs, and is not in the
+    // outbox here nor in the counts of the local status, since aamio carry list says how it stands (27 December 2026).
+    [$portFrom, $portTo] = $tFreePorts(2);
+    [$from, $to] = $tHomes('exported');
+    $toKeys = $to->keys;
+    $to->close();
+    $service = $from->transportService();
+    $state = $service->carry();
+    $session = $state->oneWay($toKeys->publicRaw(), time() + 3600);
+    $state->send($toKeys->publicRaw(), $session, 'as a file', CarryState::profile('sealed', challenge: false, acceptUnchallenged: true), 0, null, 1);
+    $mark = CarryState::mark($toKeys->publicRaw(), $session, 1);
+    $service->environ = array_merge(getenv(), $lanVariables($portFrom, $portTo));
+    $service->start();
+    $until = hrtime(true) / 1e9 + 15;
+    while (($service->status()['lan'] ?? null) !== 'up' && hrtime(true) / 1e9 < $until) {
+        $service->pump();
+    }
+    for ($i = 0; $i < 5; $i++) {
+        $service->pump();
+    }
+    $check(($service->status()['lan'] ?? null) === 'up' && $state->outcome($mark) === 'waiting' && $service->outbox() === [] && Transports::listing($from)['outbox'] === [],
+        'a message exported as a file waits while the transport runs, and is not in the outbox here', json_encode([$service->status(), $state->outcome($mark), $service->outbox()]));
+    $from->close();
+
     // seen never named a message that came over a transport: what was read over one went past the trace, where seen is
     // taken from, and a send over one was not recorded there either. In all three runtimes (the exchange over one local
     // network of 16 November 2026). b reads in a process of its own while a sends, and then the other way round.

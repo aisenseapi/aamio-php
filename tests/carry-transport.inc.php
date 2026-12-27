@@ -572,6 +572,43 @@ try {
     $removeTree($modeRoot);
 }
 
+// aamio carry export, in aamio-python, keeps the message in a session without a challenge, its one try used. In a home this
+// runtime took over, the carrier gave it up at its first round: unknown while the file was still on its way, and its bytes
+// gone, so the file could not be written again (27 December 2026).
+$clock = clone $fakeClock;
+$fileRoot = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'aamio-carry-file-' . bin2hex(random_bytes(4));
+$path = $fileRoot . DIRECTORY_SEPARATOR . 'a.json';
+$stateA = new CarryState($carryA, $path);
+$stateB = new CarryState($carryB);
+$session = $openedPair($stateA, $stateB);
+$stateA->send($carryB->publicRaw(), $session, 'over the transport', $reviewProfile, 0, null, 3);
+$over = CarryState::mark($carryB->publicRaw(), $session, 1);
+$asFile = CarryState::profile('sealed', challenge: false, acceptUnchallenged: true);
+$session = $stateA->oneWay($carryB->publicRaw(), $T + 3600);
+$envelope = $stateA->send($carryB->publicRaw(), $session, 'as a file', $asFile, 0, null, 1);
+$key = CarryState::mark($carryB->publicRaw(), $session, 1);
+try {
+    $state = new CarryState($carryA, $path);
+    $deadlines = [$state->oneWayDeadline($over), $state->oneWayDeadline($key)];
+    $said = [];
+    $wire = $hostByHand($clock, 1000);
+    $carrier = new Carrier($state, $wire, $reviewProfile, [$carryB->publicRaw()], $clock, static fn (): int => $T, 2.0, 5.0, 5, $note);
+    $taken = array_keys($carrier->messages);
+    for ($i = 0; $i < 3; $i++) {
+        $carrier->pump(0.0);
+        $clock->now += 2.1;
+    }
+    $kept = new CarryState($carryA, $path);
+    $check($deadlines === [null, $T + 3600] && $taken === [$over] && $wire->written > 0 && $said === [] && $kept->outcome($key) === 'waiting'
+        && $kept->durable['outbox'][$key]['envelope'] === bin2hex($envelope),
+        'a message exported as a file is taken up by no carrier: it waits, with the bytes of its file, while the message over the transport goes');
+    [, $receipt] = $stateB->deliver($envelope, [$carryA->publicRaw()], $asFile, 1.0, $T);
+    $kept->deliver($receipt, [$carryB->publicRaw()], $asFile, 1.0, $T);
+    $check($kept->outcome($key) === 'confirmed', 'and the receipt that comes back as a file confirms it');
+} finally {
+    $removeTree($fileRoot);
+}
+
 // Finding 2, while it runs: the profile changed while a try waited for room, and the try is not begun.
 $modeNow = 'readable';
 $profileNow = static function (string $pk) use (&$modeNow, $reviewProfile, $sealedProfile): array {
