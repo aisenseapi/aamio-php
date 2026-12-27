@@ -32,11 +32,16 @@ namespace Aamio;
  * logged and left out, and never stops a transport that moves frames. What the
  * transport said of the last frame it could not send is kept as well, for a send
  * that ends without an answer. Standard error is read as UTF-8, as contract 3
- * asks, or else in the system's own code page where PHP can read it.
+ * asks, or else in the system's own code page where PHP can read it. At most 64
+ * KiB of it goes to the log in a minute (B3): what the log has no room for is
+ * dropped and counted, and the count is said when the minute is over or the
+ * process has ended.
  */
 final class TransportProcess
 {
     public const LINE_LIMIT = 262144;
+    /** Standard error that goes to the log in a minute, in bytes. */
+    public const STDERR_PER_MINUTE = 65536;
     public const DESCRIBE_SECONDS = 10;
     public const STOP_SECONDS = 5;
     public const HANG_TIMEOUTS = 3;
@@ -84,6 +89,12 @@ final class TransportProcess
     private int $said = 0;
     /** @var list<string> the last lines it wrote on standard error */
     private array $lastWords = [];
+    /** When the minute of standard error under way began, on this clock. */
+    private ?float $errorsFrom = null;
+    /** The bytes of it that went to the log. */
+    private int $errorsTaken = 0;
+    /** The bytes the log had no room for, not said yet. */
+    private int $errorsDropped = 0;
     /** @var list<string>|null where others reach it now, as its latest ready said, or null while it has said nothing */
     public ?array $here = null;
     /** A ready has come since the start. */
@@ -389,12 +400,14 @@ final class TransportProcess
             // ends the process whatever the signal.
             proc_terminate($this->process, 9);
         }
+        $this->lastErrors();
         foreach ($this->pipes as $pipe) {
             @fclose($pipe);
         }
         proc_close($this->process);
         $this->process = null;
         $this->pipes = [];
+        $this->sayDropped();
     }
 
     // --------------------------------------------------- room and frames --
@@ -505,6 +518,8 @@ final class TransportProcess
         if ($reported) {
             $this->fail(new TransportFailed('transport_down', 'the transport has said down for 60 seconds', reportedDown: true));
         }
+        // Also when nothing more is written there: what was dropped of standard error is said when its minute is over.
+        $this->errorMinute($now);
     }
 
     /**
@@ -549,6 +564,7 @@ final class TransportProcess
                         continue;
                     }
                     if ($chunk === '' && feof($stream)) {
+                        $this->lastErrors();
                         $this->fail(new TransportFailed('transport_down', 'the process ended'));
                     }
                     $this->buffer .= $chunk;
@@ -577,16 +593,88 @@ final class TransportProcess
 
     private function stderr(string $chunk): void
     {
+        $this->errorMinute(($this->clock)());
         $this->errors .= $chunk;
         while (($at = strpos($this->errors, "\n")) !== false) {
-            $words = rtrim(self::textOf(substr($this->errors, 0, $at)));
-            $this->lastWords = array_slice([...$this->lastWords, self::cut($words, 200)], -3);
-            ($this->log)('transport ' . $this->name . ': ' . $words);
+            $line = substr($this->errors, 0, $at + 1);
             $this->errors = substr($this->errors, $at + 1);
+            $this->errorLine($line);
         }
-        if (strlen($this->errors) > 65536) {
+        // A line longer than a minute's room is dropped whole, counted as it comes. One byte more than that room is kept
+        // of it, so its end finds no room either and never goes to the log as a line of its own.
+        $over = strlen($this->errors) - self::STDERR_PER_MINUTE - 1;
+        if ($over > 0) {
+            $this->errorsDropped += $over;
+            $this->errors = substr($this->errors, $over);
+        }
+    }
+
+    /**
+     * Standard error to its end, once the process has ended: what it wrote last says why, and needs no line end. The end
+     * of standard output was read first, and an owner that was busy as a transport ended never saw the reason (27 December
+     * 2026). Windows drops what a process left unread in a socket as it ends, unless it closed the stream itself, so there
+     * the owner knows only what it had read by then. Never waited for, and no more than four megabytes, should another
+     * process be left to write there.
+     */
+    private function lastErrors(): void
+    {
+        for ($i = 0; $i < 64 && $this->process !== null; $i++) {
+            $read = [$this->pipes[2]];
+            $write = null;
+            $except = null;
+            if (@stream_select($read, $write, $except, 0) !== 1) {
+                break;
+            }
+            $chunk = (string) @fread($this->pipes[2], 65536);
+            if ($chunk === '') {
+                break;
+            }
+            $this->stderr($chunk);
+        }
+        if ($this->errors !== '') {
+            $line = $this->errors;
             $this->errors = '';
+            $this->errorLine($line);
         }
+    }
+
+    /**
+     * A line of standard error, to the log while the log has room for it this minute. The last lines are kept whatever
+     * room there was: they say why a transport ended.
+     */
+    private function errorLine(string $line): void
+    {
+        $words = rtrim(self::textOf($line));
+        $this->lastWords = array_slice([...$this->lastWords, self::cut($words, 200)], -3);
+        if ($this->errorsTaken + strlen($line) > self::STDERR_PER_MINUTE) {
+            $this->errorsDropped += strlen($line);
+
+            return;
+        }
+        $this->errorsTaken += strlen($line);
+        ($this->log)('transport ' . $this->name . ': ' . $words);
+    }
+
+    /** The next minute of standard error, when the one under way is over. */
+    private function errorMinute(float $now): void
+    {
+        if ($this->errorsFrom !== null && $now - $this->errorsFrom < 60.0) {
+            return;
+        }
+        $this->sayDropped();
+        $this->errorsFrom = $now;
+        $this->errorsTaken = 0;
+    }
+
+    /** What the log had no room for, said once: when its minute is over, or when the process has ended. */
+    private function sayDropped(): void
+    {
+        if ($this->errorsDropped === 0) {
+            return;
+        }
+        $dropped = $this->errorsDropped;
+        $this->errorsDropped = 0;
+        ($this->log)('transport ' . $this->name . ': ' . $dropped . ' bytes of standard error dropped in the last minute');
     }
 
     private function take(string $line): array
