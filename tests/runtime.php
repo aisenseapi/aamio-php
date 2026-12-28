@@ -75,6 +75,8 @@ final class FakeService
     public bool $ignoreBudget = false;
     /** A service from before instances: no thread is named by one. */
     public bool $noInstance = false;
+    /** What the next reads of a gate answer, one [status, body, headers] each, before the thread is looked at. */
+    public array $gateFailures = [];
     /** What the next closes answer, one status each: 0 is no answer at all. Empty, a close deletes the thread. */
     public array $closing = [];
     public int $now;
@@ -151,14 +153,23 @@ final class FakeService
                 // A close that was not carried out: the thread is as it was.
                 return [array_shift($this->closing), ['error' => 'an answer the test chose', 'fix' => 'none'], []];
             }
+            // An expired thread is known for about a minute more, and takes no writes (aamio_thread_gate_view).
+            $over = $thread !== null && ($thread['expire_at'] ?? $this->now) < $this->now;
             if ($sub === 'gate') {
+                if ($this->gateFailures !== []) {
+                    return array_shift($this->gateFailures);
+                }
+                if ($over) {
+                    return [410, ['error' => 'Thread has expired', 'fix' => 'Open a new one', 'w' => $w, 'expire_at' => $thread['expire_at']], []];
+                }
+
                 // An inbox opened through the hosted endpoint says so in a header, as the service does.
-                return $thread === null ? [404, ['error' => 'No thread', 'fix' => 'Open one'], []] : [200, $thread['gate'], ['x-seconds-left' => (string) max(0, $thread['expire_at'] - $this->now), 'x-expire-at' => (string) $thread['expire_at']]
+                return $thread === null ? [404, ['error' => 'No thread', 'w' => $w, 'fix' => 'The first message, or its owner, opens one'], []] : [200, $thread['gate'], ['x-seconds-left' => (string) max(0, $thread['expire_at'] - $this->now), 'x-expire-at' => (string) $thread['expire_at']]
                     + (($thread['opened_via'] ?? null) === 'hosted' ? ['x-opened-via' => 'hosted'] : [])];
             }
             if ($method === 'POST') {
-                if ($thread === null) {
-                    return [404, ['error' => 'No thread at this address', 'fix' => 'Open one'], []];
+                if ($over) {
+                    return [410, ['error' => 'Thread has expired', 'fix' => 'Open a new one', 'w' => $w, 'expire_at' => $thread['expire_at']], []];
                 }
                 if ($this->silent) {
                     // The write never reaches the service: the network died on the way.
@@ -172,6 +183,13 @@ final class FakeService
                 }
                 if ($this->breaks) {
                     return [500, ['error' => 'the fake broke', 'fix' => 'ask again'], []];
+                }
+                if ($thread === null) {
+                    // A first message to an address nobody has open makes a thread there, whose read key nobody holds.
+                    // The fake answered 404, and a message to a closed inbox was then a refusal here and a delivery at
+                    // the service (found by aisense on 28 December 2026).
+                    $thread = $this->threads[$w] = ['id' => 'nobody-' . bin2hex(random_bytes(8)), 'created_at' => $this->now, 'expire_at' => $this->now + 600, 'allow' => [], 'messages' => [], 'gate' => []]
+                        + ($this->noInstance ? [] : ['instance' => bin2hex(random_bytes(8))]);
                 }
                 if ($thread['allow'] !== [] && !isset($headers['X-Key'])) {
                     return [403, ['error' => 'signed only', 'fix' => 'sign it'], []];
@@ -602,9 +620,10 @@ $fake->threads[$lives] = ['id' => 'lives-key', 'created_at' => $fake->now + 2, '
 $a->client->gate($lives, true);
 $refused = $a->client->send($lives, 'hello', false);
 $check(!empty($refused['stopped']), 'and a real no is still a no after that one read');
-unset($fake->threads[$lives]);
+$fake->threads[$lives]['expire_at'] = $fake->now - 1;
 $gone = $a->client->send($lives, 'hello', false);
-$check(($gone['status'] ?? 0) === 404 && $a->client->secondsLeft($lives) === null, 'an inbox that is not there takes its gate with it, so the next send reads what is there then');
+$check(($gone['status'] ?? 0) === 410 && $a->client->secondsLeft($lives) === null, 'an inbox that is not there takes its gate with it, so the next send reads what is there then');
+unset($fake->threads[$lives]);
 
 echo "a thread that went, and one that came back at the same address\n";
 $side = str_repeat('q', 20);
@@ -1045,6 +1064,7 @@ require __DIR__ . '/transports.inc.php';
 require __DIR__ . '/transport-retry.inc.php';
 require __DIR__ . '/transport-here.inc.php';
 require __DIR__ . '/readable.inc.php';
+require __DIR__ . '/closed-inbox.inc.php';
 require __DIR__ . '/scope-card.inc.php';
 require __DIR__ . '/replace-held.inc.php';
 require __DIR__ . '/pokes.inc.php';

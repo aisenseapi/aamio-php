@@ -215,6 +215,7 @@ try {
     }
     $check($timeoutNonce === null, 'for the fixed key, address and message no nonce below 65536 reaches 17 bits', $timeoutNonce === null ? 'none found' : 'nonce ' . $timeoutNonce . ' does');
     $check(Gate::expectedSeconds(17) < 4.0, 'and 17 bits is estimated to take less than the inbox gives, so the solver starts and no estimate stops it first', sprintf('%.2f s', Gate::expectedSeconds(17)));
+    $fake->threads[$timeoutTo] = ['id' => 'timeout-key', 'created_at' => $fake->now, 'expire_at' => $fake->now + 600, 'allow' => [], 'messages' => [], 'gate' => []];
     $scriptedTo = $timeoutTo;
     $script = [[428, ['error' => 'This inbox requires proof of work.', 'fix' => 'Compute the work the gate asks for and send again.', 'gate' => ['require' => ['pow' => ['bits' => 17, 'covers' => 1]]], 'seconds_left' => 5], []]];
     $scriptedPosts = 0;

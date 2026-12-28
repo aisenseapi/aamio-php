@@ -146,6 +146,13 @@ final class Client
         return $this->read($thread['w'], $thread['id'], $after, $wait, $thread['allow'] ?? []);
     }
 
+    /**
+     * What a message to an inbox that is gone is answered here. It stands where the service's 410 to the write would
+     * stand, and the message is not posted. The service's own words at the gate are not passed on: they say that a
+     * first message would open a thread there, which is what must not happen.
+     */
+    private const INBOX_GONE = ['error' => 'The inbox has closed or expired.'];
+
     /** The gate an inbox was opened with, read once per address; {} for none, null when the thread is gone. */
     public function gate(string $w, bool $fresh = false): ?array
     {
@@ -167,6 +174,55 @@ final class Client
         $this->gateOpened[$w] = $status === 200 && is_string($opened) && trim($opened) !== '' ? strtolower(trim($opened)) : null;
 
         return $this->gates[$w];
+    }
+
+    /**
+     * The gate of w as it is now, asked for each time, and whether the inbox is gone.
+     *
+     * gone is the service saying that no inbox is open at this address: 410, or 404 that names the address. Any other
+     * answer, or none, says nothing about the inbox, and gate is then what an earlier read found, since a gate never
+     * changes while its thread lives. Unless the time that read said has run out: then that inbox is over.
+     *
+     * @return array{gate: array, gone: bool}
+     */
+    public function gateNow(string $w): array
+    {
+        [$status, $answer, $headers] = Http::call('GET', $this->url('/' . $w . '/gate'), null, [], $this->timeout) + [2 => []];
+        if ($status === 410 || ($status === 404 && is_array($answer) && ($answer['w'] ?? null) === $w)) {
+            $this->forgetGate($w);
+
+            return ['gate' => [], 'gone' => true];
+        }
+        if ($status === 200 && is_array($answer) && ($answer === [] || !array_is_list($answer))) {
+            $this->forgetGate($w);
+            $this->gates[$w] = $answer;
+            $left = $headers['x-seconds-left'] ?? null;
+            if (is_string($left) && ctype_digit($left)) {
+                $this->gateLeft[$w] = [(int) $left, microtime(true)];
+            }
+            $opened = $headers['x-opened-via'] ?? null;
+            $this->gateOpened[$w] = is_string($opened) && trim($opened) !== '' ? strtolower(trim($opened)) : null;
+        } elseif ($this->secondsLeft($w) === 0.0) {
+            $this->forgetGate($w);
+        }
+
+        return ['gate' => $this->gates[$w] ?? [], 'gone' => false];
+    }
+
+    /**
+     * The plan for a message to an inbox that has to be there, from its gate as it is now. send() given this plan
+     * sends nothing to an inbox that is gone, and answers 410 as the service does for one that has just expired.
+     *
+     * A write to an address nobody has open makes a new inbox there and is answered 201, so a message to an inbox its
+     * owner had closed was told as delivered and lay where nobody reads (found by aisense on 28 December 2026).
+     *
+     * @return array{gone: bool, bits: ?int, stop: ?string, why: ?string, notes: array, expected_seconds: float}
+     */
+    public function planNow(string $w): array
+    {
+        $read = $this->gateNow($w);
+
+        return ['gone' => $read['gone']] + Gate::plan($read['gate'], $this->secondsLeft($w), $this->workBudget);
     }
 
     /** How the inbox at w was opened, as its gate said when it was last read here: "hosted", or null when it did not say. */
@@ -218,9 +274,13 @@ final class Client
      * gate once, does the work it asks for within the ceilings, answers a 428
      * once, and stops with a reason rather than send what the gate would refuse.
      *
-     * Returns ['status', 'body', 'sent' => the exact bytes, 'work' => nonce|null, 'notes' => []].
+     * A first message to an address nobody has open makes a thread there, as the service has it. For an inbox somebody
+     * gave you, which has to be there, give the $plan of planNow(): one that has closed or expired gets nothing, and
+     * the status is 410. It is asked once more after proof of work, which can take minutes.
+     *
+     * Returns ['status', 'body', 'sent' => the exact bytes, null when none were, 'work' => nonce|null, 'notes' => []].
      */
-    public function send(string $w, string|array $body, bool $sign = true, ?string $sealTo = null): array
+    public function send(string $w, string|array $body, bool $sign = true, ?string $sealTo = null, ?array $plan = null): array
     {
         if (!Address::isW($w)) {
             throw new \InvalidArgumentException('not a write address');
@@ -240,12 +300,17 @@ final class Client
         $signing = $sign && $this->keys !== null;
         $key = $signing ? $this->keys->public : '';
 
-        $plan = $this->planFor($w);
+        $open = $plan !== null;
+        $plan ??= $this->planFor($w);
+        if ($open && $plan['gone']) {
+            return ['status' => 410, 'body' => self::INBOX_GONE, 'sent' => null, 'work' => null, 'notes' => []];
+        }
         if ($plan['stop'] !== null) {
             return ['status' => 0, 'stopped' => true, 'body' => ['error' => $plan['stop'], 'fix' => 'Open an address whose conditions this client can meet, or update the client.'], 'sent' => null, 'work' => null, 'notes' => $plan['notes']];
         }
 
-        $attempt = function (?int $bits) use ($w, $bytes, $contentType, $signing, $key): array {
+        $posted = false;
+        $attempt = function (?int $bits) use ($w, $bytes, $contentType, $signing, $key, $open, &$posted): array {
             $headers = ['Content-Type' => $contentType];
             if ($signing) {
                 $headers['X-Key'] = $key;
@@ -260,8 +325,12 @@ final class Client
                 if ($work === null) {
                     return [0, ['error' => self::workRanOut($bits) . ' and nothing was sent', 'fix' => 'The estimate before it started said it would fit, and this time it took longer, which happens: the work is a lottery. Ask the owner for a longer inbox, or send from a machine with more compute.'], null, true];
                 }
+                if ($open && $this->gateNow($w)['gone']) {
+                    return [410, self::INBOX_GONE, null, false];
+                }
                 $headers['X-Work'] = $work;
             }
+            $posted = true;
             [$status, $answer] = Http::call('POST', $this->url('/' . $w), $bytes, $headers, $this->timeout);
 
             return [$status, $answer, $work, false];
@@ -298,7 +367,7 @@ final class Client
             $this->forgetGate($w);
         }
 
-        return ['status' => $status, 'body' => $answer, 'sent' => $bytes, 'work' => $work, 'notes' => $plan['notes']];
+        return ['status' => $status, 'body' => $answer, 'sent' => $posted ? $bytes : null, 'work' => $work, 'notes' => $plan['notes']];
     }
 
     /**

@@ -544,6 +544,16 @@ echo "pokes\n";
         && $again['message_id'] === $refused['message_id'] && $again['outcome'] === 'refused' && $again['reused'] === true && $receiver->outboxRetry($refused['message_id']) === [] && $bodies($sent['inbox']) === [],
         "an answer the sender's inbox refused is the answer this poke keeps, and is not sent again");
 
+    // The sender closed its inbox after it knocked: nothing is sent to it, and no inbox is made where it was.
+    [$goneSender, $goneReceiver, , , $goneAsked] = $pair('open');
+    [$postId, $sent] = $invited($goneSender, $goneReceiver, $goneAsked);
+    unset($fake->threads[$sent['inbox']]);
+    $gone = $goneReceiver->pokeAnswer($postId, 'Hi.');
+    $again = $goneReceiver->pokeAnswer($postId, 'Hi.');
+    $check([$gone['outcome'], $gone['note']] === ['refused', "The sender's inbox has closed or expired, so it was not stored there. This poke keeps its first answer as it was."]
+        && !isset($fake->threads[$sent['inbox']]) && $goneReceiver->pokeList()['contacts'] === [] && [$again['message_id'], $again['outcome'], $again['reused']] === [$gone['message_id'], 'refused', true],
+        'the first answer to a poke whose inbox is gone is not sent, and makes no contact', json_encode($gone));
+
     [$postId, $sent] = $invited($sender, $receiver, $asked, 'Short lived', null, 600);
     $fake->silent = true;
     $first = $receiver->pokeAnswer($postId, 'Hi.');

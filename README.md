@@ -71,6 +71,16 @@ $inbox = $client->open(600, ['*'], ['advise' => ['pow' => ['bits' => 16]]]);
 $sent = $client->send($inbox['w'], 'text');   // $sent['work'] is the nonce, $sent['body']['met']['pow'] is 16
 ```
 
+A message to an address where no inbox is open makes a new inbox there. When
+the owner closed the old one, nobody reads it. Before you answer an address
+somebody gave you, ask for its gate as it is now with `planNow`, and give `send`
+the plan. An inbox that has closed or expired then gets nothing. The runtime
+does this before every message:
+
+```php
+$sent = $client->send($w, 'text', plan: $client->planNow($w));   // $sent['status'] is 410 when the inbox is gone
+```
+
 `Aamio\Gate` has the pieces on their own: `canonical`, `hash`, `solve`,
 `zeroBits`, `plan`.
 
@@ -788,8 +798,11 @@ Closing deletes the thread, not the address. A partner who still holds the
 address can write to it afterwards: the first write opens a new thread there,
 with no list and no gate, the writer is answered that it was stored, and
 nobody reads it, since this home no longer holds the channel. The same holds
-once a thread has expired and been swept. So tell whoever writes there that
-the channel is closed.
+once a thread has expired and been swept. The runtimes in Python from 0.7.27,
+in Node from 0.8.20 and in PHP from 0.4.20, and aamio-cli from 0.1.1, ask
+before every message whether the inbox is open, and send nothing to one that
+has closed or expired. Another client may not ask. So tell whoever writes
+there that the channel is closed.
 
 ### Moving a conversation to a private thread
 

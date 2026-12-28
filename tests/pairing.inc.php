@@ -18,6 +18,7 @@ use Aamio\Keys;
 use Aamio\McpServer;
 use Aamio\Pair;
 use Aamio\Runtime;
+use Aamio\SendFailed;
 
 echo "pairing\n";
 
@@ -251,6 +252,18 @@ echo "pairing\n";
         . 'digits than this side, somebody may stand between you: aamio poke pair ' . $two->postId . ' --no ends it, and nobody is added'
         && $kept($two->sender, $two->postId)['said'] === null && $steps($two->receiver) === [] && $two->sender->pokePair($two->postId, $two->code, 'kari')['did'] === 'said_yes',
         'digits that are not this side\'s say nothing, and the right ones can still be said', $wrong?->getMessage() ?? '');
+
+    // ------------------------------------------------------------------------------------------- an inbox that is gone
+    $two = $toTheCode();
+    $two->sender->pokePair($two->postId, $two->code, 'kari');
+    $heard = $taken($two->receiver);
+    unset($fake->threads[$two->sent['inbox']]);
+    $failed = $refusal(static fn () => $two->receiver->pokePair($two->postId, $two->code, 'ola'));
+    $after = $two->receiver->pokePair($two->postId)['note'];
+    $held = $kept($two->receiver, $two->postId);
+    $check($heard === ['heard_yes'] && $failed instanceof SendFailed && $failed->status === 410 && !isset($fake->threads[$two->sent['inbox']]) && str_starts_with($after, 'A step from this side could not be delivered: the other side\'s reply address refused it')
+        && [$held['state'], $held['why'], $two->receiver->partnerList()] === ['over', 'unreachable', []],
+        'a step to an inbox that is gone is not sent, and ends the pairing as unreachable', json_encode([$heard, $failed?->getMessage(), $after, $held['state'] ?? null]));
 
     // ------------------------------------------------------------------------------------- what is refused before it begins
     $two = $inContact();

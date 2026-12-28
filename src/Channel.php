@@ -39,6 +39,9 @@ final class Channel
     public bool $closed = false;
     /** Told already that the thread at this address is gone, so it is said once. */
     public bool $gone = false;
+
+    /** When the service last said that this thread is there, by the clock of this process. Null until it has. */
+    public ?float $heard = null;
     /**
      * An inbox is marked muted when it names a key that has left the address
      * book: the removed key can still write to the address it was given until

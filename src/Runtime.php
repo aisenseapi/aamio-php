@@ -149,8 +149,6 @@ final class Runtime
     private float $presenceBackoff = 0.0;
     /** Whether the older inbox generations have been judged against the address book in this process. */
     private bool $generationsJudged = false;
-    /** @var array<string, array> */
-    private array $gates = [];
     /**
      * How many times this process has handed a message to the client to post,
      * counted just before it does. A handover that fails tells from it whether
@@ -1791,6 +1789,7 @@ final class Runtime
             return ['rotated' => false, 'inbox' => $old?->w, 'allow' => $this->allowNames($old?->allow ?? []), 'error' => $what];
         }
         $fresh = new Channel('inbox', $opened['id'], $opened['w'], (int) $opened['body']['expire_at'], $wanted ?? []);
+        $fresh->heard = hrtime(true) / 1e9;
         $outcome = ['rotated' => true, 'inbox' => $fresh->w, 'allow' => $this->allowNames($fresh->allow), 'expire_at' => $fresh->expireAt];
         // The new inbox, and what it changes in the older ones, count only once
         // state.json holds them. Kept when the save failed, the next read
@@ -1935,6 +1934,73 @@ final class Runtime
 
         // The old one still holds; it is read on, and attention says why.
         return $inbox;
+    }
+
+    /** The service has no thread at this address any more: said once, and marked, so an inbox is opened again. */
+    private function threadGone(Channel $channel): void
+    {
+        if (!$channel->gone) {
+            $this->note($channel, 'gone', 'there is no thread at this address any more. It expired and was swept, or the service restarted and it went with it. A write opens a new one here with the default lifetime and without the allowlist or gate this channel was opened with' . ($channel->label === 'inbox' ? ', so a new inbox is opened for the partners' : ''));
+        }
+        $channel->gone = true;
+        $channel->forgetThread();
+        $this->saveState();
+    }
+
+    /**
+     * Whether the service still has this thread, asked before its address is given to somebody to write to.
+     *
+     * The service has no threads when its machine has been started again, and
+     * a client that asks whether an inbox is open sends no answer to one that
+     * is gone. It is not asked when it said within the last minute that the
+     * thread is there, and an answer that says nothing changes nothing. One
+     * that is gone is marked, so another is opened in its place.
+     */
+    private function isThere(Channel $channel): bool
+    {
+        if ($channel->heard !== null && hrtime(true) / 1e9 - $channel->heard < self::PRESENCE_REFRESH) {
+            return true;
+        }
+        // Forgotten first: the time left is then known only when the service says it now.
+        $this->client->forgetGate($channel->w);
+        if ($this->client->gateNow($channel->w)['gone']) {
+            $this->threadGone($channel);
+
+            return false;
+        }
+        if ($this->client->secondsLeft($channel->w) !== null) {
+            $channel->heard = hrtime(true) / 1e9;
+        }
+
+        return true;
+    }
+
+    /** The inbox as an address somebody is asked to write to: a new one when the service no longer has the old. */
+    public function inboxToGive(): Channel
+    {
+        $inbox = $this->ensureInbox();
+
+        return $this->isThere($inbox) ? $inbox : $this->ensureInbox();
+    }
+
+    /**
+     * The new inbox, once a read has found that the one in use is gone; null when it is there.
+     *
+     * It is opened in the read that found it out. The presence published
+     * before it names the old address, and a partner whose client asks whether
+     * an inbox is open sends nothing there. When no new one can be opened
+     * attention says so, and what the read has is handed over.
+     */
+    private function inboxAgain(): ?Channel
+    {
+        if (!($this->channels['inbox']->gone ?? false)) {
+            return null;
+        }
+        try {
+            return $this->ensureInbox();
+        } catch (\RuntimeException) {
+            return null;
+        }
     }
 
     /**
@@ -2195,19 +2261,18 @@ final class Runtime
 
     /**
      * Whether the inbox at $replyTo takes a handover from here, asked before a
-     * channel is opened for it. Its gate is read as a send reads it, and work
+     * channel is opened for it: that it is there, and what its gate asks. Work
      * longer than a caller with a time limit may wait stops here: this runtime
      * cannot work in the background, and a handover that ran out of time would
      * leave the channel open with its address on the way to nobody.
      */
     private function canHandOver(string $replyTo): void
     {
-        $cached = array_key_exists($replyTo, $this->gates);
-        $plan = Gate::plan($this->gateFor($replyTo), $this->client->secondsLeft($replyTo));
-        if ($plan['stop'] !== null && $cached) {
-            $this->forgetGate($replyTo);
-            $plan = Gate::plan($this->gateFor($replyTo), $this->client->secondsLeft($replyTo));
+        $read = $this->client->gateNow($replyTo);
+        if ($read['gone']) {
+            throw new GateStop('the inbox at ' . $replyTo . ' has closed or expired, so no channel was opened', 'Ask its owner for a new address, or hand the channel over to the partner by name once they are online.');
         }
+        $plan = Gate::plan($read['gate'], $this->client->secondsLeft($replyTo));
         if ($plan['stop'] !== null) {
             throw new GateStop($plan['stop'] . '. No channel was opened for it');
         }
@@ -2476,7 +2541,7 @@ final class Runtime
     public function ensureBoardInbox(int $seconds = 900, bool $fresh = false): Channel
     {
         $held = $this->channels['board'] ?? null;
-        if (!$fresh && $held !== null && $held->expireAt - time() > $seconds && !$held->gone) {
+        if (!$fresh && $held !== null && $held->expireAt - time() > $seconds && !$held->gone && $this->isThere($held)) {
             return $held;
         }
         $ttl = min(self::INBOX_TTL, max($seconds + 60, 900));
@@ -2485,6 +2550,7 @@ final class Runtime
             throw new CodedRuntime('board_inbox_unavailable', 'could not open the board inbox: ' . $opened['status'] . ' ' . json_encode($opened['body']));
         }
         $channel = new Channel('board', $opened['id'], $opened['w'], (int) $opened['body']['expire_at'], ['*']);
+        $channel->heard = hrtime(true) / 1e9;
         $created = $opened['body']['created_at'] ?? null;
         $channel->openedFor = is_int($created) ? $channel->expireAt - $created : (is_int($opened['body']['ttl'] ?? null) ? $opened['body']['ttl'] : $ttl);
         $before = $this->channels;
@@ -2716,9 +2782,6 @@ final class Runtime
         // same bytes go again, and a copy is a replay there.
         $entry = $this->outboxAdd((string) $post['w'], (string) $post['key'], $envelope, $body);
         [$status, $result] = $this->deliver($entry);
-        if (in_array($status, [404, 410], true)) {
-            $this->forgetGate((string) $post['w']);
-        }
         $entry = $this->outbox[$entry['id']];
         $archiveError = $this->archiveDone('board', ['kind' => 'answered', 'at' => time(), 'post' => $post['id'], 'w' => $post['w'], 'status' => $status, 'message_id' => $entry['id'], 'outcome' => $entry['status'], 'body' => $body], 'the answer ' . $entry['id']);
         if ($status !== 201) {
@@ -5117,9 +5180,6 @@ final class Runtime
             // Stopped at the gate before it left: the entry says so, and the answer says why beside its outcome.
             $stopped = $stop->getMessage();
         }
-        if (in_array($status, [404, 410], true)) {
-            $this->forgetGate($w);
-        }
         $entry = $this->outbox[$entry['id']];
         $archiveError = $this->archiveDone('board', ['kind' => 'answered', 'at' => time(), 'post' => $postId, 'w' => $w, 'status' => $status, 'message_id' => $entry['id'], 'outcome' => $entry['status'], 'body' => $body, 'contact' => $action], 'the answer ' . $entry['id']);
         $answer = $this->contactOutcome($entry, false);
@@ -5249,7 +5309,7 @@ final class Runtime
         } elseif ($outcome === 'delivered') {
             $answer['note'] = "Delivered to the sender's inbox, which is not the same as read. A reply comes to your board inbox at reply_to, and read shows it.";
         } elseif ($outcome === 'refused') {
-            $answer['note'] = "The sender's inbox refused it, so it was not stored there. This poke keeps its first answer as it was.";
+            $answer['note'] = "The sender's inbox " . (($entry['last_status'] ?? null) === 410 ? 'has closed or expired' : 'refused it') . ', so it was not stored there. This poke keeps its first answer as it was.';
         }
 
         return $answer;
@@ -5766,7 +5826,7 @@ final class Runtime
             throw new CodedInvalidArgument('readable_with_key', $bound['name'] . ' is a partner, and what goes to a partner is sealed to their key. Leave readable out: it is for an inbox whose owner holds no key, as one opened through the hosted endpoint at aamio.at');
         }
         $w = $this->readableAddress($to);
-        $this->gateFor($w);
+        $this->client->gateNow($w);
 
         return ['w' => $w, 'carries' => $this->secretsIn(Codec::json(['text' => $text, 'data' => $data])), 'hosted' => $this->openedVia($w) === 'hosted'];
     }
@@ -5862,19 +5922,13 @@ final class Runtime
     {
         // What the inbox asks of writers is read before anything is stored,
         // with how long it still takes writes, so work that would not be done
-        // in time, or not within a tool call, stops here with its reason. A no
-        // that rests on a gate read earlier is checked against a fresh read
-        // once, since the address may have a new inbox by now.
-        $cached = array_key_exists($w, $this->gates);
-        $plan = Gate::plan($this->gateFor($w), $this->client->secondsLeft($w), $this->client->workBudget);
-        if ($plan['stop'] !== null && $cached) {
-            $this->forgetGate($w);
-            $plan = Gate::plan($this->gateFor($w), $this->client->secondsLeft($w), $this->client->workBudget);
-        }
+        // in time, or not within a tool call, stops here with its reason. The
+        // same read says whether the inbox is there, and goes with the delivery.
+        $plan = $this->client->planNow($w);
         if ($plan['stop'] !== null) {
             throw new GateStop($plan['stop']);
         }
-        $inbox = $this->ensureInbox();
+        $inbox = $replyTo === null ? $this->inboxToGive() : $this->ensureInbox();
         $body = ['from' => $this->keys->hashPrefix, 'reply_to' => $replyTo ?? $inbox->w];
         if ($text !== null) {
             $body['text'] = $text;
@@ -5901,10 +5955,7 @@ final class Runtime
             $envelope = $this->keys->seal($key, $plaintext);
         }
         $entry = $this->outboxAdd($w, $key, $envelope, $body, null, $outboxExtra);
-        [$status, $result] = $this->deliver($entry);
-        if (in_array($status, [404, 410], true)) {
-            $this->forgetGate($w);
-        }
+        [$status, $result] = $this->deliver($entry, $plan);
         if (in_array($status, [404, 410], true) && $partner !== null) {
             // The partner may have renewed its inbox. Ask presence again, once.
             [$w, $key] = $this->addressFor($partner);
@@ -5987,13 +6038,6 @@ final class Runtime
         return null;
     }
 
-    /** The gate kept for w, here and in the client, belongs to an inbox that may not be there now. */
-    private function forgetGate(string $w): void
-    {
-        unset($this->gates[$w]);
-        $this->client->forgetGate($w);
-    }
-
     /**
      * One durable entry for each message, written before the first attempt. $extra is written with it in the same
      * save: what an action keyed above the message has to find again, as the one first answer to a poke does, without
@@ -6042,28 +6086,15 @@ final class Runtime
         return $entry;
     }
 
-    /** What an inbox asks of writers, read once per address; {} when there is none or it cannot be read now. */
-    private function gateFor(string $w): array
-    {
-        if (array_key_exists($w, $this->gates)) {
-            return $this->gates[$w];
-        }
-        $gate = $this->client->gate($w, true);
-        if ($gate !== null) {
-            $this->gates[$w] = $gate;
-
-            return $gate;
-        }
-
-        return [];
-    }
-
-    /** POST an envelope to an inbox with the work its gate asks for, answering a 428 once. */
-    private function post(string $w, string $envelope, array &$notes): array
+    /**
+     * POST an envelope to an inbox with the work its gate asks for, answering a 428 once. The gate is asked for each
+     * message, here or by the caller that gives its $plan, and an inbox that is gone gets nothing and answers 410.
+     */
+    private function post(string $w, string $envelope, array &$notes, ?array $plan = null): array
     {
         $this->posts++;
         try {
-            $sent = $this->client->send($w, $envelope, true, null);
+            $sent = $this->client->send($w, $envelope, true, null, $plan ?? $this->client->planNow($w));
         } catch (\InvalidArgumentException | \LogicException $refused) {
             // Refused here before any byte left: an address that is not one, no
             // keys, or a message over the size. Not a post, so a failure of this
@@ -6081,8 +6112,8 @@ final class Runtime
         return [$sent['status'], $sent['body']];
     }
 
-    /** Send the stored bytes once, and record what the answer allows us to claim. */
-    private function deliver(array $entry): array
+    /** Send the stored bytes once, and record what the answer allows us to claim. $plan is one the caller made just now. */
+    private function deliver(array $entry, ?array $plan = null): array
     {
         $id = $entry['id'];
         $this->outbox[$id]['attempts']++;
@@ -6103,7 +6134,7 @@ final class Runtime
         }
         $notes = [];
         try {
-            [$status, $result] = $this->post($entry['w'], $entry['envelope'], $notes);
+            [$status, $result] = $this->post($entry['w'], $entry['envelope'], $notes, $plan);
         } catch (GateStop $stop) {
             // Nothing left this machine and nothing will. That is not the same as the
             // service turning bytes away: refused with no answer behind it read as an
@@ -6129,6 +6160,10 @@ final class Runtime
         }
         if ($notes !== []) {
             $this->outbox[$id]['gate_notes'] = $notes;
+        }
+        if (in_array($status, [404, 410], true)) {
+            // An inbox that is not there takes its gate with it.
+            $this->client->forgetGate($entry['w']);
         }
         $this->outbox[$id]['last_status'] = $status;
         $this->outbox[$id]['last_at'] = time();
@@ -6283,7 +6318,7 @@ final class Runtime
             'forgotten' => $entry !== null,
             'already_sending' => !in_array($outcome, ['never_sent', 'not_found'], true),
             'outcome' => $outcome,
-            'note' => self::OUTBOX_NOTES[$outcome],
+            'note' => self::OUTBOX_NOTES[$outcome === 'refused' && ($entry['last_status'] ?? null) === 410 ? 'gone' : $outcome],
         ];
         if ($pairNote !== null) {
             $said['pair_note'] = $pairNote;
@@ -6297,6 +6332,8 @@ final class Runtime
         'attempted' => 'a send was attempted and its answer does not prove the message is absent, so its outcome stays unknown and nothing here can recall it',
         'delivered' => 'the service had already stored it when this was dropped; dropping the entry does not unsend it',
         'refused' => 'the service answered that it refused this one, so it was not stored, but the attempt did leave this machine',
+        // refused with 410. The inbox was gone, and a message for one is not posted, so whether an attempt left is not said.
+        'gone' => 'the inbox at that address has closed or expired, so it was not stored, and nothing will be sent now',
         'unknown' => 'a send was already away when this was dropped, so its outcome stays unknown and nothing here can recall it',
         'not_found' => 'this outbox has no message with that id, so nothing was dropped and nothing was sent',
     ];
@@ -6473,6 +6510,9 @@ final class Runtime
         }
         if (in_array($status, self::SEND_TRY_LATER, true)) {
             return [true, sprintf('aamio declined this for now, not because of the message: %d is a rate window or a busy service. Do not change the content. Wait, then send the stored message again through the runtime\'s outbox retry rather than composing a new one.', $status)];
+        }
+        if ($status === 410 && $outcome === 'refused') {
+            return [false, 'The inbox at that address has closed or expired, or was never opened, so the message was not delivered and will not be. Send it as a new message: to the partner by name once they are online, or to a new address from the owner. There is nothing to retry.'];
         }
         if (in_array($status, self::SEND_DETERMINISTIC, true)) {
             return [false, 'aamio refused this and will refuse the same bytes again. Read the error, correct the request, and send the corrected one as a new message.'];
@@ -6747,16 +6787,12 @@ final class Runtime
         }
         $answer = $read['body'];
         if (($answer['exists'] ?? null) === false) {
-            if (!$channel->gone) {
-                $this->note($channel, 'gone', 'there is no thread at this address any more. It expired and was swept, or the service restarted and it went with it. A write opens a new one here with the default lifetime and without the allowlist or gate this channel was opened with' . ($channel->label === 'inbox' ? ', so a new inbox is opened for the partners' : ''));
-            }
-            $channel->gone = true;
-            $channel->forgetThread();
-            $this->saveState();
+            $this->threadGone($channel);
 
             return ['gone', []];
         }
         $channel->gone = false;
+        $channel->heard = hrtime(true) / 1e9;
         $created = isset($answer['created_at']) ? (int) $answer['created_at'] : null;
         $expires = is_int($answer['expire_at'] ?? null) ? $answer['expire_at'] : null;
         $reset = $answer['reset'] ?? null;
@@ -8012,6 +8048,10 @@ final class Runtime
                 $answered[] = $channel;
             }
         }
+        $again = $online ? $this->inboxAgain() : null;
+        if ($again !== null) {
+            $answered[] = $again;
+        }
 
         // Only when nothing was waiting anywhere does the read wait. With one
         // channel it waits on that one. With more, every channel is waited on at
@@ -8107,6 +8147,10 @@ final class Runtime
                     $ask($channel, 0, $notAskedAfter);
                 }
             }
+        }
+        if ($online && $wait > 0) {
+            // Lost while this read waited.
+            $this->inboxAgain();
         }
 
         $budgetSaid = null;
