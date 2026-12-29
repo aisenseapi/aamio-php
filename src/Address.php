@@ -37,6 +37,12 @@ final class Address
         return preg_match('/^[a-z2-7]{20}$/D', $w) === 1;
     }
 
+    /** The name the service gives each thread it opens, also a new one at the same address. */
+    public static function isInstance(mixed $value): bool
+    {
+        return is_string($value) && preg_match('/^[a-z2-7]{16}$/D', $value) === 1;
+    }
+
     public static function w(string $id): string
     {
         if (!self::isId($id)) {

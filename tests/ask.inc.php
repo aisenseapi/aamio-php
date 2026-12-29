@@ -122,6 +122,87 @@ $asking($askService, $one);
 $check($why === null && $reply === null && $one->state === 'question',
     "aamio ask: a greeting for somebody else's post is not taken, and no question goes to its door");
 
+/**
+ * A question asked while $act has its way with what the asker asks about the door: "gate" or "post", with what was asked
+ * before it. What $act returns is the answer. Two seconds between two tries pass at once, and are counted.
+ */
+$askedAt = static function (callable $act, ?callable $clock = null) use ($askPartner, $asked): array {
+    $service = new FakeService();
+    $one = $askPartner($service);
+    $w = $one->door['w'];
+    $seen = [];
+    $waited = [];
+    $notes = [];
+    Http::$override = static function (string $method, string $url, ?string $body, array $headers, int $timeout = 40) use ($service, $one, $w, $act, &$seen): array {
+        $what = $one->state === 'question' ? match ($method . ' ' . $url) { 'GET https://aamio.at/' . $w . '/gate' => 'gate', 'POST https://aamio.at/' . $w => 'post', default => null } : null;
+        $answer = null;
+        if ($what !== null) {
+            $seen[] = $what;
+            $answer = $act($what, $service, $w, $seen);
+        }
+        $answer ??= $service($method, $url, $body, $headers);
+        if (isset($service->threads[$w])) {
+            $one->turn();
+        }
+
+        return $answer;
+    };
+    [$reply, $why] = $asked(static function () use ($one, $clock, &$notes, &$waited): ?array {
+        return Ask::ask($one->keys->public, 'What is 14 plus 19?', 'https://aamio.at', 20, null, $notes, null, $clock, static function (float $seconds) use (&$waited): void {
+            $waited[] = $seconds;
+        });
+    });
+
+    return [$reply, $why === null ? null : str_replace(AskFailed::class . ': ', '', $why), $seen, $waited, isset($service->threads[$w]) ? count($service->threads[$w]['messages']) : null, $service->posts === []];
+};
+
+// A door that closes gets no question, and the one who asks is told: before its gate is read, and after its gate has answered.
+foreach (['before its gate is read' => ['gate', 404, ['gate']], 'after its gate has answered' => ['post', 412, ['gate', 'post']]] as $when => [$at, $status, $expected]) {
+    $got = $askedAt(static function (string $what, FakeService $service, string $w) use ($at): void {
+        if ($what === $at) {
+            unset($service->threads[$w]);
+        }
+    });
+    $check($got === [null, 'the door the greeting named is gone (' . $status . '): ask again', $expected, [], null, true],
+        'aamio ask: a door that closes ' . $when . ' gets no question, and the one who asks is told', json_encode($got));
+}
+
+// The question is for the door that sent the greeting. What is opened there since gets no question it did not ask for.
+$got = $askedAt(static function (string $what, FakeService $service, string $w): void {
+    if ($what === 'post') {
+        $service->threads[$w] = ['messages' => [], 'instance' => FakeService::instance()] + $service->threads[$w];
+    }
+});
+$check($got === [null, 'the door the greeting named is gone (412): ask again', ['gate', 'post'], [], 0, true], 'aamio ask: a door opened again at the same address is another door', json_encode($got));
+
+// Also what a service without write-expect answers when the door ran out between the look at its gate and the question.
+foreach ([404, 410] as $status) {
+    $got = $askedAt(static fn (string $what): ?array => $what === 'post' ? [$status, ['error' => 'Thread has expired'], []] : null);
+    $check($got === [null, 'the door the greeting named is gone (' . $status . '): ask again', ['gate', 'post'], [], 0, true],
+        'aamio ask: a question answered ' . $status . ', as for a door that has expired, is told as that', json_encode($got));
+}
+
+// A gate that cannot be read is not a door without conditions, and not one that is gone. It is asked again, and without it
+// no question is sent.
+foreach ([[0, ['error' => 'no answer'], []], [429, ['error' => 'Too many reads'], []], [503, null, []], [404, ['error' => 'Not found'], []], [404, ['error' => 'No thread', 'w' => str_repeat('b', 20)], []],
+    [200, '<html>', []], [200, ['text'], []]] as $answer) {
+    $got = $askedAt(static fn (string $what): ?array => $what === 'gate' ? $answer : null);
+    $check($got === [null, 'the gate of the door could not be read (' . $answer[0] . '), so the question was not sent', ['gate', 'gate', 'gate', 'gate'], [2.0, 2.0, 2.0], 0, true],
+        'aamio ask: a gate that cannot be read is asked again, and without it no question is sent: ' . json_encode($answer), json_encode($got));
+}
+$got = $askedAt(static fn (string $what, FakeService $service, string $w, array $seen): ?array => $what === 'gate' && count($seen) === 1 ? [503, null, []] : null);
+$check(($got[0]['text'] ?? null) === '33' && array_slice($got, 1) === [null, ['gate', 'gate', 'post'], [2.0], 1, true], 'aamio ask: a gate that is read at the second try is enough', json_encode($got));
+$gone = 0;
+$got = $askedAt(static function (string $what) use (&$gone): ?array {
+    // The time for the question runs out as the gate is asked.
+    $gone = 19;
+
+    return $what === 'gate' ? [503, null, []] : null;
+}, static function () use (&$gone): float {
+    return microtime(true) + $gone;
+});
+$check($got === [null, 'the gate of the door could not be read (503), so the question was not sent', ['gate'], [], 0, true], 'aamio ask: with no time left for another try there is none', json_encode($got));
+
 // A target that names no partner stops before any contact.
 $askService = new FakeService();
 Http::$override = $askService;

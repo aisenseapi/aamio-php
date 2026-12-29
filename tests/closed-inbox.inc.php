@@ -20,9 +20,16 @@ declare(strict_types=1);
  * the message goes as before. The checks follow aamio-python's
  * tests/test_closed_inbox.py.
  *
+ * An inbox can also close between the answer of its gate and the message, and
+ * its owner can open another at the same address. So the message says which
+ * inbox it is for, the one whose gate was read, and the service judges that
+ * where it stores the message, from version 0.7.109. It says an inbox that is
+ * open where the gate named none.
+ *
  * Included by tests/runtime.php, with $fake, $root and $check in scope.
  */
 
+use Aamio\Board;
 use Aamio\Client;
 use Aamio\GateStop;
 use Aamio\Http;
@@ -62,6 +69,10 @@ echo "a message to an inbox that has closed\n";
     /** The inbox at w as it is once its owner has closed it: the service has nothing there. */
     $closed = static function (string $w) use ($fake): void {
         unset($fake->threads[$w]);
+    };
+    /** A new inbox at the same address, which whoever holds the read key can open once the first is closed, also in the same second. */
+    $another = static function (string $w) use ($fake): void {
+        $fake->threads[$w] = ['messages' => [], 'instance' => FakeService::instance()] + $fake->threads[$w];
     };
     /** What was asked of the service about w from here on, in the order it came: "gate" or "post". */
     $watched = static function (string $w) use ($fake): \Closure {
@@ -283,6 +294,281 @@ echo "a message to an inbox that has closed\n";
     $a->send($w, 'with its work');
     $check($seen() === ['gate', 'gate', 'post'], 'a message with work asks once before the work and once after', json_encode($seen()));
 
+    // ------------------------------------------------------------------ closed between the gate and the message
+    /** The inbox at $w is open when its gate is asked, for the first time or as the look given says, and ends right after. */
+    $afterItsGate = static function (string $w, ?callable $then = null, ?callable $end = null, int $look = 1) use ($fake, $closed): \Closure {
+        $looks = 0;
+
+        return static function (string $method, string $url, ?string $body, array $headers, mixed ...$rest) use ($fake, $w, $then, $end, $look, $closed, &$looks): array {
+            $answer = $fake($method, $url, $body, $headers, ...$rest);
+            if ($url === 'https://fake.test/' . $w . '/gate' && ++$looks === $look) {
+                ($end ?? $closed)($w);
+                if ($then !== null) {
+                    $then();
+                }
+            }
+
+            return $answer;
+        };
+    };
+    /** What each message to $w from here on says has to be there, in the order they are posted. */
+    $expects = static function (string $w) use ($fake): \Closure {
+        $from = count($fake->seen);
+
+        return static function () use ($fake, $from, $w): array {
+            $posts = array_filter(array_slice($fake->seen, $from), static fn (array $one): bool => $one['method'] === 'POST' && $one['url'] === 'https://fake.test/' . $w);
+
+            return array_values(array_map(static fn (array $one): ?string => $one['headers']['X-Expect'] ?? null, $posts));
+        };
+    };
+    /** A message with no condition, as clients before 0.4.21 write: where no inbox is, it opens a thread of its own. */
+    $fromAnOlderClient = static function (string $w) use ($fake): bool {
+        return $fake('POST', 'https://fake.test/' . $w, 'from a client that asks for nothing', [])[0] === 201 && ($fake->threads[$w]['by_a_message'] ?? null) === true;
+    };
+
+    [$a, , $w] = $pair();
+    $seen = $watched($w);
+    Http::$override = $afterItsGate($w);
+    $error = $refusal(static fn () => $a->send($w, 'it was open a moment ago'));
+    Http::$override = $override;
+    $entry = array_values($a->outbox)[0] ?? [];
+    $check($is410($error) && str_contains($told($error), $gone) && $seen() === ['gate', 'post'] && !isset($fake->threads[$w])
+        && [$entry['status'] ?? null, $entry['last_status'] ?? null, Runtime::outboxOutcome($entry)] === ['refused', 410, 'refused'] && $a->outboxPending() === [] && $a->outboxRetry($entry['id']) === [],
+        'an inbox that closes between its gate and the message gets nothing, and it is settled', $told($error) . ' ' . json_encode($seen()));
+    $dropped = $a->outboxForget($entry['id']);
+    $check($dropped['note'] === 'the inbox at that address has closed or expired, so it was not stored, and nothing will be sent now', 'and dropped it is not said to have left', json_encode($dropped));
+
+    // Both ways: opened in the moment between the gate and the message, and standing there when the gate is asked.
+    [$a, , $w] = $pair();
+    $seen = $watched($w);
+    $opened = null;
+    Http::$override = $afterItsGate($w, static function () use ($fromAnOlderClient, $w, &$opened): void {
+        $opened = $fromAnOlderClient($w);
+    });
+    $errors = [$refusal(static fn () => $a->send($w, 'to the owner'))];
+    Http::$override = $override;
+    $errors[] = $refusal(static fn () => $a->send($w, 'and once more'));
+    $check($opened === true && $is410($errors[0]) && $is410($errors[1]) && $seen() === ['gate', 'post', 'post', 'gate'] && count($bodies($w)) === 1,
+        'a thread an older client opened at the address is not taken for the inbox', $told($errors[0]) . ' ' . json_encode($seen()));
+
+    // The service lost the inbox, a message opened a thread at its address, and the owner reads on there.
+    [$a, $b, $w] = $pair();
+    $closed($w);
+    $opened = $fromAnOlderClient($w);
+    $fake->threads[$w]['id'] = $b->channels['inbox']->readKey;
+    $b->client->read($w, $b->channels['inbox']->readKey);
+    $check($opened && $a->send($w, 'what is written here is read')['seq'] === 2, 'a thread its owner reads is an inbox, whoever opened it');
+
+    // Its gate is then all there is to ask, as it was before 0.4.21.
+    [$a, , $w] = $pair();
+    $fake->judges = false;
+    Http::$override = $afterItsGate($w);
+    $sent = $a->send($w, 'to a service from before');
+    Http::$override = $override;
+    $fake->judges = true;
+    $check($sent['seq'] === 1 && count($bodies($w)) === 1 && !array_key_exists('instance', array_values($a->outbox)[0]), 'a service that does not judge it, and whose gate names no inbox, takes the message as before');
+
+    [$a, , $w] = $pair();
+    $fake->silent = true;
+    $error = $refusal(static fn () => $a->send($w, 'no answer to this one'));
+    $fake->silent = false;
+    Http::$override = $afterItsGate($w);
+    $rows = $a->outboxRetry($error->messageId);
+    Http::$override = $override;
+    $check([$rows[0]['status'] ?? null, $rows[0]['http'] ?? null] === ['attempted', 410] && !isset($fake->threads[$w]) && array_column($a->outboxPending(), 'id') === [$error->messageId],
+        'a message that may have arrived stays open when the service finds the inbox closed', json_encode($rows));
+
+    // As from something in front of the service, which knows nothing about inboxes. What became of the message is then not
+    // known, and it stays open.
+    foreach (['no body' => null, 'a page' => '<html>', 'no address' => ['error' => 'Precondition Failed'], 'another address' => ['error' => 'No inbox is open at this address', 'w' => str_repeat('b', 20)]] as $what => $body412) {
+        [$a, , $w] = $pair();
+        Http::$override = static function (string $method, string $url, ?string $body, array $headers, mixed ...$rest) use ($fake, $w, $body412): array {
+            return $method === 'POST' && $url === 'https://fake.test/' . $w ? [412, $body412, []] : $fake($method, $url, $body, $headers, ...$rest);
+        };
+        $error = $refusal(static fn () => $a->send($w, 'hello'));
+        Http::$override = $override;
+        $check($error instanceof SendFailed && [$error->outcome, $error->status] === ['attempted', 412] && !str_contains($told($error), $gone) && array_column($a->outboxPending(), 'id') === [$error->messageId],
+            'a 412 that does not name the address is not taken for a closed inbox: ' . $what, $told($error));
+    }
+
+    [$a, , $w] = $pair();
+    $first = $fake->threads[$w]['instance'];
+    $said = $expects($w);
+    $a->send($w, 'plain');
+    $fake->threads[$w]['gate'] = $asks;
+    $a->send($w, 'with its work');
+    $fake->threads[$w]['gate'] = [];
+    // The gate could not be read, or named no thread: then it is an inbox that is open.
+    $a->client->forgetGate($w);
+    $fake->gateFailures[] = [503, null, []];
+    $a->send($w, 'after a gate that said nothing');
+    $client = new Client('https://fake.test', $a->keys);
+    $client->send($w, 'as before');
+    $client->send($w, 'to this very thread', true, null, null, $client->gateNow($w)['instance']);
+    $check($said() === [$first, $first, 'open', null, $first], 'every message of the runtime says which inbox it is for, and the library only what it is asked to', json_encode($said()));
+
+    // ------------------------------------------------------------------ another inbox at the same address
+    [$a, , $w] = $pair();
+    $first = $fake->threads[$w]['instance'];
+    $seen = $watched($w);
+    $said = $expects($w);
+    Http::$override = $afterItsGate($w, null, $another);
+    $error = $refusal(static fn () => $a->send($w, 'for the inbox that was there'));
+    Http::$override = $override;
+    $entry = array_values($a->outbox)[0] ?? [];
+    $check($is410($error) && str_contains($told($error), $gone) && $seen() === ['gate', 'post'] && $said() === [$first] && $bodies($w) === [] && $fake->threads[$w]['instance'] !== $first
+        && [$entry['instance'] ?? null, $entry['status'] ?? null, $entry['last_status'] ?? null] === [$first, 'refused', 410] && $a->outboxPending() === [],
+        'an inbox opened again at the same address is another inbox', $told($error) . ' ' . json_encode([$seen(), $entry['instance'] ?? null]));
+    $check($a->send($w, 'a new message is for the one that is there now')['seq'] === 1, 'and a new message is for the one that is there now');
+
+    foreach (['before the look after its work' => [1, []], 'after that look' => [2, ['post']]] as $when => [$look, $posts]) {
+        [$a, , $w] = $pair();
+        $first = $fake->threads[$w]['instance'];
+        $fake->threads[$w]['gate'] = $asks;
+        $seen = $watched($w);
+        $said = $expects($w);
+        Http::$override = $afterItsGate($w, null, $another, $look);
+        $error = $refusal(static fn () => $a->send($w, 'after its work'));
+        Http::$override = $override;
+        $check($is410($error) && $seen() === ['gate', 'gate', ...$posts] && $said() === array_fill(0, count($posts), $first) && $bodies($w) === [],
+            'an inbox replaced ' . $when . ' gets nothing', $told($error) . ' ' . json_encode($seen()));
+    }
+
+    foreach (['never' => [0, ['gate', 'post', 'gate', 'post']], 'during the work' => [2, ['gate', 'post', 'gate']], 'after it' => [3, ['gate', 'post', 'gate', 'post']]] as $when => [$call, $asked]) {
+        // The second thing asked about the inbox is the message without work. It is answered 428, and the work follows.
+        [$a, , $w] = $pair();
+        $first = $fake->threads[$w]['instance'];
+        $seen = $watched($w);
+        $said = $expects($w);
+        $calls = 0;
+        Http::$override = static function (string $method, string $url, ?string $body, array $headers, mixed ...$rest) use ($fake, $w, $asks, $another, $call, &$calls): array {
+            $about = str_starts_with($url, 'https://fake.test/' . $w);
+            $fake->refuse = $about && $calls === 1;
+            $answer = $fake($method, $url, $body, $headers, ...$rest);
+            $fake->refuse = false;
+            if ($about && ++$calls === $call) {
+                $another($w);
+            }
+
+            return $about && $calls === 2 ? [428, ['error' => 'work required', 'gate' => $asks, 'seconds_left' => 500], []] : $answer;
+        };
+        $sent = null;
+        $error = $refusal(static function () use ($a, $w, &$sent): void {
+            $sent = $a->send($w, 'with its work');
+        });
+        Http::$override = $override;
+        $check(($when === 'never' ? $error === null && $sent['seq'] === 1 && count($bodies($w)) === 1 : $is410($error) && $bodies($w) === [])
+            && $seen() === $asked && $said() === array_fill(0, count(array_keys($asked, 'post', true)), $first),
+            'a 428 is answered in the same inbox or not at all: another opened ' . $when, $told($error) . ' ' . json_encode([$seen(), $said()]));
+    }
+
+    /** The home of $one, let go and held again, as by the next command. */
+    $again = static function (Runtime $one) use ($quiet): Runtime {
+        $home = $one->home;
+        $one->close();
+
+        return new Runtime($home, 'https://fake.test', null, true, $quiet);
+    };
+    /** A message whose answer never came: its id, with the service answering again afterwards. */
+    $unanswered = static function (Runtime $one, string $w, string $how = 'silent') use ($fake, $refusal): string {
+        $fake->$how = true;
+        $error = $refusal(static fn () => $one->send($w, 'no answer to this one'));
+        $fake->$how = false;
+
+        return $error instanceof SendFailed && $error->outcome === 'unknown' ? $error->messageId : '';
+    };
+
+    foreach (['silent' => 'never came', 'lost' => 'came, and whose answer did not'] as $how => $what) {
+        // The one an uncertain message could do harm in: an answer meant for a question in the first inbox arrives in the next.
+        [$a, , $w] = $pair();
+        $first = $fake->threads[$w]['instance'];
+        $id = $unanswered($a, $w, $how);
+        $a = $again($a);
+        $kept = $a->outbox[$id]['instance'] ?? null;
+        $another($w);
+        $seen = $watched($w);
+        $rows = $a->outboxRetry($id);
+        $check($kept === $first && [$rows[0]['status'] ?? null, $rows[0]['http'] ?? null] === ['attempted', 410] && $seen() === ['gate'] && $bodies($w) === []
+            && $a->outbox[$id]['instance'] === $first && array_column($a->outboxPending(), 'id') === [$id],
+            'a message sent again after a restart is for the inbox it was written to: one that ' . $what, json_encode([$kept, $rows, $seen()]));
+    }
+
+    [$a, , $w] = $pair();
+    $first = $fake->threads[$w]['instance'];
+    $id = $unanswered($a, $w);
+    $said = $expects($w);
+    $rows = $a->outboxRetry($id);
+    $check(($rows[0]['status'] ?? null) === 'delivered' && $said() === [$first] && $a->outbox[$id]['instance'] === $first, 'a message sent again to the same inbox arrives there', json_encode([$rows, $said()]));
+
+    // As an older version wrote it, or as something that is not an instance.
+    foreach (['nothing', null, '', str_repeat('a', 17), str_repeat('A', 16), 'open', 7, [str_repeat('a', 16)], str_repeat('a', 16) . "\n"] as $kept) {
+        [$a, , $w] = $pair();
+        $first = $fake->threads[$w]['instance'];
+        $id = $unanswered($a, $w);
+        $a->outbox[$id]['instance'] = $kept;
+        if ($kept === 'nothing') {
+            unset($a->outbox[$id]['instance']);
+        }
+        $said = $expects($w);
+        $rows = $a->outboxRetry($id);
+        $check(($rows[0]['status'] ?? null) === 'delivered' && $said() === [$first] && $a->outbox[$id]['instance'] === $first,
+            'an entry that names no inbox is for the one it finds: ' . json_encode($kept), json_encode([$rows, $said()]));
+    }
+
+    [$a, , $w] = $pair();
+    $onDisk = null;
+    Http::$override = static function (string $method, string $url, ?string $body, array $headers, mixed ...$rest) use ($fake, $w, $a, &$onDisk): array {
+        if ($method === 'POST' && $url === 'https://fake.test/' . $w) {
+            $onDisk = array_column(json_decode((string) file_get_contents($a->home . DIRECTORY_SEPARATOR . 'outbox.json'), true), 'instance');
+        }
+
+        return $fake($method, $url, $body, $headers, ...$rest);
+    };
+    $a->send($w, 'hello');
+    Http::$override = $override;
+    $check($onDisk === [$fake->threads[$w]['instance']], 'the disk says which inbox a message is for before it leaves', json_encode($onDisk));
+
+    // A name is for whoever it names, wherever they are now. An address is for the inbox that was there.
+    [$a, , $w] = $pair();
+    $first = $fake->threads[$w]['instance'];
+    $said = $expects($w);
+    Http::$override = $afterItsGate($w, null, $another);
+    $sent = $a->send('b', 'hello');
+    Http::$override = $override;
+    $second = $fake->threads[$w]['instance'];
+    $entries = array_values($a->outbox);
+    $check($sent['w'] === $w && $sent['seq'] === 1 && $first !== $second && $said() === [$first, $second]
+        && [$entries[0]['status'], $entries[0]['last_status'], $entries[1]['status'], $entries[1]['replaces']] === ['refused', 410, 'delivered', $entries[0]['id']],
+        'a partner with a new inbox at the same address gets the message there', json_encode([$said(), array_column($entries, 'status')]));
+
+    foreach ([
+        [str_repeat('a', 16), str_repeat('a', 16)], [' ' . str_repeat('b', 16) . ' ', str_repeat('b', 16)], [null, null], ['', null], [str_repeat('a', 15), null], [str_repeat('a', 17), null],
+        [str_repeat('A', 16), null], [str_repeat('a', 16) . ', ' . str_repeat('b', 16), null], ['open', null], [str_repeat('a', 15) . '1', null],
+    ] as [$named, $instance]) {
+        Http::$override = static fn (): array => [200, [], ['x-seconds-left' => '90'] + ($named === null ? [] : ['x-instance' => $named])];
+        $look = (new Client('https://fake.test'))->gateNow(str_repeat('q', 20));
+        Http::$override = $override;
+        $check($look === ['gate' => [], 'gone' => false, 'instance' => $instance, 'read' => true, 'status' => 200], 'the gate names its inbox in a header: ' . json_encode($named), json_encode($look));
+    }
+
+    $w = str_repeat('q', 19) . 'r';
+    $sent = $client->send($w, 'to an inbox that is open', true, null, null, 'open');
+    $check($sent['status'] === 412 && ($sent['body']['w'] ?? null) === $w && !isset($fake->threads[$w]), 'the library says when what it expects is not there, and nothing is stored', json_encode($sent));
+    $sent = (new Board($client))->answer(['id' => str_repeat('p', 26), 'w' => $w, 'key' => $client->keys->public], str_repeat('s', 20), 'I have it');
+    $check($sent['status'] === 412 && !isset($fake->threads[$w]), 'nor is the answer it gives to a post whose inbox has closed', json_encode($sent));
+
+    // The gate that was read goes with the inbox. What is open there next is asked for its own.
+    [$a, , $w] = $pair();
+    $fake->threads[$w]['gate'] = $asks;
+    $library = new Client('https://fake.test', $a->keys);
+    $taken = [$library->send($w, 'with its work', true, null, null, 'open')];
+    $before = $fake->threads[$w];
+    $closed($w);
+    $taken[] = $library->send($w, 'to one that has closed', true, null, null, 'open');
+    $fake->threads[$w] = ['gate' => [], 'messages' => [], 'instance' => FakeService::instance()] + $before;
+    $taken[] = $library->send($w, 'to the next one', true, null, null, 'open');
+    $check(array_column($taken, 'status') === [201, 412, 201] && [$taken[0]['work'] !== null, $taken[2]['work']] === [true, null], 'the gate of an inbox that is gone is not kept for the next one there', json_encode(array_map(static fn (array $sent): array => [$sent['status'], $sent['work']], $taken)));
+
     // ------------------------------------------------------------------ readable, board, handover
     [$a, $b] = $pair();
     $w = str_repeat('q', 19) . 'r';
@@ -308,17 +594,20 @@ echo "a message to an inbox that has closed\n";
             'a channel is not opened for an address that is gone', $told($stop));
     }
 
-    [$a, $b, $w] = $pair();
-    $seen = $watched($w);
-    Http::$override = $after($w, 1, static function () use ($closed, $w): void {
-        $closed($w);
-    });
-    $error = $refusal(static fn () => $a->openChannel('tender', 600, null, null, 'b'));
-    Http::$override = $override;
-    $said = $error instanceof SendFailed ? Runtime::commandLineStop($error) : [];
-    $check($error instanceof SendFailed && [$error->outcome, $error->status, $error->opened['label'] ?? null] === ['refused', 410, 'tender'] && $seen() === ['gate', 'gate'] && !isset($fake->threads[$w])
-        && str_contains((string) ($said['fix'] ?? ''), 'aamio refused it, so nobody has been given its address. Close it with `aamio channel close tender`'),
-        'a channel opened just before the other inbox closed says nobody has its address', $told($error) . ' ' . json_encode($seen()));
+    foreach (['closed' => $closed, 'was replaced' => $another] as $what => $end) {
+        foreach (['to a partner' => static fn (Runtime $a) => $a->openChannel('tender', 600, null, null, 'b'),
+            'with a key' => static fn (Runtime $a, Runtime $b, string $w) => $a->openChannelWith($b->keys->public, 600, 'tender', $w)] as $how => $open) {
+            [$a, $b, $w] = $pair();
+            $seen = $watched($w);
+            Http::$override = $afterItsGate($w, null, $end);
+            $error = $refusal(static fn () => $open($a, $b, $w));
+            Http::$override = $override;
+            $said = $error instanceof SendFailed ? Runtime::commandLineStop($error) : [];
+            $check($error instanceof SendFailed && [$error->outcome, $error->status, $error->opened['label'] ?? null] === ['refused', 410, 'tender'] && $seen() === ['gate', 'gate'] && $bodies($w) === []
+                && str_contains((string) ($said['fix'] ?? ''), 'aamio refused it, so nobody has been given its address. Close it with `aamio channel close tender`'),
+                'a channel opened ' . $how . ' just before the other inbox ' . $what . ' says nobody has its address', $told($error) . ' ' . json_encode($seen()));
+        }
+    }
 
     // ------------------------------------------------------------------ the inbox of this home
     //
@@ -515,9 +804,20 @@ echo "a message to an inbox that has closed\n";
     $refused = $client->send($w, 'an answer', true, null, $client->planNow($w));
     $there = isset($fake->threads[$w]);
     $first = $client->send($w, 'the first message there');
+    $unread = $client->gateNow($w);
+    unset($fake->threads[$w]['by_a_message']);
     $now = [$client->gateNow($w), $client->secondsLeft($w) > 590];
-    $check($before === ['gate' => [], 'gone' => true] && [$refused['status'], $refused['sent'], $refused['body']] === [410, null, ['error' => $gone]] && !$there && $first['status'] === 201 && is_string($first['sent']) && $now === [['gate' => [], 'gone' => false], true],
-        'the library says whether an inbox is gone when it is asked, and still opens a thread with a first message', json_encode([$before, $refused, $now]));
+    $isGone = static fn (int $status): array => ['gate' => [], 'gone' => true, 'instance' => null, 'read' => false, 'status' => $status];
+    $check($unread === $before && $before === $isGone(404) && [$refused['status'], $refused['sent'], $refused['body']] === [410, null, ['error' => $gone]] && !$there && $first['status'] === 201 && is_string($first['sent'])
+        && $now === [['gate' => [], 'gone' => false, 'instance' => $fake->threads[$w]['instance'], 'read' => true, 'status' => 200], true],
+        'the library says whether an inbox is gone when it is asked, and still opens a thread with a first message, which is no inbox before its owner has read it', json_encode([$before, $refused, $unread, $now]));
+    $unsaid = [];
+    foreach ([[0, ['error' => 'no answer'], []], [503, null, []], [404, ['error' => 'Not found'], []], [200, '<html>', []], [200, ['text'], []]] as $answer) {
+        $fake->gateFailures[] = $answer;
+        $look = $client->gateNow($w);
+        $unsaid[] = $look === ['gate' => [], 'gone' => false, 'instance' => null, 'read' => false, 'status' => $answer[0]];
+    }
+    $check($unsaid === [true, true, true, true, true], 'what does not say it leaves what was read before, and says that it was not read now', json_encode($unsaid));
     $fake->threads[$w]['expire_at'] = $fake->now - 1;
-    $check([$client->gateNow($w), $client->secondsLeft($w)] === [['gate' => [], 'gone' => true], null], 'and one that has expired takes its gate and its time with it');
+    $check([$client->gateNow($w), $client->secondsLeft($w)] === [$isGone(410), null], 'and one that has expired takes its gate and its time with it');
 })();

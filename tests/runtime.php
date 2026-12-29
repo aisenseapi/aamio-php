@@ -75,6 +75,8 @@ final class FakeService
     public bool $ignoreBudget = false;
     /** A service from before instances: no thread is named by one. */
     public bool $noInstance = false;
+    /** Whether it judges X-Expect where it stores a message, as services do from 0.7.109. An older one passes over it. */
+    public bool $judges = true;
     /** What the next reads of a gate answer, one [status, body, headers] each, before the thread is looked at. */
     public array $gateFailures = [];
     /** What the next closes answer, one status each: 0 is no answer at all. Empty, a close deletes the thread. */
@@ -89,6 +91,17 @@ final class FakeService
     public function __construct()
     {
         $this->now = time();
+    }
+
+    /** The name the service gives each thread it opens (aamio_thread_instance). */
+    public static function instance(): string
+    {
+        $name = '';
+        for ($i = 0; $i < 16; $i++) {
+            $name .= 'abcdefghijklmnopqrstuvwxyz234567'[random_int(0, 31)];
+        }
+
+        return $name;
     }
 
     public function __invoke(string $method, string $url, ?string $body, array $headers): array
@@ -143,7 +156,7 @@ final class FakeService
                 $this->threads[$w] = ['id' => $headers['X-Read'], 'created_at' => $this->now, 'expire_at' => $this->now + min((int) ($headers['X-TTL'] ?? 600), $this->mostTtl ?? PHP_INT_MAX), 'allow' => isset($headers['X-Allow']) && $headers['X-Allow'] !== '' ? explode(',', $headers['X-Allow']) : [], 'messages' => [], 'gate' => $json['gate'] ?? []];
                 // Each thread an instance of its own, as the service names it (aamio_thread_instance).
                 if (!$this->noInstance) {
-                    $this->threads[$w]['instance'] = bin2hex(random_bytes(8));
+                    $this->threads[$w]['instance'] = self::instance();
                 }
 
                 return [201, ['w' => $w, 'created_at' => $this->now, 'expire_at' => $this->threads[$w]['expire_at'], 'ttl' => (int) ($headers['X-TTL'] ?? 600), 'count' => 0, 'bytes' => 0, 'allow' => $this->threads[$w]['allow']] + (isset($this->threads[$w]['instance']) ? ['instance' => $this->threads[$w]['instance']] : []), []];
@@ -162,9 +175,14 @@ final class FakeService
                 if ($over) {
                     return [410, ['error' => 'Thread has expired', 'fix' => 'Open a new one', 'w' => $w, 'expire_at' => $thread['expire_at']], []];
                 }
+                if ($this->judges && ($thread['by_a_message'] ?? false)) {
+                    return [404, ['error' => 'No inbox is open at this address', 'w' => $w, 'fix' => 'A message opened the thread that is here, and nobody has read it.'], []];
+                }
 
                 // An inbox opened through the hosted endpoint says so in a header, as the service does.
                 return $thread === null ? [404, ['error' => 'No thread', 'w' => $w, 'fix' => 'The first message, or its owner, opens one'], []] : [200, $thread['gate'], ['x-seconds-left' => (string) max(0, $thread['expire_at'] - $this->now), 'x-expire-at' => (string) $thread['expire_at']]
+                    // Which inbox this is the gate of, for X-Expect, as services say from 0.7.109.
+                    + ($this->judges && isset($thread['instance']) ? ['x-instance' => $thread['instance']] : [])
                     + (($thread['opened_via'] ?? null) === 'hosted' ? ['x-opened-via' => 'hosted'] : [])];
             }
             if ($method === 'POST') {
@@ -184,12 +202,20 @@ final class FakeService
                 if ($this->breaks) {
                     return [500, ['error' => 'the fake broke', 'fix' => 'ask again'], []];
                 }
+                // What the sender expects to be here, judged where the message is stored.
+                $expect = $this->judges ? $headers['X-Expect'] ?? 'any' : 'any';
+                if ($expect === 'open' && ($thread === null || ($thread['by_a_message'] ?? false))) {
+                    return [412, ['error' => 'No inbox is open at this address', 'w' => $w, 'fix' => 'Nothing was stored.'], []];
+                }
+                if (!in_array($expect, ['any', 'open'], true) && ($thread['instance'] ?? null) !== $expect) {
+                    return [412, ['error' => 'The thread you expect is not at this address', 'w' => $w, 'fix' => 'Nothing was stored.'], []];
+                }
                 if ($thread === null) {
                     // A first message to an address nobody has open makes a thread there, whose read key nobody holds.
                     // The fake answered 404, and a message to a closed inbox was then a refusal here and a delivery at
                     // the service (found by aisense on 28 December 2026).
-                    $thread = $this->threads[$w] = ['id' => 'nobody-' . bin2hex(random_bytes(8)), 'created_at' => $this->now, 'expire_at' => $this->now + 600, 'allow' => [], 'messages' => [], 'gate' => []]
-                        + ($this->noInstance ? [] : ['instance' => bin2hex(random_bytes(8))]);
+                    $thread = $this->threads[$w] = ['id' => 'nobody-' . bin2hex(random_bytes(8)), 'created_at' => $this->now, 'expire_at' => $this->now + 600, 'allow' => [], 'messages' => [], 'gate' => [], 'by_a_message' => true]
+                        + ($this->noInstance ? [] : ['instance' => self::instance()]);
                 }
                 if ($thread['allow'] !== [] && !isset($headers['X-Key'])) {
                     return [403, ['error' => 'signed only', 'fix' => 'sign it'], []];
@@ -277,6 +303,9 @@ final class FakeService
 
                 $messages = $kept;
             }
+
+            // Its owner reads it, so from now on what is written there reaches somebody.
+            unset($this->threads[$w]['by_a_message']);
 
             return [200, ['w' => $w, 'exists' => true, 'created_at' => $thread['created_at'] ?? $this->now, 'expire_at' => $thread['expire_at']] + (isset($thread['instance']) ? ['instance' => $thread['instance']] : []) + ['count' => count($thread['messages']), 'messages' => $messages, 'next' => $messages === [] ? $after : end($messages)['seq'], 'waited' => 0] + $extra + ($reset === null ? [] : ['reset' => $reset]), []];
         }
@@ -1012,7 +1041,7 @@ $fake->threads[$openW]['messages'][] = ['seq' => 2, 'at' => $fake->now + 2, 'typ
 [, $first] = $a->poll($a->channels['open-room']);
 // A new thread, as the service makes one: opened later, and named by an instance of its own.
 $fake->threads[$openW]['created_at'] = $fake->now + 500;
-$fake->threads[$openW]['instance'] = bin2hex(random_bytes(8));
+$fake->threads[$openW]['instance'] = FakeService::instance();
 $fake->threads[$openW]['messages'] = [['seq' => 1, 'at' => $fake->now + 501, 'type' => 'text', 'body' => $order, 'sha256' => hash('sha256', $order), 'from' => $b->keys->public, 'sig' => $sig, 'verified' => true, 'sealed' => false]];
 [, $again] = $a->poll($a->channels['open-room']);
 $check(count($first) === 1 && $first[0]['replay'] === false && count($again) === 1 && $again[0]['replay'] === true, 'a message sent again after the service lost its store comes back as a replay: the hashes are the reader\'s, not the thread\'s');
@@ -1020,7 +1049,7 @@ $check(count($first) === 1 && $first[0]['replay'] === false && count($again) ===
 // cursor, so only created_at shows it, and the channel forgets the thread.
 $news = 'something new';
 $fake->threads[$openW]['created_at'] = $fake->now + 900;
-$fake->threads[$openW]['instance'] = bin2hex(random_bytes(8));
+$fake->threads[$openW]['instance'] = FakeService::instance();
 $fake->threads[$openW]['messages'] = [
     ['seq' => 1, 'at' => $fake->now + 901, 'type' => 'text', 'body' => $news, 'sha256' => hash('sha256', $news), 'from' => $b->keys->public, 'sig' => $b->keys->sign(Keys::threadSigningInput($openW, $news)), 'verified' => true, 'sealed' => false],
     ['seq' => 2, 'at' => $fake->now + 902, 'type' => 'text', 'body' => $order, 'sha256' => hash('sha256', $order), 'from' => $b->keys->public, 'sig' => $sig, 'verified' => true, 'sealed' => false],

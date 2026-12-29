@@ -81,6 +81,13 @@ does this before every message:
 $sent = $client->send($w, 'text', plan: $client->planNow($w));   // $sent['status'] is 410 when the inbox is gone
 ```
 
+The message is for the inbox the plan was made for, and the service judges that
+where it stores the message. One that closes in between gets nothing, and
+neither does another that is opened at the same address.
+`send($w, 'text', expect: 'open')` asks only for an inbox that is open, and the
+status is then 412. A service without `write-expect` passes over it, and there
+the plan is what stops the message.
+
 `Aamio\Gate` has the pieces on their own: `canonical`, `hash`, `solve`,
 `zeroBits`, `plan`.
 
@@ -198,7 +205,9 @@ outcome, *refused* or *unknown*, the message id and the status; and
 `Aamio\GateStop` when the inbox asks for something this client cannot do,
 before anything is stored. `Runtime::sendAdvice` says whether the same bytes
 may be sent again. An unknown outcome is not a failure: the message may have
-landed, and `outboxRetry` sends the stored bytes, never a new composition.
+landed, and `outboxRetry` sends the stored bytes, never a new composition. They
+go to the inbox they were first sent to, and nowhere when that one has closed
+or another is at its address.
 `boardAnswer` is a send too and goes the same way: it used to post directly,
 and with no answer from the network it threw "answer failed", with nothing in
 the outbox to send again, so the next move was a second answer. So does the

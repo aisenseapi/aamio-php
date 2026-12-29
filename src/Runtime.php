@@ -2089,12 +2089,12 @@ final class Runtime
             // an inbox whose gate cannot be met stops here, with no channel
             // left open behind it.
             [$replyTo, $key] = $this->recipient($to);
-            $this->canHandOver($replyTo);
+            $instance = $this->canHandOver($replyTo);
             $this->handoverFits($key, $ttl, $note);
             if (!in_array($key, $keys, true)) {
                 $keys[] = $key;
             }
-            $handover = [$replyTo, $key];
+            $handover = [$replyTo, $key, $instance];
         }
 
         if ($keys === [] && is_array($gate) && is_array($gate['require'] ?? null) && array_key_exists('per_key', $gate['require'])) {
@@ -2117,8 +2117,8 @@ final class Runtime
             return $result;
         }
 
-        [$replyTo, $key] = $handover;
-        $told = $this->handOver($channel, $key, $replyTo, $note);
+        [$replyTo, $key, $instance] = $handover;
+        $told = $this->handOver($channel, $key, $replyTo, $note, $instance);
 
         return $result + ['handed_to' => $this->nameForKey($key) ?? $key, 'address_sent_to' => $replyTo] + $told;
     }
@@ -2265,8 +2265,10 @@ final class Runtime
      * longer than a caller with a time limit may wait stops here: this runtime
      * cannot work in the background, and a handover that ran out of time would
      * leave the channel open with its address on the way to nobody.
+     *
+     * Answers which inbox that is, for handOver(): the address of the channel is for that one.
      */
-    private function canHandOver(string $replyTo): void
+    private function canHandOver(string $replyTo): ?string
     {
         $read = $this->client->gateNow($replyTo);
         if ($read['gone']) {
@@ -2283,6 +2285,8 @@ final class Runtime
                 'Hand the channel over from the command line, where the work has the time it needs: aamio board channel KEY --reply-to ADDRESS.',
             );
         }
+
+        return $read['instance'];
     }
 
     /** The channel's address sent to $replyTo, sealed to $key and signed, through the outbox like any send. */
@@ -2329,8 +2333,10 @@ final class Runtime
      * and says whether anything left this machine. Only a refusal and a gate
      * used to: a file that would not write, found in a review of 30 September
      * 2026, left an open channel out of the answer.
+     *
+     * $instance is the inbox canHandOver() asked about. Another at the same address since is not given it.
      */
-    private function handOver(Channel $channel, string $key, string $replyTo, ?string $note = null): array
+    private function handOver(Channel $channel, string $key, string $replyTo, ?string $note = null, ?string $instance = null): array
     {
         $opened = ['label' => $channel->label, 'w' => $channel->w, 'expire_at' => $channel->expireAt];
         $id = null;
@@ -2341,7 +2347,7 @@ final class Runtime
             // the outbox like one. It was posted directly, and a refusal was a
             // bare error: on the command line a traceback, with the channel
             // open and its address delivered to nobody.
-            $entry = $this->outboxAdd($replyTo, $key, $envelope, $body);
+            $entry = $this->outboxAdd($replyTo, $key, $envelope, $body, null, $instance === null ? null : ['instance' => $instance]);
             $id = $entry['id'];
             [$status, $handed] = $this->deliver($entry);
         } catch (GateStop $stop) {
@@ -5541,12 +5547,13 @@ final class Runtime
         if ($this->channelCalled($label) !== null) {
             $label .= '-' . time();
         }
+        $instance = null;
         if ($replyTo !== null) {
             // The gate of the inbox the address goes to, read before anything
             // is opened, as openChannel and the Node runtime read it: a gate
             // that cannot be met stopped the handover after the channel was
             // open, and it stayed open with nobody given its address.
-            $this->canHandOver($replyTo);
+            $instance = $this->canHandOver($replyTo);
             $this->handoverFits($key, $ttl, $note);
         }
         $opened = $this->client->open($ttl, [$key]);
@@ -5556,7 +5563,7 @@ final class Runtime
         $channel = new Channel($label, $opened['id'], $opened['w'], (int) $opened['body']['expire_at'], [$key]);
         $this->channels[$label] = $channel;
         $this->saveState();
-        $told = $replyTo !== null ? $this->handOver($channel, $key, $replyTo, $note) : [];
+        $told = $replyTo !== null ? $this->handOver($channel, $key, $replyTo, $note, $instance) : [];
 
         return ['label' => $label, 'w' => $channel->w, 'expire_at' => $channel->expireAt, 'with' => $this->nameForKey($key) ?? $key, 'address_sent_to' => $replyTo] + $told;
     }
@@ -6087,14 +6094,14 @@ final class Runtime
     }
 
     /**
-     * POST an envelope to an inbox with the work its gate asks for, answering a 428 once. The gate is asked for each
-     * message, here or by the caller that gives its $plan, and an inbox that is gone gets nothing and answers 410.
+     * POST an envelope to an inbox with the work its gate asks for, answering a 428 once. The gate was asked for this
+     * message and is in $plan, and an inbox that is gone gets nothing and answers 410.
      */
-    private function post(string $w, string $envelope, array &$notes, ?array $plan = null): array
+    private function post(string $w, string $envelope, array &$notes, array $plan): array
     {
         $this->posts++;
         try {
-            $sent = $this->client->send($w, $envelope, true, null, $plan ?? $this->client->planNow($w));
+            $sent = $this->client->send($w, $envelope, true, null, $plan);
         } catch (\InvalidArgumentException | \LogicException $refused) {
             // Refused here before any byte left: an address that is not one, no
             // keys, or a message over the size. Not a post, so a failure of this
@@ -6112,10 +6119,33 @@ final class Runtime
         return [$sent['status'], $sent['body']];
     }
 
+    /**
+     * Which inbox the message is for: the one whose gate was read for it first.
+     *
+     * It stays that one through the work, a 428 and every retry, also after a restart, since it is written with the
+     * entry. A message whose answer never came would otherwise arrive in the next inbox at the same address. An entry
+     * without it is from an older version, or from a service that does not name the thread.
+     */
+    private function meantFor(string $id, ?string $instance): ?string
+    {
+        if (!Address::isInstance($this->outbox[$id]['instance'] ?? null)) {
+            unset($this->outbox[$id]['instance']);
+            if ($instance !== null) {
+                $this->outbox[$id]['instance'] = $instance;
+            }
+        }
+
+        return $this->outbox[$id]['instance'] ?? null;
+    }
+
     /** Send the stored bytes once, and record what the answer allows us to claim. $plan is one the caller made just now. */
     private function deliver(array $entry, ?array $plan = null): array
     {
         $id = $entry['id'];
+        // Read before the entry is saved, so what is on the disk says which inbox it is for before it leaves.
+        $meant = $this->outbox[$id]['instance'] ?? null;
+        $plan ??= $this->client->planNow($entry['w'], Address::isInstance($meant) ? $meant : null);
+        $plan['instance'] = $this->meantFor($id, $plan['instance']);
         $this->outbox[$id]['attempts']++;
         $this->outbox[$id]['status'] = 'sending';
         try {
@@ -6332,7 +6362,7 @@ final class Runtime
         'attempted' => 'a send was attempted and its answer does not prove the message is absent, so its outcome stays unknown and nothing here can recall it',
         'delivered' => 'the service had already stored it when this was dropped; dropping the entry does not unsend it',
         'refused' => 'the service answered that it refused this one, so it was not stored, but the attempt did leave this machine',
-        // refused with 410. The inbox was gone, and a message for one is not posted, so whether an attempt left is not said.
+        // refused with 410. The inbox was gone, and a message for one is not stored, so whether an attempt left is not said.
         'gone' => 'the inbox at that address has closed or expired, so it was not stored, and nothing will be sent now',
         'unknown' => 'a send was already away when this was dropped, so its outcome stays unknown and nothing here can recall it',
         'not_found' => 'this outbox has no message with that id, so nothing was dropped and nothing was sent',

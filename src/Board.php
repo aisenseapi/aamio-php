@@ -169,7 +169,8 @@ final class Board
             $body['data'] = $data;
         }
 
-        return $this->client->send((string) $post['w'], $body, true, (string) $post['key']);
+        // The board takes a post only with an inbox that is open, so an answer goes to that inbox or not at all.
+        return $this->client->send((string) $post['w'], $body, true, (string) $post['key'], null, 'open');
     }
 
     /** An inbox for answers: any key, signed only, living $ttl seconds. Returns ['id', 'w', ...]. */

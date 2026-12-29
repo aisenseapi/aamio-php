@@ -141,14 +141,18 @@ final class Ask
      * The partner's answer, or null when $wait seconds passed without one. AskFailed when it could not be asked: a
      * target that names no partner, an inbox that could not be opened, a poke the board did not take, a door that is
      * gone. $notes gets what whoever asked should be told beside the answer, as that it is not known whether the
-     * question arrived. Nothing is asked again: a question sent twice can run the model twice.
+     * question arrived. Nothing is asked again: a question sent twice can run the model twice. $clock is the time in
+     * seconds, and $pause waits for some of them.
      */
     public static function ask(string $target, string $question, ?string $host = null, int $wait = 120, ?callable $log = null, array &$notes = [],
-        ?callable $find = null, ?callable $clock = null): ?array
+        ?callable $find = null, ?callable $clock = null, ?callable $pause = null): ?array
     {
         $log ??= static function (string $line): void {
         };
         $clock ??= static fn (): float => microtime(true);
+        $pause ??= static function (float $seconds): void {
+            usleep((int) ($seconds * 1e6));
+        };
         if (trim($question) === '') {
             throw new AskFailed('the question is empty');
         }
@@ -260,12 +264,26 @@ final class Ask
             // The envelope goes as a value, so it goes as JSON; its hash is that of the bytes the client sends.
             $value = (array) json_decode($envelope, true);
             $envelopeSha = Codec::sha256hex(Codec::json($value));
-            $sent = $client->send($door, $value, true);
+            // A question to a door that has closed opens a new thread there, and nobody answers it. So the gate is asked
+            // first, and the question is for the door whose gate it was: the service judges that where it stores it.
+            $look = $client->gateNow($door);
+            for ($tries = 0; !$look['gone'] && !$look['read'] && $tries < 3 && $clock() + 2 < $deadline; $tries++) {
+                // A gate that could not be read is not a door without one: the question is not sent on a guess.
+                $pause(2);
+                $look = $client->gateNow($door);
+            }
+            if ($look['gone']) {
+                throw new AskFailed('the door the greeting named is gone (' . $look['status'] . '): ask again');
+            }
+            if (!$look['read']) {
+                throw new AskFailed('the gate of the door could not be read (' . $look['status'] . '), so the question was not sent');
+            }
+            $sent = $client->send($door, $value, true, null, null, $look['instance'] ?? 'open');
             $status = (int) ($sent['status'] ?? 0);
             if (($sent['stopped'] ?? false) === true) {
                 throw new AskFailed("the door's gate cannot be met: " . (string) ($sent['body']['error'] ?? 'unknown'));
             }
-            if ($status === 404 || $status === 410) {
+            if ($status === 404 || $status === 410 || $status === 412) {
                 throw new AskFailed('the door the greeting named is gone (' . $status . '): ask again');
             }
             if ($status === 0 || $status >= 500) {
