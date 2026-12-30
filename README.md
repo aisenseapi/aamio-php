@@ -581,6 +581,9 @@ underscores, with a letter or a digit first, so it is one word in every shell
 and the same on the command line, over MCP and in a pairing. A name that is in
 your address book already stays as it is.
 
+An address book holds at most 100 partners, since an inbox can name at most 100.
+One more is refused, and the answer says how to take one out.
+
 Scopes have names in the runtime, and the name is all the command line and the
 MCP tools take. `aamio scope share` sends a scope only to a partner in the
 address book, never to an address, since an address can be anyone's. A scope a

@@ -310,6 +310,39 @@ echo "pairing\n";
     $check($answerer->pokePair($postId, $digits, "K\u{e5}re.2")['contact']['pair']['name'] === "K\u{e5}re.2" && array_column($answerer->partnerList(), 'key', 'name') === ['ola' => $stranger],
         'letters are letters in every alphabet, and nobody is added by one yes');
 
+    // The address book as full as it may be, of partners who are nobody here.
+    $fill = static function (Runtime $runtime): void {
+        (function (): void {
+            $this->partners = array_map(static fn (int $number): array => ['name' => 'p' . $number, 'key' => Keys::generate()->public], range(0, Runtime::MAX_PARTNERS - 1));
+        })->call($runtime);
+    };
+    $two = $toTheCode();
+    [$sender, $answerer, $postId, $digits] = [$two->sender, $two->receiver, $two->postId, $two->code];
+    $fill($answerer);
+    $fullBook = $refusal(static fn () => $answerer->pokePair($postId, $digits, 'ola'));
+    $check($code($fullBook) === 'partners_full' && $fullBook->getMessage() === 'the address book holds 100 partners, and an inbox names at most 100, so there is no room for this one and nothing was sent. '
+        . 'Take out one you no longer need with aamio partner remove NAME, then do this again' && $refused(static fn () => $answerer->pokePairName($postId, 'ola')) === 'partners_full'
+        && $kept($answerer, $postId)['said'] === null && $steps($sender) === [], 'a full address book is said before the yes goes, so the other side writes no partner this one could not', json_encode($fullBook?->getMessage()));
+    // The key the contact is with is in the book already: the pairing adds nobody.
+    (function () use ($sender): void {
+        $this->partners[0] = ['name' => 'naboen', 'key' => $sender->keys->public];
+    })->call($answerer);
+    $called = $answerer->pokePair($postId, $digits)['contact']['pair']['name'];
+    $sender->pokePair($postId, $digits, 'kari');
+    $check($called === 'naboen' && $taken($answerer) === ['agreed'] && $kept($answerer, $postId)['state'] === 'done' && count($answerer->partnerList()) === 100, 'and a partner the book has already is paired with, full or not');
+    $two = $toTheCode();
+    [$sender, $receiver, $postId, $digits] = [$two->sender, $two->receiver, $two->postId, $two->code];
+    $receiver->pokePair($postId, $digits, 'ola');
+    $fill($receiver);
+    $sender->pokePair($postId, $digits, 'kari');
+    $got = $taken($receiver);
+    $told = $notes($receiver, 'pair_not_finished');
+    $check($got === ['agreed'] && $receiver->partnerByName('ola') === null && count($told) === 1 && $told[0]['what'] === 'Both of you have said yes in the pairing with the contact ' . $postId . ', and the partner could not be written: '
+        . 'the address book holds 100 partners, and an inbox names at most 100, so ola was not added. Take out one you no longer need with aamio partner remove NAME, then do this again. '
+        . 'aamio poke pair ' . $postId . ' tries again while the contact lives; aamio partner add NAME KEY adds them by hand.', 'an address book that filled up after the yes is said', json_encode($told));
+    $receiver->partnerRemove('p0');
+    $check($receiver->pokePair($postId)['contact']['pair']['state'] === 'done' && $receiver->partnerByName('ola')['key'] === $sender->keys->public, 'and the partner is written when there is room');
+
     // ---------------------------------------------------------------------------------------- a card, and what it names
     // The whole pairing, the sender first: what each side answered to its yes.
     $through = static function (\stdClass $two, array $called = ['kari', 'ola']) use ($taken): array {

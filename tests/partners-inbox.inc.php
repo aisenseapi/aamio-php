@@ -348,6 +348,64 @@ foreach ($postIds as $id) {
     unset($fake->posts[$id]);
 }
 
+// A full address book. The inbox names every partner, and the service takes a hundred keys in one list. With partner 21,
+// while it took twenty, partner add answered that the partner was added, and an hour later there was no inbox any more:
+// the next could not be opened (found on 30 December 2026). So a full book says no.
+echo "a full address book takes nobody more\n";
+$someBook = static fn (int $many): array => array_map(static fn (int $number): array => ['name' => 'p' . $number, 'key' => Keys::generate()->public], range(0, $many - 1));
+/** A home whose address book holds so many, and its inbox open for as many of them as an inbox can name. */
+$fullHome = static function (string $name, int $many) use ($root, $quiet, $someBook): Runtime {
+    $home = $root . DIRECTORY_SEPARATOR . $name;
+    mkdir($home, 0700, true);
+    $book = $someBook($many);
+    file_put_contents($home . '/partners.json', json_encode(array_slice($book, 0, Runtime::MAX_PARTNERS)));
+    $runtime = new Runtime($home, 'https://fake.test', [$name], false, $quiet);
+    $runtime->ensureInbox();
+    if ($many > Runtime::MAX_PARTNERS) {
+        // As an earlier version, or a hand, left it.
+        $runtime->close();
+        file_put_contents($home . '/partners.json', json_encode($book));
+        $runtime = new Runtime($home, 'https://fake.test', null, false, $quiet);
+    }
+
+    return $runtime;
+};
+$coded = static function (callable $act): array {
+    try {
+        $act();
+    } catch (\Throwable $error) {
+        return [Runtime::errorCode($error), $error->getMessage()];
+    }
+
+    return ['nothing was refused', ''];
+};
+$f = $fullHome('full', 99);
+$out = $f->partnerAdd('Q', $Q);
+$named = $fake->threads[$f->channels['inbox']->w]['allow'];
+$check($out['rotated'] === true && Runtime::MAX_PARTNERS === 100 && count($f->partnerList()) === 100 && count($named) === 100 && $write($f->channels['inbox']->w, $Q) === 201, 'the hundredth partner is taken, and the inbox names it');
+$onDiskNow = static fn (Runtime $runtime): array => [file_get_contents($runtime->home . '/partners.json'), file_get_contents($runtime->home . '/state.json')];
+$before = [$onDiskNow($f), count($fake->calls), $f->channels['inbox']];
+$said = $coded(static fn () => $f->partnerAdd('R', $R));
+$check($said === ['partners_full', 'the address book holds 100 partners, and an inbox names at most 100, so R was not added. Take out one you no longer need with aamio partner remove NAME, then do this again'], 'one more is refused, with why and what to do', json_encode($said));
+$check([$onDiskNow($f), count($fake->calls), $f->channels['inbox']] === $before && $states($f) === [] && $f->partnerByName('R') === null, 'and nothing is written, asked for or changed');
+$out = $f->partnerAdd('p0', $R);
+$renamed = $f->partnerAdd('R', $R);
+$check($out['rotated'] === true && $renamed['rotated'] === false && count($f->partnerList()) === 100 && $f->partnerByKey($R)['name'] === 'R' && $write($f->channels['inbox']->w, $R) === 201, 'a new key for a name and a new name for a key add nobody, and always go');
+$f->partnerRemove('p1');
+$check($f->partnerAdd('P', $p->keys->public)['rotated'] === true && $write($f->channels['inbox']->w, $p->keys->public) === 201, 'and with one taken out there is room for one');
+$f->close();
+$f = $fullHome('over', 102);
+$old = $f->channels['inbox'];
+$what = static fn (int $many): string => 'the address book holds ' . $many . ' partners, and an inbox names at most 100. Take out those you no longer need with aamio partner remove NAME. ';
+$stays = 'The old inbox stays in use with its old list.';
+$out = $f->partnerAdd('p0', $R);
+$check($out['rotated'] === false && $out['inbox'] === $old->w && str_ends_with($out['error'], $what(102) . $stays) && str_ends_with($f->partnerRemove('p1')['error'], $what(101) . $stays) && $states($f) === ['rotation_failed'], 'a book from before the limit says what to take out', json_encode($out));
+$old->expireAt = time() - 1;
+$said = $coded(static fn () => $f->ensureInbox());
+$check($said === ['inbox_unavailable', 'could not open inbox: the inbox could not be opened: ' . $what(101) . 'There is none until it can be.'], 'and once the old inbox is over it says there is none', json_encode($said));
+$check($f->partnerRemove('p2')['rotated'] === true && $write($f->channels['inbox']->w, $R) === 201, 'and is well again at a hundred');
+$f->close();
+
 $s->close();
 
 $g->close();

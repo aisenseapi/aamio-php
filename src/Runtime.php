@@ -821,7 +821,9 @@ final class Runtime
 
     public function saveState(): void
     {
-        $this->saveJson('state.json', ['tags' => $this->tags, 'peers' => $this->peers, 'channels' => array_map(static fn (Channel $c): array => $c->toState(), array_values($this->channels))]);
+        // An empty map is an object in the file, as the other clients write it: the compiled one stopped at a list.
+        $peers = $this->peers === [] ? new \stdClass() : $this->peers;
+        $this->saveJson('state.json', ['tags' => $this->tags, 'peers' => $peers, 'channels' => array_map(static fn (Channel $c): array => $c->toState(), array_values($this->channels))]);
     }
 
     private function saveOutbox(): void
@@ -1030,6 +1032,10 @@ final class Runtime
             if ($p['name'] !== $name && CaseFold::lower($p['name']) === CaseFold::lower($name) && $p['key'] !== $key) {
                 throw new AmbiguousPartner(sprintf('%s is in the address book with another key, and %s differs from it only in upper and lower case, which would make a send by name a guess. Give %s exactly to replace its key, or choose another name.', $p['name'], $name, $p['name']));
             }
+        }
+        // A new key for a name in the book, or a new name for a key, adds nobody and always goes.
+        if (count($this->partners) >= self::MAX_PARTNERS && !in_array($name, array_column($this->partners, 'name'), true) && !in_array($key, array_column($this->partners, 'key'), true)) {
+            throw new CodedInvalidArgument('partners_full', self::bookIsFull(count($this->partners), $name . ' was not added'));
         }
         // The new book counts only once partners.json holds it. Put in place
         // first, a write that failed left this process sealing to the new key
@@ -1769,11 +1775,12 @@ final class Runtime
      * stopping, not a revocation: the service takes the write until the
      * thread expires.
      *
-     * A rotation that fails leaves the old inbox in use, and says so.
+     * A rotation that fails leaves the old inbox in use while it lives, and says so.
      */
     private function rotateInbox(string $reason, bool $caller = false): array
     {
         $old = $this->channels['inbox'] ?? null;
+        $held = $old !== null && !$old->gone && $old->expireAt > time();
         $wanted = $this->wantedAllow();
         if ($wanted === null && $old !== null && $old->allow !== []) {
             // The last partner is gone. An inbox open to anyone would take
@@ -1783,7 +1790,14 @@ final class Runtime
         }
         $opened = $this->client->open(self::INBOX_TTL, $wanted);
         if ($opened['status'] !== 201) {
-            $what = 'the inbox could not be opened again after ' . $reason . ': ' . $opened['status'] . ' ' . json_encode($opened['body']) . '. The old inbox stays in use with its old list.';
+            $why = $opened['status'] . ' ' . json_encode($opened['body']);
+            if ($opened['status'] === 400 && $wanted !== null && count($wanted) > self::MAX_PARTNERS) {
+                // A book from before the limit, or filled by another program: the service's own words name a list the owner
+                // has not seen.
+                $why = 'the address book holds ' . count($wanted) . ' partners, and an inbox names at most ' . self::MAX_PARTNERS . '. Take out those you no longer need with aamio partner remove NAME';
+            }
+            $what = $held ? 'the inbox could not be opened again after ' . $reason . ': ' . $why . '. The old inbox stays in use with its old list.'
+                : 'the inbox could not be opened: ' . $why . '. There is none until it can be.';
             $this->noteTrouble('inbox', 'rotation_failed', $what, $old?->w);
 
             return ['rotated' => false, 'inbox' => $old?->w, 'allow' => $this->allowNames($old?->allow ?? []), 'error' => $what];
@@ -1835,7 +1849,7 @@ final class Runtime
             }
             $this->attention = $noted;
             $what = 'the inbox opened again after ' . $reason . ' could not be written down (' . $error->getMessage() . '), so it is not used: a partner would write where this home cannot read after a restart. '
-                . ($old !== null ? 'The old inbox stays in use with its old list.' : 'There is no inbox until state.json can be written.');
+                . ($held ? 'The old inbox stays in use with its old list.' : 'There is no inbox until state.json can be written.');
             $this->noteTrouble('inbox', 'rotation_failed', $what, $old?->w);
 
             return ['rotated' => false, 'inbox' => $old?->w, 'allow' => $this->allowNames($old?->allow ?? []), 'error' => $what];
@@ -2139,6 +2153,10 @@ final class Runtime
     private const NEW_NAME = '/^[\p{L}\p{N}][\p{L}\p{N}_.-]{0,31}$/Du';
     public const NEW_PARTNER_NAME = 'a new partner\'s name is 1 to 32 letters, digits, dots, dashes and underscores, starting with a letter or a digit. '
         . 'A name that is in the address book already stays as it is, and is given exactly to replace its key';
+    // The most partners an address book takes. The inbox names every one of them to the service, which takes a hundred
+    // keys in one list. With one more the next inbox could not be opened, and nobody reached this home once the old one
+    // was over.
+    public const MAX_PARTNERS = 100;
     // A door made for one invitation is held for this long after its card has ended: a poke sent with the card just
     // before that lives for up to an hour on the board, and the door is read until none can be left.
     public const DOOR_ONCE_GRACE = 3600;
@@ -2153,6 +2171,12 @@ final class Runtime
     ];
     // What a message does to a contact could not be written down: the read takes it again at its next round.
     private const CONTACTS_NOT_KEPT = 'contacts_not_kept';
+
+    /** Why nobody more goes into the address book, and what to do about it. $held is how many it has, $so what did not happen. */
+    private static function bookIsFull(int $held, string $so): string
+    {
+        return 'the address book holds ' . $held . ' partners, and an inbox names at most ' . self::MAX_PARTNERS . ', so ' . $so . '. Take out one you no longer need with aamio partner remove NAME, then do this again';
+    }
 
     public static function isNewPartnerName(mixed $name): bool
     {
@@ -4546,6 +4570,10 @@ final class Runtime
     {
         $key = $record['key'] ?? null;
         $known = $this->partnerByKey(is_string($key) ? $key : null);
+        if ($known === null && count($this->partners) >= self::MAX_PARTNERS) {
+            // Said before the yes goes: after it the other side would have written its partner, and this one could not.
+            throw new CodedInvalidArgument('partners_full', self::bookIsFull(count($this->partners), 'there is no room for this one and nothing was sent'));
+        }
         if ($name === null) {
             $name = $known !== null ? $known['name'] : ($record['name'] ?? null);
             if (!is_string($name) || $name === '') {

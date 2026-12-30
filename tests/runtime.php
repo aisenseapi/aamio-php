@@ -153,6 +153,10 @@ final class FakeService
             $w = $m[1];
             $sub = $m[2] ?? '';
             if ($method === 'PUT') {
+                // An inbox names at most a hundred senders.
+                if (substr_count((string) ($headers['X-Allow'] ?? ''), ',') >= 100) {
+                    return [400, ['error' => 'allow lists at most 100 keys', 'fix' => 'The message above names the header or argument at fault and the values it accepts.'], []];
+                }
                 $this->threads[$w] = ['id' => $headers['X-Read'], 'created_at' => $this->now, 'expire_at' => $this->now + min((int) ($headers['X-TTL'] ?? 600), $this->mostTtl ?? PHP_INT_MAX), 'allow' => isset($headers['X-Allow']) && $headers['X-Allow'] !== '' ? explode(',', $headers['X-Allow']) : [], 'messages' => [], 'gate' => $json['gate'] ?? []];
                 // Each thread an instance of its own, as the service names it (aamio_thread_instance).
                 if (!$this->noInstance) {
@@ -431,6 +435,8 @@ $check($threw, 'a second runtime on the same home in this process is refused');
 $a->close();
 $again = new Runtime($homeA, 'https://fake.test', null, true, $quiet);
 $check($again->keys->public === $a->keys->public && $again->tags === ['php.test'], 'reopened, the same key and the tags come back from state.json');
+$unbound = json_decode((string) file_get_contents($again->home . '/state.json'));
+$check($again->peers === [] && $unbound->peers instanceof \stdClass && is_array($unbound->channels), 'and with nobody bound to an address the file holds an empty object, as the other clients write it', json_encode($unbound->peers));
 $a = $again;
 $b = new Runtime($homeB, 'https://fake.test', ['b'], true, $quiet);
 

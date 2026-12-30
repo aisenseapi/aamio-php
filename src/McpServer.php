@@ -661,6 +661,20 @@ final class McpServer
         if ($held !== null) {
             $name = $held['name'];
         }
+        // Before the user is asked for a key that could not be added.
+        $many = count($r->partnerList());
+        if ($held === null && $many >= Runtime::MAX_PARTNERS) {
+            $takingOut = $this->commandByHand('partner remove NAME');
+
+            return self::resultOf([
+                'added' => false,
+                'partner' => $name,
+                'error' => 'the address book holds ' . $many . ' partners, and an inbox names at most ' . Runtime::MAX_PARTNERS . ', so ' . $name . ' was not added',
+                'error_code' => 'partners_full',
+                'fix' => 'The user chooses a partner they no longer need: stop this server, run the command in by_hand in ' . $takingOut['shell'] . ' with that partner\'s name in place of NAME, and start the server again. Then call aamio_partner_add again.',
+                'by_hand' => $takingOut,
+            ], true);
+        }
         $manual = $this->byHand($name);
         $instead = 'stop this server, run the command in by_hand in ' . $manual['shell'] . ' with the key ' . $name . ' gave them in place of KEY, and start the server again';
         if ($ask === null) {

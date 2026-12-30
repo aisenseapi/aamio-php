@@ -12,7 +12,7 @@ namespace Aamio;
  */
 final class Http
 {
-    public const VERSION = '0.4.21';
+    public const VERSION = '0.4.22';
     public const USER_AGENT = 'aamio-php/' . self::VERSION;
 
     /**

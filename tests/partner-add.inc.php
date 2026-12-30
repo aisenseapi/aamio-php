@@ -74,6 +74,41 @@ $said = $saidBy($added);
 $check(($added['result']['resultType'] ?? null) === 'complete' && ($added['result']['isError'] ?? true) === false && ($said['added'] ?? false) === true && ($said['partner'] ?? null) === 'carol' && ($bookOf($r)['carol'] ?? null) === $carol, 'the call made again with the answer adds the key the user gave', json_encode($said));
 $check(in_array($carol, $fake->threads[$r->channels['inbox']->w]['allow'] ?? [], true) && ($said['rotated'] ?? false) === true && str_contains((string) ($said['next'] ?? ''), 'aamio_whoami'), 'the inbox names the new key at once, and the answer says how to give yours back');
 
+// A full address book is said before the user is asked, and a new key for a partner in it is asked for as before.
+$full = $askRuntime();
+$filling = static function (Runtime $runtime): void {
+    (function (): void {
+        while (count($this->partners) < Runtime::MAX_PARTNERS) {
+            $this->partners[] = ['name' => 'p' . count($this->partners), 'key' => Keys::generate()->public];
+        }
+    })->call($runtime);
+};
+$filling($full);
+$fullServer = new McpServer($full);
+$refusedFull = $firstCall($fullServer);
+$said = $saidBy($refusedFull);
+$check(($refusedFull['result']['isError'] ?? false) === true && !isset($refusedFull['result']['inputRequests']) && array_diff_key($said, ['fix' => 1, 'by_hand' => 1]) === ['added' => false, 'partner' => 'carol', 'error' => 'the address book holds 100 partners, and an inbox names at most 100, so carol was not added', 'error_code' => 'partners_full']
+    && str_ends_with($said['by_hand']['command'] ?? '', 'partner remove NAME') && str_contains($said['by_hand']['command'], $full->home) && str_contains($said['fix'] ?? '', 'by_hand in ' . $said['by_hand']['shell']), 'a full address book is said before the user is asked, with the command that takes one out', json_encode($refusedFull));
+$asked = $firstCall($fullServer, 'p5');
+$check(($asked['result']['resultType'] ?? null) === 'input_required' && ($saidBy($again($fullServer, $asked, $accept($carol), 'p5'))['added'] ?? false) === true && count($bookOf($full)) === 100 && $bookOf($full)['p5'] === $carol, 'and a new key for a partner in the book is asked for and taken as before');
+// The book that fills up while the call waits for the answer.
+$waited = $askRuntime();
+$late = null;
+try {
+    (function () use ($filling, $waited, $accept, $carol): void {
+        $this->addPartner(['name' => 'carol'], static function (array $question, string $name, string $tool, string $key, mixed $held) use ($filling, $waited, $accept, $carol): array {
+            $filling($waited);
+
+            return ['answer' => $accept($carol), 'held' => $held];
+        });
+    })->call(new McpServer($waited));
+} catch (\Throwable $error) {
+    $late = [Runtime::errorCode($error), str_contains($error->getMessage(), 'so carol was not added. Take out one you no longer need')];
+}
+$check($late === ['partners_full', true] && !isset($bookOf($waited)['carol']) && count($bookOf($waited)) === 100, 'a book that fills up while the user is asked takes nobody more', json_encode($late));
+$full->close();
+$waited->close();
+
 // An answer is taken once.
 $r->partnerRemove('carol');
 $replayed = $again($server, $asked, $accept($carol));
