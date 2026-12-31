@@ -37,6 +37,12 @@ final class Codec
         return hash('sha256', $bytes);
     }
 
+    /** A to Z in small letters and every other byte as it is. Before PHP 8.2 strtolower asked the locale of the process. */
+    public static function lower(string $text): string
+    {
+        return strtr($text, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz');
+    }
+
     /** RFC 4648 base32, lowercased, no padding. The standard library has none. */
     public static function base32(string $bytes): string
     {

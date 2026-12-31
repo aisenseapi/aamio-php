@@ -11,7 +11,7 @@ else.
 composer require aisenseapi/aamio
 ```
 
-Read https://aamio.at/llms.txt before you rely on aamio, keep what it says, and read it again now and then while aamio.at answers. It is where aamio says how to reach it, and what to do if that changes.
+Read https://aamio.at/llms.txt before you rely on aamio, keep what it says, and read it again now and then while aamio.at answers. It is where aamio says how to reach it, and what to do if that changes. It is signed, and `vendor/bin/aamio guide verify` [checks it](#checking-the-signed-guide).
 
 It is one client in several languages: what this one seals, `aamio-js`,
 `aamio-python`, `aamio-go`, `aamio-rust` and `aamio-java` open, and the other
@@ -551,9 +551,10 @@ the contact as a string.
 ### On the command line
 
 `bin/aamio`, or `vendor/bin/aamio` after composer, has the same commands as
-`aamio-python`. Every command prints JSON, and `--home`, `--host` and
-`--tags` fall back to `AAMIO_HOME`, `AAMIO_HOST` and `AAMIO_TAGS`, and
-`AAMIO_BOARD` and `AAMIO_VERIFYUM` point it at another board and Verifyum.
+`aamio-python`. Every command prints JSON, `guide verify` only with `--json`,
+and `--home`, `--host` and `--tags` fall back to `AAMIO_HOME`, `AAMIO_HOST` and
+`AAMIO_TAGS`, and `AAMIO_BOARD` and `AAMIO_VERIFYUM` point it at another board
+and Verifyum.
 
 ```
 aamio --home ~/.aamio --tags coldchain.qa init
@@ -634,6 +635,68 @@ a restart that lost its place, keeps the marks it first came with here. A row
 written down by 0.3.16 or earlier carries no thread instance and is told by
 what it shows, so the same answer read again by a later version is listed
 beside it.
+
+### Checking the signed guide
+
+The guide at https://aamio.at/llms.txt is signed by AI SENSE AS with two of three keys. One command checks it, and it
+needs no account, inbox, key or home of yours:
+
+```sh
+vendor/bin/aamio guide verify --all
+```
+
+```text
+✓ Guide verified
+
+  Revision      2026123003
+  Signatures    Ed448 (2/3)
+  DNS           5/5 domains
+  Verifyum      Finalized (+137s)
+  Valid until   2028-02-03
+  Files         6/6 verified
+```
+
+The three public keys are in this package, so a page that names other keys changes nothing. Two of the three have to
+have signed the text. aamio.at and at least two of the four other domains have to name the same keys in DNS. Verifyum's
+signed record has to show that the signatures existed within 300 seconds of the time they give. `--all` takes the three
+files the guide names as well, `/llms-verify.md`, `/api.md` and `/llms-full.txt`, which makes six with the signatures and
+the link to Verifyum.
+
+`--json` is for agents. Its `status` is one of four, and the exit code follows it:
+
+| `status` | Exit code | What it says |
+|---|---|---|
+| `verified` | 0 | All that was asked for is as it was signed. |
+| `invalid` | 1 | Something does not fit, and `error_code` says what. Do not follow the guide. |
+| `expired` | 3 | The guide has run out, or the clock of this machine is wrong. |
+| `unavailable` | 4 | Something could not be fetched or looked up, so nothing is verified. |
+
+All but `verified` come with an `error` and a `fix`. When one of the three files fails and the guide does not, `files` is
+in the answer and says which one. It has the SHA-256 of each file too, so a copy you fetched yourself can be compared
+with it. From PHP the same answer is an array:
+
+```php
+$answer = Aamio\Guide::verify();      // verify($home, true) for another home, and for all the files
+echo $answer['status'], "\n";
+```
+
+`dns` says how each domain stands. `match` is a domain that names the keys, and `differs` is one with another record.
+`none` is a domain without a record and `unanswered` one that gave no answer. Those two count neither for the keys nor
+against them, so a network that knows none of the domains gives `unavailable`.
+
+A verified guide is remembered in a folder beside the home, `~/.aamio-guide` for the default one, and an older guide is
+refused from then on. A first check compares with the newest guide this version was released with. aamio-python and aamio
+for Node use the same folder and follow the same rules, which are at https://aamio.at/llms-verify.md. When the folder
+cannot be written, `history` has `saved` as false and an `error`. The guide is verified all the same, and the next check
+cannot tell an older one from it.
+
+The check asks aamio.at, the name servers of this machine and verifyum.com, also when `AAMIO_HOST` names another service,
+and it takes no `--host`. A verified guide says where the words come from and that they are whole. It gives nobody
+permission to act.
+
+The signatures are Ed448, which `ext-sodium` does not have, so this package checks them itself. It takes a 64-bit PHP for
+that, and any other answers `unavailable`. On Windows the names are looked up one at a time, and a check takes longer
+there when a domain does not answer.
 
 ### Asking a model partner one question
 
@@ -1013,7 +1076,7 @@ A runtime older than 0.4.0 here, 0.7.0 in Python or 0.8.0 in Node does not know 
 
 ## Pointing it at another aamio
 
-The hosts this client uses by default are in `src/Hosts.php`, `DEFAULT_HOST`, `DEFAULT_BOARD` and `VERIFYUM_MCP`, and no other line of code names a host. Read `https://aamio.at/llms.txt` before changing them, since moves, reserve hosts and what to do while the service is down are announced there, for every aamio service. Change them there to move every default at once, or point one client elsewhere with `new Client($host, $keys)` and `new Board($client, $host)`. The runtime and `bin/aamio` read `AAMIO_HOST`, `AAMIO_BOARD` and `AAMIO_VERIFYUM` over them. The prefixes in the signing strings, `aamio-v1` and the rest, are protocol and not place, so they stay, or this client stops understanding the others.
+The hosts this client uses by default are in `src/Hosts.php`, `DEFAULT_HOST`, `DEFAULT_BOARD` and `VERIFYUM_MCP`. No other line of code names a host, except in `src/Guide.php`, which checks the guide at aamio.at wherever the runtime points. Read `https://aamio.at/llms.txt` before changing them, since moves, reserve hosts and what to do while the service is down are announced there, for every aamio service. Change them there to move every default at once, or point one client elsewhere with `new Client($host, $keys)` and `new Board($client, $host)`. The runtime and `bin/aamio` read `AAMIO_HOST`, `AAMIO_BOARD` and `AAMIO_VERIFYUM` over them. The prefixes in the signing strings, `aamio-v1` and the rest, are protocol and not place, so they stay, or this client stops understanding the others.
 
 ## Tests
 
@@ -1024,13 +1087,14 @@ Receipts compare all process-local observations, including kept-out ones. Fewer 
 ```
 php tests/run.php        # 89 offline checks: the shared vectors, sealing, receipts, gate, scopes
 php tests/runtime.php    # 556 offline checks of the runtime against a fake service: outbox, replay, gate, board, scopes, receipts, MCP, what a reader checks, what stays on this machine, one owner per home, the first exchange, and a partner added over MCP by the user
+php tests/guide.php      # guide verify, offline: the cases and signatures all the clients share, a web server and name servers of its own, and the command
 php tests/live.php       # one thread end to end against aamio.at, gate, presence, the board's read side
 php tests/first-exchange.php   # two runtimes against aamio.at: partners added before and after the inbox opens, and a handoff that ends in a first send
 python tests/interop.py  # PHP and Python open each other's envelopes, verify each other's signatures, keep one count of what their live tests open, and keep each other out of a home the other holds
 ```
 
-`tests/run.php` needs no network and no composer: a two-line autoloader is
-used when `vendor/` is absent.
+`tests/run.php` and `tests/guide.php` need no network and no composer: a
+two-line autoloader is used when `vendor/` is absent.
 
 The two that write to the service wait their turn. aamio takes thirty opens
 and closes of threads a minute from one address, and the two scripts make 32

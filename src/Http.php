@@ -12,7 +12,7 @@ namespace Aamio;
  */
 final class Http
 {
-    public const VERSION = '0.4.22';
+    public const VERSION = '0.4.23';
     public const USER_AGENT = 'aamio-php/' . self::VERSION;
 
     /**
@@ -121,13 +121,7 @@ final class Http
         }
         $lines[] = 'Accept: application/json';
         $lines[] = 'User-Agent: ' . self::USER_AGENT;
-        // A PHP without a CA bundle configured, common on Windows, would fail
-        // every TLS handshake with "unable to get local issuer certificate".
-        // The operating system's own store is the fallback; verification is
-        // never turned off.
-        if (ini_get('curl.cainfo') === '' && ini_get('openssl.cafile') === '' && defined('CURLSSLOPT_NATIVE_CA')) {
-            curl_setopt($handle, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
-        }
+        self::trust($handle);
         curl_setopt_array($handle, [
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_RETURNTRANSFER => true,
@@ -148,6 +142,18 @@ final class Http
         }
 
         return $handle;
+    }
+
+    /**
+     * The certificates a request believes. A PHP without a CA bundle configured, common on Windows, would fail every TLS
+     * handshake with "unable to get local issuer certificate". The operating system's own store is the fallback;
+     * verification is never turned off.
+     */
+    public static function trust(\CurlHandle $handle): void
+    {
+        if (ini_get('curl.cainfo') === '' && ini_get('openssl.cafile') === '' && defined('CURLSSLOPT_NATIVE_CA')) {
+            curl_setopt($handle, CURLOPT_SSL_OPTIONS, CURLSSLOPT_NATIVE_CA);
+        }
     }
 
     /**

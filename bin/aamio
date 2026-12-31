@@ -23,6 +23,13 @@ declare(strict_types=1);
  *   No home is used. Exit 0 with an answer, 3 with the partner's error, 4 when none came in time, 1 when it could not be asked)
  *   contact show                 (this home's contact link, https://poke.aamio.at/PREFIX#key=KEY, from its key file alone: nothing is made and nothing goes online)
  *   contact inspect < FILE       (one contact link or public key from standard input, at most 4096 bytes, checked here and not online; never who holds the key)
+ *   guide verify [--all] [--json]
+ *   (whether the guide at https://aamio.at/llms.txt is the one AI SENSE AS signed: two of the three keys this aamio
+ *   carries signed it, aamio.at and at least two of the four other domains name the same keys in DNS, Verifyum's signed
+ *   record says when, and it is no older than one verified here before, which is remembered beside the home. --all takes
+ *   the three files the guide names as well, and --json is for agents. The exit code is 0 for verified, 1 for invalid,
+ *   3 for expired and 4 when it could not be checked. No home, account, inbox or key of yours is used, and a verified
+ *   guide gives nobody permission to act)
  *   trace [WHO] [--limit N]   (what was sent to one counterpart and what came back, as hashes)
  *   read [--wait N] [--limit N] [--max-bytes N]
  *   (read orders the messages it returns from every inbox and transport by when they arrived; what --limit or --max-bytes leaves waits for the next read, and may have arrived earlier)
@@ -99,6 +106,7 @@ use Aamio\CodedRuntime;
 use Aamio\Compat;
 use Aamio\ContactLink;
 use Aamio\GateStop;
+use Aamio\Guide;
 use Aamio\Hosts;
 use Aamio\Http;
 use Aamio\Keys;
@@ -112,6 +120,12 @@ use Aamio\Transports;
 function out(mixed $value): void
 {
     fwrite(STDOUT, json_encode($value, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) . "\n");
+}
+
+/** The help, which is the comment at the top of this file, with the line endings it has in the repository. */
+function usage(): string
+{
+    return (string) preg_replace('/^ \* ?/m', '', (string) preg_replace('!^.*?/\*\*(.*?)\*/.*$!s', '$1', str_replace("\r\n", "\n", (string) file_get_contents(__FILE__))));
 }
 
 /** aamio ask: the answer as JSON, and an exit code that says which of the four ways it ended, as in the other two. */
@@ -158,7 +172,7 @@ function contactCommand(array $args, array $opts): int
     $named = in_array($which, ['show', 'inspect'], true) ? 'contact ' . $which : 'contact';
     // Help comes before anything is read, so inspect --help never waits for standard input.
     if (isset($opts['help']) || in_array('-h', array_slice($args, 1), true)) {
-        $usage = (string) preg_replace('/^ \* ?/m', '', (string) preg_replace('!^.*?/\*\*(.*?)\*/.*$!s', '$1', (string) file_get_contents(__FILE__)));
+        $usage = usage();
         $said = [];
         foreach (explode("\n", $usage) as $line) {
             if (str_starts_with(trim($line), $named . ' ')) {
@@ -218,6 +232,44 @@ function contactCommand(array $args, array $opts): int
     }
 }
 
+/**
+ * aamio guide verify, before the add-ons and before any home: an agent asks this about the guide it is about to read, and
+ * may have no home yet. The answer is on stdout whatever it says, in a few lines for a person or with --json on one line
+ * for an agent, and the exit code tells it as well. A command given wrong is said on stderr with 2, before anything is
+ * read or asked for.
+ */
+function guideCommand(array $args, array $opts): int
+{
+    if (isset($opts['help']) || in_array('-h', array_slice($args, 1), true)) {
+        preg_match('/^ *guide verify .*?\)$/ms', usage(), $said);
+        fwrite(STDOUT, 'aamio ' . trim((string) preg_replace('/^ +/m', '', $said[0])) . "\n");
+
+        return 0;
+    }
+    if (($args[1] ?? null) !== 'verify') {
+        fail('aamio guide verify, with --all for the files the guide names as well, and --json for an agent. Run aamio help for usage.', 2);
+    }
+    if (count($args) > 2) {
+        fail('guide verify takes no arguments. Run aamio help for usage.', 2);
+    }
+    foreach ($opts as $name => $value) {
+        if ($name === 'host') {
+            fail('guide verify reads ' . Guide::URL . ' and no other host, so it takes no --host.', 2);
+        }
+        if (!in_array($name, ['all', 'json', 'home', 'tags', 'no-archive'], true)) {
+            fail('guide verify does not take --' . $name . '. Run aamio help for usage.', 2);
+        }
+        if ($value !== true && in_array($name, ['all', 'json', 'no-archive'], true)) {
+            fail('--' . $name . ' takes no value.', 2);
+        }
+    }
+    $answer = Guide::verify($opts['home'] ?? null, isset($opts['all']));
+    $terminal = stream_isatty(STDOUT) && (PHP_OS_FAMILY !== 'Windows' || sapi_windows_cp_is_utf8());
+    fwrite(STDOUT, (isset($opts['json']) ? Guide::json($answer) : Guide::told($answer, $terminal)) . "\n");
+
+    return Guide::EXITS[$answer['status']];
+}
+
 function fail(string $message, int $code = 1): never
 {
     fwrite(STDERR, $message . "\n");
@@ -275,7 +327,7 @@ $everywhere = ['no-archive', 'anchor', 'all', 'help', 'version', 'readable', 'al
 // of that name (a review of 14 December 2026). So the line is read with them to see which command it is, and as it
 // always was read when it is another.
 [$args, $opts] = parse(array_slice($argv, 1), [...$everywhere, 'monitor', 'json']);
-if (!(in_array($args[0] ?? null, ['status', 'serve'], true) || (($args[0] ?? null) === 'poke' && in_array($args[1] ?? null, ['watch', 'hear'], true)))) {
+if (!(in_array($args[0] ?? null, ['status', 'serve', 'guide'], true) || (($args[0] ?? null) === 'poke' && in_array($args[1] ?? null, ['watch', 'hear'], true)))) {
     [$args, $opts] = parse(array_slice($argv, 1), $everywhere);
 }
 // An option that takes a value, given without one, is refused before anything
@@ -305,6 +357,9 @@ if ($command === 'status') {
 if ($command === 'contact') {
     exit(contactCommand($args, $opts));
 }
+if ($command === 'guide') {
+    exit(guideCommand($args, $opts));
+}
 // As aamio-python and the Node runtime print it. It printed the help instead
 // (a check of 13 November 2026).
 if ($command === null && ($opts['version'] ?? null) === true) {
@@ -312,7 +367,7 @@ if ($command === null && ($opts['version'] ?? null) === true) {
     exit(0);
 }
 if ($command === null || in_array($command, ['help', '-h'], true)) {
-    fail(trim(preg_replace('/^ \* ?/m', '', (string) preg_replace('!^.*?/\*\*(.*?)\*/.*$!s', '$1', (string) file_get_contents(__FILE__)))), 0);
+    fail(trim(usage()), 0);
 }
 
 // The add-ons: which of them run here is kept in the home the command line was
@@ -461,7 +516,7 @@ if ($command !== 'addon') {
     // it. board answer --help was refused with 2, so the route the usage gives was out of reach where it was asked for
     // (a review of 22 November 2026).
     if (isset($opts['help']) || in_array('-h', $given, true)) {
-        $usage = (string) preg_replace('/^ \* ?/m', '', (string) preg_replace('!^.*?/\*\*(.*?)\*/.*$!s', '$1', (string) file_get_contents(__FILE__)));
+        $usage = usage();
         $said = [];
         foreach (explode("\n", $usage) as $line) {
             foreach (explode(' | ', trim($line)) as $part) {

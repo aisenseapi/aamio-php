@@ -12,9 +12,10 @@ namespace Aamio;
  * point one client elsewhere with new Client($host, $keys) and
  * new Board($client, $host). The runtime and bin/aamio read AAMIO_HOST,
  * AAMIO_BOARD and AAMIO_VERIFYUM over these. No other line of code names a
- * host. The prefixes in the signing strings, aamio-v1 and the rest, are
- * protocol and not place, so they stay, or this client stops understanding
- * the others.
+ * host, except in Guide.php, which checks the guide at aamio.at wherever the
+ * runtime points. The prefixes in the signing strings, aamio-v1 and the rest,
+ * are protocol and not place, so they stay, or this client stops
+ * understanding the others.
  */
 final class Hosts
 {
