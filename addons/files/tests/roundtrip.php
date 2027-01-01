@@ -179,14 +179,30 @@ $start = static function (array $command, array $env, string $name) use ($root, 
     return ['process' => $process, 'stdin' => $pipes[0], 'out' => $out, 'err' => $err, 'code' => null];
 };
 $output = static fn (array $child): string => (string) @file_get_contents($child['out']);
+/**
+ * A child's status, with the exit code kept from the first status after its end. Before PHP 8.3 only that one carries the
+ * code on Linux and macOS, and every later one says -1. A receive that is refused at once is first seen ended by the wait
+ * for its line, so its code was lost there and the test failed on PHP 8.1 on Linux, where the program had ended with 2.
+ */
+$exitCodes = [];
+$statusOf = static function (array $child) use (&$exitCodes): array {
+    $status = proc_get_status($child['process']);
+    if (!$status['running']) {
+        $id = get_resource_id($child['process']);
+        $exitCodes[$id] ??= (int) $status['exitcode'];
+        $status['exitcode'] = $exitCodes[$id];
+    }
+
+    return $status;
+};
 /** Until the process has written $text, for $seconds at the most. */
-$lineWith = static function (array $child, string $text, float $seconds = 60.0) use ($output): bool {
+$lineWith = static function (array $child, string $text, float $seconds = 60.0) use ($output, $statusOf): bool {
     $until = microtime(true) + $seconds;
     while (microtime(true) < $until) {
         if (str_contains($output($child), $text)) {
             return true;
         }
-        $status = proc_get_status($child['process']);
+        $status = $statusOf($child);
         if (!$status['running']) {
             return str_contains($output($child), $text);
         }
@@ -196,10 +212,10 @@ $lineWith = static function (array $child, string $text, float $seconds = 60.0) 
     return false;
 };
 /** The process to its end, for $seconds at the most: [code, stdout, stderr]. */
-$finished = static function (array &$child, float $seconds = 180.0) use ($output): array {
+$finished = static function (array &$child, float $seconds = 180.0) use ($output, $statusOf): array {
     $until = microtime(true) + $seconds;
     while ($child['code'] === null) {
-        $status = proc_get_status($child['process']);
+        $status = $statusOf($child);
         if (!$status['running']) {
             $child['code'] = (int) $status['exitcode'];
             break;
@@ -523,7 +539,7 @@ if ($wanted('ready')) {
 }
 if ($wanted('ready-review')) {
     // The cases the review of 1 January 2027 found, between two PHP homes.
-    $pair = static function (string $label) use ($world, $start, $finished): array {
+    $pair = static function (string $label) use ($world, $start, $finished, $statusOf): array {
         $w = $world($label, ['php', 'php'], false);
         $dir = $w['dir'];
         $source = $dir . DIRECTORY_SEPARATOR . 'sample.bin';
@@ -560,9 +576,9 @@ if ($wanted('ready-review')) {
             'send' => static fn (int $seconds): array => $command($card, $seconds, ['send', 'pc', $source]),
             'receive' => static fn (int $seconds): array => $command($pc, $seconds, ['receive', 'card', $folder, '--accept-if', 'name=sample.bin,max-bytes=16384']),
             /** Until the process has written $text on either stream. */
-            'wrote' => static function (array $child, string $text, float $seconds = 40.0) use ($all): bool {
+            'wrote' => static function (array $child, string $text, float $seconds = 40.0) use ($all, $statusOf): bool {
                 $until = microtime(true) + $seconds;
-                while (microtime(true) < $until && !str_contains($all($child), $text) && (proc_get_status($child['process'])['running'] ?? false)) {
+                while (microtime(true) < $until && !str_contains($all($child), $text) && $statusOf($child)['running']) {
                     usleep(100000);
                 }
 
