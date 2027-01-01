@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Aamio\Files;
 
 use Aamio\Channel;
+use Aamio\Http;
 use Aamio\Runtime;
+use Aamio\SendFailed;
 
 /**
  * A partner reached through inboxes over HTTPS: the frames go to the partner's address, and come to a channel read here,
@@ -30,6 +32,8 @@ final class Link
     public bool $confirms = false;
     /** Offers declined in this receive because they came without a ready request. */
     private int $unasked = 0;
+    /** In the ready handshake: each request to the service is given up after READY_ASK seconds and made again. */
+    public bool $asking = false;
     // The ready handshake of an inbox transfer. The sender asks within READY_WINDOW seconds, and again after each of
     // READY_GAPS: after 1, 3 and 5 seconds, so a partner that starts a moment later is heard at once, and then every
     // fifth second, the last time 25 s after the first. The receiver answers one request at most READY_ANSWERS times,
@@ -42,6 +46,12 @@ final class Link
     public const READY_TOTAL = 24;
     public const READY_DECLINES = 3;
     public const READY_GRACE = 10;
+    // The service has at most READY_ASK seconds for one request of the handshake: the lookup of the partner, the
+    // question, the answer, what a read takes beyond its own wait, and the renewal of the own inbox and presence. The
+    // core gives a request 40 seconds and a read 65, which is longer than the whole handshake, so one request that never
+    // came through held the sender until its window was over, with the other questions unasked. A question that got no
+    // answer is asked again: it is the one frame of a transfer that may be.
+    public const READY_ASK = 5;
 
     public function __construct(public readonly Runtime $runtime, string $partner, Channel $channel, public readonly int $timeout, ?string $address = null)
     {
@@ -157,7 +167,8 @@ final class Link
      */
     private function ask(Reader $reader, int $wait, int $limit): ?array
     {
-        $read = $this->runtime->client->read($reader->channel->w, $reader->channel->readKey, $reader->after, $wait, null, $limit);
+        $once = fn (): array => $this->runtime->client->read($reader->channel->w, $reader->channel->readKey, $reader->after, $wait, null, $limit);
+        $read = $this->asking ? $this->briefly($wait + self::READY_ASK, $once) : $once();
         $status = (int) $read['status'];
         if ($status === 429) {
             return null;
@@ -222,8 +233,65 @@ final class Link
         return $outcome;
     }
 
+    /**
+     * Gives the service at most $seconds for each request made inside. The core's Http takes a stand-in that passes a
+     * call on to the network with the time it is to have, and for as long as the work lasts that is one which gives it
+     * no more than this. A stand-in that is there already, as a test has, is left as it is.
+     */
+    public function briefly(int $seconds, callable $work): mixed
+    {
+        if (Http::$override !== null) {
+            return $work();
+        }
+        $most = max(1, $seconds);
+        $pass = null;
+        $pass = static function (string $method, string $url, ?string $body = null, array $headers = [], int $timeout = 40) use (&$pass, $most): array {
+            Http::$override = null;
+            try {
+                return Http::call($method, $url, $body, $headers, min($timeout, $most));
+            } finally {
+                Http::$override = $pass;
+            }
+        };
+        Http::$override = $pass;
+        try {
+            return $work();
+        } finally {
+            Http::$override = null;
+        }
+    }
+
+    /**
+     * Whether a frame of the handshake got no answer from the service, which is the core's SendFailed with the outcome
+     * unknown: it may have arrived or not. The copy the core keeps to send again is dropped then, since the handshake
+     * asks or answers anew and nothing of it is to go out after the transfer is over.
+     */
+    private function drop(\Throwable $error): bool
+    {
+        if (!$error instanceof SendFailed || $error->outcome !== 'unknown' || $error->messageId === null) {
+            return false;
+        }
+        try {
+            $this->runtime->outboxForget($error->messageId);
+        } catch (\Throwable) {
+            // The entry stays in the outbox, where aamio outbox shows it.
+        }
+
+        return true;
+    }
+
     /** Request listening status using the forthcoming offer's random ID. Never retry an offer or approve storage here. */
     public function awaitReady(array $offer, int $timeout): float
+    {
+        $this->asking = true;
+        try {
+            return $this->askReady($offer, $timeout);
+        } finally {
+            $this->asking = false;
+        }
+    }
+
+    private function askReady(array $offer, int $timeout): float
     {
         $window = min($timeout, self::READY_WINDOW);
         $deadline = Transfer::now() + $window;
@@ -242,7 +310,7 @@ final class Link
             $next = min($deadline, Transfer::now() + $gap);
             $this->address = $pinned;
             try {
-                $this->send($request, $deadline);
+                $this->briefly(self::READY_ASK, fn () => $this->send($request, $deadline));
             } catch (RouteMissing $error) {
                 $previous = $error->getPrevious();
                 if ($this->address !== null || !$previous instanceof \Aamio\Coded || $previous->errorCode() !== 'partner_offline') {
@@ -250,9 +318,17 @@ final class Link
                 }
                 Transfer::sleep($next - Transfer::now());
                 continue;
+            } catch (SendFailed $failed) {
+                // No answer to the question. It may have arrived all the same, so its answer is waited for as after any
+                // other question.
+                if (!$this->drop($failed)) {
+                    throw $failed;
+                }
             }
             try {
-                $this->wait(['ready'], $next - Transfer::now(), $offer);
+                // The inbox is looked at after every question, also one that took longer than to the next.
+                $now = Transfer::now();
+                $this->wait(['ready'], min(max(0.5, $next - $now), max(0.0, $deadline - $now)), $offer);
                 if (Transfer::now() < $deadline) {
                     return $deadline;
                 }
@@ -280,8 +356,9 @@ final class Link
         $address = $this->address;
         $this->address = $reply;
         try {
-            $this->send(Transfer::response('decline', $frame));
+            $this->briefly(self::READY_ASK, fn () => $this->send(Transfer::response('decline', $frame)));
         } catch (\Exception $error) {
+            $this->drop($error);
             Transfer::warn($this->partner . ' was not told of it. ' . $error->getMessage());
         } finally {
             $this->address = $address;
@@ -300,6 +377,17 @@ final class Link
      * wait. No request is answered after the wait that was asked for.
      */
     public function readyOffer(int $timeout): array
+    {
+        // From its first read to the offer a receive that waits to be asked reads and answers as the handshake does.
+        $this->asking = true;
+        try {
+            return $this->offerAsked($timeout);
+        } finally {
+            $this->asking = false;
+        }
+    }
+
+    private function offerAsked(int $timeout): array
     {
         $closes = Transfer::now() + $timeout;
         $this->startFresh($closes);
@@ -328,7 +416,14 @@ final class Link
             }
             $asked = $frame;
             $answers[self::nameOf($frame)] = ($answers[self::nameOf($frame)] ?? 0) + 1;
-            $this->send(Transfer::response('ready', $frame));
+            try {
+                $this->briefly(self::READY_ASK, fn () => $this->send(Transfer::response('ready', $frame)));
+            } catch (SendFailed $failed) {
+                // No answer to the answer. If it did not come through the partner asks again, and is answered again.
+                if (!$this->drop($failed)) {
+                    throw $failed;
+                }
+            }
             // The partner offers as soon as it hears this. An answer in the last second of the wait was followed by an
             // offer nobody took, and both sides ended without knowing (the review of 1 January 2027).
             $limit = max($limit, Transfer::now() + self::READY_GRACE);
@@ -346,11 +441,15 @@ final class Link
         $backoff = 0.5;
         while (Transfer::now() < $end) {
             if ($this->pending === []) {
-                $this->keepInbox();
-                if ((in_array('offer', $kinds, true) || in_array('ready_request', $kinds, true)) && $this->followsInbox) {
-                    // The runtime handles the refresh interval and backs off on refusal.
-                    $this->runtime->publishPresence();
-                }
+                $upkeep = function () use ($kinds): void {
+                    $this->keepInbox();
+                    if ((in_array('offer', $kinds, true) || in_array('ready_request', $kinds, true)) && $this->followsInbox) {
+                        // The runtime handles the refresh interval and backs off on refusal.
+                        $this->runtime->publishPresence();
+                    }
+                };
+                // An inbox that could not be renewed is read on while it holds, and presence is tried again soon.
+                $this->asking ? $this->briefly(self::READY_ASK, $upkeep) : $upkeep();
                 $outcome = $this->readBatch($end);
                 if ($outcome !== 'messages') {
                     Transfer::sleep(min($outcome === 'again' ? $backoff : 0.25, max(0.0, $end - Transfer::now())));

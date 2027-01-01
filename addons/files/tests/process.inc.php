@@ -273,6 +273,105 @@ echo "files: through the core\n";
         $answer([$nothing]);
         [, $why] = $ends(static fn () => (new Link($runtime, 'kari', $channel, 1))->startFresh());
         $check($why === 'Timed out waiting for aamio to answer.', 'and says so when no answer comes', $why);
+
+        // One question that never came through held the sender for the core's 40 seconds, which is longer than the whole
+        // window, and the other questions were never asked (found on Linux under WSL 1 on 1 January 2027, where a request
+        // over 127.0.0.1 is lost now and then). The stand-in gives no answer to the first frame posted, and hands the
+        // messages named to the link at the first read after the second.
+        $unknown = static fn (): array => array_values(array_filter($runtime->outbox, static fn ($one): bool => is_array($one) && ($one['status'] ?? null) === 'unknown'));
+        $asking = [];
+        $lost = static function (array $arrive) use (&$posted, &$asking, $service, $channel, $page, &$link): void {
+            $posted = [];
+            $asking = [];
+            Http::$override = static function (string $method, string $url, ...$more) use (&$posted, &$asking, &$arrive, $service, $channel, $page, &$link): array {
+                if ($method === 'POST' && preg_match('#/([a-z2-7]{20})\z#', $url, $found) === 1) {
+                    $posted[] = $found[1];
+                    if (count($posted) === 1) {
+                        return [0, ['error' => 'no answer: Empty reply from server'], []];
+                    }
+                }
+                if ($method !== 'GET' || !str_contains($url, '/' . $channel->w)) {
+                    return $service($method, $url, ...$more);
+                }
+                $asking[] = $link->asking;
+                if (count($posted) >= 2) {
+                    foreach ($arrive as $one) {
+                        $link->pending[] = $one;
+                    }
+                    $arrive = [];
+                }
+
+                return [200, ['count' => 7] + $page, []];
+            };
+        };
+        $before = count($unknown());
+        $link = new Link($runtime, 'kari', $channel, 10, $from);
+        $lost([$entry(['kind' => 'ready'], 8, $from)]);
+        $began = Transfer::now();
+        [$class, $why] = $ends(static fn () => $link->awaitReady($offer + $frame, 20));
+        $took = Transfer::now() - $began;
+        $check($class === '' && $posted === [$from, $from] && $took >= 0.9 && $took < 6 && count($unknown()) === $before
+            && !in_array(false, $asking, true) && $link->asking === false,
+            'a question without an answer is asked again after a second, and its copy is dropped',
+            json_encode([$class, $why, $posted, round($took, 2), count($unknown()) - $before, $asking]));
+        // And an answer the service did not confirm does not end the receive: the partner asks again, and is answered.
+        $link = new Link($runtime, 'kari', $channel, 10);
+        $link->pending = [$entry([], 8, $from), $entry([], 9, $from), $entry($offer, 10, $from)];
+        $lost([]);
+        ob_start();
+        try {
+            $got = $link->readyOffer(5);
+            $why = '';
+        } catch (\Throwable $error) {
+            $got = null;
+            $why = $error::class . ' ' . $error->getMessage();
+        }
+        ob_end_clean();
+        $check($got === $offer + $frame && $posted === [$from, $from] && count($unknown()) === $before
+            && $asking !== [] && !in_array(false, $asking, true) && $link->asking === false,
+            'an answer the service did not confirm does not end the receive, and its copy is dropped',
+            json_encode([$why, $posted, count($unknown()) - $before, $asking]));
+        // A frame the service turned away ends the handshake as before, and nothing is dropped for it.
+        $link = new Link($runtime, 'kari', $channel, 10, $from);
+        $posted = [];
+        Http::$override = static function (string $method, string $url, ...$more) use (&$posted, $service, $channel, $page): array {
+            if ($method === 'POST' && preg_match('#/([a-z2-7]{20})\z#', $url, $found) === 1) {
+                $posted[] = $found[1];
+
+                return [403, ['error' => 'not allowed here'], []];
+            }
+
+            return $method === 'GET' && str_contains($url, '/' . $channel->w) ? [200, ['count' => 7] + $page, []] : $service($method, $url, ...$more);
+        };
+        try {
+            $link->awaitReady($offer + $frame, 20);
+            $turned = null;
+        } catch (\Throwable $error) {
+            $turned = $error;
+        }
+        $check($turned instanceof \Aamio\SendFailed && $turned->outcome === 'refused' && $posted === [$from] && $link->asking === false,
+            'a question the service turned away ends the handshake as before', $turned === null ? 'no error' : $turned::class . ' ' . $turned->getMessage());
+        // A request that gets no answer has the time it was given and no more. A listener that takes a connection and
+        // says nothing stands in for the service. A stand-in that is there already is left as it is.
+        $silent = stream_socket_server('tcp://127.0.0.1:0');
+        $port = (int) substr((string) strrchr((string) stream_socket_get_name($silent, false), ':'), 1);
+        Http::$override = null;
+        $began = Transfer::now();
+        $given = $link->briefly(1, static fn (): array => Http::call('GET', 'http://127.0.0.1:' . $port . '/', null, [], 40));
+        $took = Transfer::now() - $began;
+        $left = Http::$override;
+        fclose($silent);
+        $seen = [];
+        $probe = static function (string $method, string $url, ...$more) use (&$seen): array {
+            $seen[] = $more[2] ?? null;
+
+            return [200, [], []];
+        };
+        Http::$override = $probe;
+        $link->briefly(1, static fn (): array => Http::call('GET', 'https://fake.test/health', null, [], 40));
+        $check(($given[0] ?? null) === 0 && $took >= 0.9 && $took < 6 && $left === null && $seen === [40] && Http::$override === $probe,
+            'a request of the handshake that gets no answer is given up when its time is over, and the core has its own back',
+            json_encode([$given[0] ?? null, round($took, 2), $left === null, $seen]));
     } finally {
         Http::$override = $service;
         $runtime->close();
