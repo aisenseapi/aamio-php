@@ -341,7 +341,7 @@ $world = static function (string $label, array $kinds, bool $lan, bool $broken =
 };
 
 /** card sends a file to pc. null selects a rule, a string supplies the exact input, '' closes stdin without a line. */
-$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null, ?string $there = null, bool $broken = false) use ($world, $start, $finished, $lineWith): array {
+$transfer = static function (string $label, string $from, string $to, bool $lan, ?string $consent = null, ?string $storage = null, ?string $there = null, bool $broken = false, ?string $ready = null) use ($world, $start, $finished, $lineWith): array {
     $w = $world($label, [$from, $to], $lan, $broken);
     $dir = $w['dir'];
     $source = $dir . DIRECTORY_SEPARATOR . ($lan ? 'rapport.txt' : 'måling.bin');
@@ -378,12 +378,31 @@ $transfer = static function (string $label, string $from, string $to, bool $lan,
     if ($there !== null) {
         file_put_contents($folder . DIRECTORY_SEPARATOR . basename($source), $there);
     }
+    if ($ready !== null) {
+        if ($ready !== 'sender-only') {
+            $rule[] = '--ready';
+        }
+        if ($ready !== 'receiver-only') {
+            $sendOptions[] = '--ready';
+        }
+        if (str_ends_with($ready, '-only')) {
+            $card['program'][] = '--timeout';
+            $card['program'][] = '3';
+            $pc['program'][] = '--timeout';
+            $pc['program'][] = '3';
+        }
+    }
+    $launch = static fn () => $start(array_merge($card['program'], ['send', 'pc', $source], $sendOptions), $card['env'], basename($dir) . '-send');
+    if ($ready === 'sender-first') {
+        $send = $launch();
+        usleep(1300000);
+    }
     $receive = $start(array_merge($pc['program'], ['receive', 'card', $folder], $rule), $pc['env'], basename($dir) . '-receive');
     $waiting = $lineWith($receive, 'Waiting for a file offer from');
     if ($storage === 'pipe') {
         fwrite($receive['stdin'], "yes\n");
     }
-    $send = $start(array_merge($card['program'], ['send', 'pc', $source], $sendOptions), $card['env'], basename($dir) . '-send');
+    $send ??= $launch();
     fclose($send['stdin']);
     $send['stdin'] = null;
     if ($storage === 'silent') {
@@ -471,6 +490,137 @@ if ($withPython) {
 }
 $pairs[] = ['php', 'node'];
 $pairs[] = ['node', 'php'];
+if ($wanted('ready')) {
+    $readyPairs = [['php', 'php']];
+    foreach ($pairs as $pair) {
+        $other = $pair[0] === 'php' ? $pair[1] : $pair[0];
+        if (in_array($other, explode(',', (string) getenv('AAMIO_FILES_READY_PEERS')), true)) {
+            $readyPairs[] = $pair;
+        }
+    }
+    foreach ($readyPairs as [$from, $to]) {
+        foreach (['sender-first' => null, 'both' => 'custom'] as $order => $storage) {
+            $label = "ready $from $to $order";
+            $result = $transfer($label, $from, $to, false, storage: $storage, ready: $order);
+            $check($result['from'][0] === 0 && $result['to'][0] === 0 && $result['same']
+                && substr_count($result['from'][1], 'Offer sent to pc:') === 1
+                && $result['store'] === ($storage === null ? [] : ['POST', 'GET', 'POST delete']),
+                "$label, one offer and an identical file", $said($result));
+        }
+    }
+    $result = $transfer('ready-no', 'php', 'php', false, "no\n", ready: 'both');
+    $check($result['from'][0] === 2 && $result['to'][0] === 2 && !$result['same'], 'ready does not grant consent', $said($result));
+    foreach (['sender-only', 'receiver-only'] as $side) {
+        $result = $transfer("ready-$side", 'php', 'php', false, storage: 'custom', ready: $side);
+        // A sender without --ready, as aamio-files 0.5.2 sends, is told at once that its offer is declined, and the
+        // receiver says why: until the review of 1 January 2027 both waited out their time without a word.
+        $check($result['from'][0] === 2 && $result['to'][0] === 1 && !$result['same'] && $result['store'] === []
+            && ($side === 'sender-only'
+                ? !str_contains($result['from'][1], 'Offer sent') && str_contains($result['from'][2], 'No ready signal from pc within 3 s. No file offer was sent')
+                : str_contains($result['from'][1], 'The receiver declined. No file content was sent.') && str_contains($result['to'][1], 'came without a ready request')),
+            "ready $side, no transfer with a legacy peer, and both are told why", $said($result));
+    }
+}
+if ($wanted('ready-review')) {
+    // The cases the review of 1 January 2027 found, between two PHP homes.
+    $pair = static function (string $label) use ($world, $start, $finished): array {
+        $w = $world($label, ['php', 'php'], false);
+        $dir = $w['dir'];
+        $source = $dir . DIRECTORY_SEPARATOR . 'sample.bin';
+        file_put_contents($source, random_bytes(4096));
+        $folder = $dir . DIRECTORY_SEPARATOR . 'out';
+        mkdir($folder, 0700, true);
+        $card = $w['homes']['card'];
+        $pc = $w['homes']['pc'];
+        $started = 0;
+        $command = static function (array $home, int $seconds, array $words) use ($start, $dir, &$started): array {
+            $child = $start(array_merge($home['program'], ['--timeout', (string) $seconds], $words, ['--ready']), $home['env'], basename($dir) . '-' . ++$started);
+            fclose($child['stdin']);
+            $child['stdin'] = null;
+
+            return $child;
+        };
+        $all = static fn (array $child): string => (string) @file_get_contents($child['out']) . (string) @file_get_contents($child['err']);
+        /** The home gets an inbox, and takes it to have 180 s and $seconds left: the runtime renews one with 180 or less. */
+        $renewsSoon = static function (array $home, string $partner, int $seconds) use ($command, $finished, $folder): void {
+            $first = $command($home, 1, ['receive', $partner, $folder, '--accept-if', 'name=none.bin']);
+            $finished($first, 60.0);
+            $path = $home['home'] . DIRECTORY_SEPARATOR . 'state.json';
+            $state = json_decode((string) file_get_contents($path));
+            foreach ($state->channels as $channel) {
+                if ($channel->label === 'inbox') {
+                    $channel->expire_at = time() + 180 + $seconds;
+                }
+            }
+            file_put_contents($path, json_encode($state));
+        };
+
+        return [
+            'card' => $card, 'pc' => $pc, 'source' => $source, 'renewsSoon' => $renewsSoon,
+            'send' => static fn (int $seconds): array => $command($card, $seconds, ['send', 'pc', $source]),
+            'receive' => static fn (int $seconds): array => $command($pc, $seconds, ['receive', 'card', $folder, '--accept-if', 'name=sample.bin,max-bytes=16384']),
+            /** Until the process has written $text on either stream. */
+            'wrote' => static function (array $child, string $text, float $seconds = 40.0) use ($all): bool {
+                $until = microtime(true) + $seconds;
+                while (microtime(true) < $until && !str_contains($all($child), $text) && (proc_get_status($child['process'])['running'] ?? false)) {
+                    usleep(100000);
+                }
+
+                return str_contains($all($child), $text);
+            },
+            /** Both to their end: the two codes, whether the file came over as it was, and what was written. */
+            'ended' => static function (array $from, array $to) use ($finished, $all, $folder, $source): array {
+                $codes = [$finished($from, 120.0)[0], $finished($to, 120.0)[0]];
+                $taken = $folder . DIRECTORY_SEPARATOR . 'sample.bin';
+
+                return [$codes, is_file($taken) && file_get_contents($taken) === file_get_contents($source), "send:\n" . $all($from) . "receive:\n" . $all($to)];
+            },
+        ];
+    };
+
+    // The reader of a renewed inbox needs a floor, or no ready frame counts there. This client gave it one from the
+    // start, and the Python and Node editions did not: the program wrote that the inbox was renewed, and heard nobody.
+    $p = $pair('ready renewed receive');
+    ($p['renewsSoon'])($p['pc'], 'card', 4);
+    $to = ($p['receive'])(40);
+    $renewed = ($p['wrote'])($to, 'The inbox is renewed');
+    $from = ($p['send'])(20);
+    [$codes, $same, $told] = ($p['ended'])($from, $to);
+    $check($renewed && $codes === [0, 0] && $same, 'a ready receive whose inbox is renewed during the wait still answers', $told);
+
+    $p = $pair('ready renewed send');
+    $first = ($p['receive'])(1);
+    $finished($first, 60.0);
+    ($p['renewsSoon'])($p['card'], 'pc', 3);
+    $from = ($p['send'])(30);
+    $renewed = ($p['wrote'])($from, 'The inbox is renewed');
+    $to = ($p['receive'])(30);
+    [$codes, $same, $told] = ($p['ended'])($from, $to);
+    $check($renewed && $codes === [0, 0] && $same, 'a ready send whose inbox is renewed during the wait still hears the answer', $told);
+
+    // The first request held the receive for the rest of its wait: a sender that asked, stopped before its offer and was
+    // started again got no answer, while the receiver stood there waiting.
+    $p = $pair('ready sender again');
+    $to = ($p['receive'])(30);
+    $waiting = ($p['wrote'])($to, 'Waiting for a file offer');
+    // What a sender that asked and went away left behind: its request, as the program writes it.
+    $gone = ['v' => 1, 'kind' => 'ready_request', 'id' => str_repeat('ab', 16), 'sha256' => hash_file('sha256', $p['source'])];
+    ($p['card']['call'])('send', 'pc', 'aamio-files ready_request', '--data', (string) json_encode(['files' => $gone]));
+    $from = ($p['send'])(15);
+    [$codes, $same, $told] = ($p['ended'])($from, $to);
+    $check($waiting && $codes === [0, 0] && $same, 'a ready sender that starts again is answered while the receiver still waits', $told);
+}
+if ($wanted('ready-guards')) {
+    $result = $transfer('ready-no-storage', 'php', 'php', false, storage: 'decline', ready: 'both');
+    $check($result['from'][0] === 2 && $result['to'][0] === 2 && !$result['same'] && $result['store'] === [],
+        'ready does not authorize using a store approved for a different partner', $said($result));
+    $result = $transfer('ready-occupied', 'php', 'php', false, storage: 'custom', there: 'keep', ready: 'both');
+    $check($refusedFor($result) && $result['store'] === [], 'ready does not replace an occupied file or begin uploading', $said($result));
+    $result = $transfer('ready-lan', 'php', 'php', true, ready: 'both');
+    $check($result['from'][0] === 2 && $result['to'][0] === 2 && !$result['same']
+        && str_contains($result['from'][2], '--ready requires') && str_contains($result['to'][2], '--ready requires'),
+        'ready refuses a transport-bound partner on both ends', $said($result));
+}
 foreach ($pairs as [$from, $to]) {
     if (!$wanted('https-' . $from . '-' . $to)) {
         continue;

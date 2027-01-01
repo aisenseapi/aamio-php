@@ -167,16 +167,16 @@ echo "files: the rules, the log, saving and the command line\n";
 (static function () use ($check): void {
     $manifest = json_decode((string) file_get_contents(dirname(__DIR__) . '/aamio-addon.json'), true);
     $composer = json_decode((string) file_get_contents(dirname(__DIR__) . '/composer.json'), true);
-    $check(($manifest['version'] ?? null) === '0.5.2' && Process::version() === '0.5.2'
+    $check(($manifest['version'] ?? null) === '0.6.0' && Process::version() === '0.6.0'
         && ($manifest['process'] ?? null) === ['python' => 'aamio_files.process', 'php' => 'process.php']
         && array_keys($manifest['commands'] ?? []) === ['offer', 'inspect', 'pack', 'save']
         && array_column($manifest['tools'] ?? [], 'name') === ['aamio_addon_files_inspect'],
-        "the manifest is aamio-files 0.5.2's, with the PHP process beside Python's");
+        "the manifest is aamio-files 0.6.0's, with the PHP process beside Python's");
     $check(($composer['name'] ?? null) === 'aisenseapi/aamio-files' && ($composer['type'] ?? null) === 'aamio-addon'
         && ($composer['extra']['aamio-addon'] ?? null) === ['name' => 'files', 'contract' => 2] && ($composer['require']['aisenseapi/aamio'] ?? null) === '>=0.4.13 <0.5'
         && ($composer['bin'] ?? null) === ['bin/aamio-files'] && ($composer['license'] ?? null) === 'MIT-0',
         'composer.json says the add-on, the core it needs, the program and the licence');
-    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.5.2'],
+    $check(Process::handle(['aamio_addon' => 2, 'kind' => 'probe'])['result'] === ['ok' => true, 'aamio_addon' => 2, 'name' => 'files', 'version' => '0.6.0'],
         'the probe answers with the name and the version');
 
     $refused = static function (string $text, string $said): bool {
@@ -327,6 +327,34 @@ echo "files: the rules, the log, saving and the command line\n";
     $key = str_repeat('K', 43);
     $entry = static fn (array $frame, array $more = []): array => array_merge(['verified' => true, 'encrypted' => true, 'signed' => true, 'from_key' => $key, 'body' => ['data' => ['files' => $frame]]], $more);
     $accept = ['v' => 1, 'kind' => 'accept', 'id' => str_repeat('a', 32), 'sha256' => str_repeat('b', 64)];
+    $check(!Transfer::parse(['send', 'pc', 'f'])['ready']
+        && Transfer::parse(['send', '--ready', 'pc', 'f'])['ready']
+        && Transfer::parse(['receive', 'pc', '.', '--ready'])['ready']
+        && Transfer::parse(['--ready', 'receive', 'pc', '.'])['ready']
+        && $usage(['send', '--ready=yes', 'pc', 'f'], 'unrecognized arguments'),
+        'ready is optional and does not take a value');
+    foreach ([1, 3] as $v) {
+        $request = ['v' => $v, 'kind' => 'ready_request'] + $accept;
+        $ready = ['kind' => 'ready'] + $request;
+        $check(Transfer::frameOf($entry($request), $key, ['ready_request']) === $request
+            && Transfer::frameOf($entry($ready), $key, ['ready'], $request) === $ready
+            && Transfer::frameOf($entry($ready), $key, ['ready']) === null
+            && Transfer::frameOf($entry($request), $key, ['ready_request'], $request) === null
+            && Transfer::frameOf($entry($ready), $key, ['ready'], ['v' => 4 - $v] + $request) === null
+            && Transfer::frameOf($entry($ready), $key, ['ready'], ['id' => str_repeat('b', 32)] + $request) === null
+            && Transfer::frameOf($entry($ready), $key, ['ready'], ['sha256' => str_repeat('a', 64)] + $request) === null,
+            "ready v$v must match the pending request");
+        $bad = 0;
+        foreach ([['verified' => false], ['signed' => false], ['encrypted' => false], ['replay' => true], ['replay_unknown' => true], ['from_key' => 'other']] as $change) {
+            $bad += (int) (Transfer::frameOf($entry($request, $change), $key, ['ready_request']) !== null);
+            $bad += (int) (Transfer::frameOf($entry($ready, $change), $key, ['ready'], $request) !== null);
+        }
+        foreach ([['v' => 2], ['v' => '1'], ['id' => []], ['id' => 20], ['id' => str_repeat('A', 32)], ['sha256' => null],
+            ['sha256' => str_repeat('0', 64) . "\n"], ['sha256' => str_repeat('a', 63)], ['name' => 'f']] as $change) {
+            $bad += (int) (Transfer::frameOf($entry($change + $request), $key, ['ready_request']) !== null);
+        }
+        $check($bad === 0, "ready v$v rejects bad identity, missing protection, replay and malformed fields");
+    }
     $empty = ['from' => str_repeat('0', 8), 'text' => 'aamio-files data', 'data' => ['files' => ['v' => 1, 'kind' => 'data', 'id' => str_repeat('0', 32), 'sha256' => str_repeat('0', 64), 'base64' => '']], 'seen' => str_repeat('0', 64)];
     $check(Transfer::spoken(0.4) === 'less than one second' && Transfer::spoken(41.9) === 'at least 41 s'
         && Transfer::carriedSize(0) === strlen((string) json_encode($empty)) && Transfer::carriedSize(16384) - Transfer::carriedSize(0) === 4 * intdiv(16384 + 2, 3)

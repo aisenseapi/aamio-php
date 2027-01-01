@@ -28,6 +28,20 @@ final class Link
     public array $readers;
     /** Over HTTPS the service has a message when send returns: there is no receipt of the partner's core to wait for. */
     public bool $confirms = false;
+    /** Offers declined in this receive because they came without a ready request. */
+    private int $unasked = 0;
+    // The ready handshake of an inbox transfer. The sender asks within READY_WINDOW seconds, and again after each of
+    // READY_GAPS: after 1, 3 and 5 seconds, so a partner that starts a moment later is heard at once, and then every
+    // fifth second, the last time 25 s after the first. The receiver answers one request at most READY_ANSWERS times,
+    // which is as often as one sender asks, and at most READY_TOTAL times in one receive, declines at most
+    // READY_DECLINES offers nobody asked it to be ready for, and having answered waits at least READY_GRACE seconds more
+    // for the offer: a sender that heard the answer does not offer to a receiver that left.
+    public const READY_WINDOW = 30;
+    public const READY_GAPS = [1, 2, 2, 5, 5, 5, 5];
+    public const READY_ANSWERS = 8;
+    public const READY_TOTAL = 24;
+    public const READY_DECLINES = 3;
+    public const READY_GRACE = 10;
 
     public function __construct(public readonly Runtime $runtime, string $partner, Channel $channel, public readonly int $timeout, ?string $address = null)
     {
@@ -78,7 +92,12 @@ final class Link
         if ($current->w === $this->channel()->w) {
             return;
         }
-        $this->readers[] = new Reader($current, $current->after, $current->instance);
+        $reader = new Reader($current, $current->after, $current->instance);
+        // Opened by this runtime while this transfer was already waiting, so what is in it came after the start. Without
+        // a floor no ready frame counts there, and a receive whose inbox was renewed answers nobody for the rest of its
+        // wait, as the Python and Node editions did until the review of 1 January 2027.
+        $reader->floor = $current->after;
+        $this->readers[] = $reader;
         $this->runtime->publishPresence(true);
         Transfer::warn('The inbox is renewed, with the new address ' . $current->w . '. The old one is read until it expires.');
     }
@@ -103,12 +122,15 @@ final class Link
         return 'The channel ' . $channel->label . ' (' . $channel->w . ') ' . $why . '. Open a new one with receive --open-channel, and give the partner the new address.';
     }
 
-    public function send(array $frame): void
+    public function send(array $frame, ?float $deadline = null): void
     {
         try {
             if ($this->address === null) {
                 // The selected full key, even if an alias looks like another address.
                 [$this->address] = $this->runtime->addressFor($this->runtime->partnerByKey($this->key) ?? ['name' => $this->partner, 'key' => $this->key]);
+            }
+            if ($deadline !== null && Transfer::now() >= $deadline) {
+                throw new Refused('The ready window has closed. This frame was not sent.');
             }
             // The format-3 data frame contains the decryption key. Keep the sealed outbox
             // envelope but never copy this frame to the runtime's cleartext sent archive.
@@ -200,14 +222,132 @@ final class Link
         return $outcome;
     }
 
-    public function wait(array $kinds, float $seconds, ?array $agreement = null): array
+    /** Request listening status using the forthcoming offer's random ID. Never retry an offer or approve storage here. */
+    public function awaitReady(array $offer, int $timeout): float
+    {
+        $window = min($timeout, self::READY_WINDOW);
+        $deadline = Transfer::now() + $window;
+        try {
+            $this->startFresh($deadline);
+        } catch (TimedOut $error) {
+            // The service gave no answer, so nobody was asked: no ready signal, and nothing sent.
+            throw new NotReady($error->getMessage() . ' No file offer was sent and nothing was uploaded.', 0, $error);
+        }
+        $pinned = $this->address;
+        $request = Transfer::response('ready_request', $offer);
+        foreach ([...self::READY_GAPS, self::READY_WINDOW] as $gap) {
+            if (Transfer::now() >= $deadline) {
+                break;
+            }
+            $next = min($deadline, Transfer::now() + $gap);
+            $this->address = $pinned;
+            try {
+                $this->send($request, $deadline);
+            } catch (RouteMissing $error) {
+                $previous = $error->getPrevious();
+                if ($this->address !== null || !$previous instanceof \Aamio\Coded || $previous->errorCode() !== 'partner_offline') {
+                    throw $error;
+                }
+                Transfer::sleep($next - Transfer::now());
+                continue;
+            }
+            try {
+                $this->wait(['ready'], $next - Transfer::now(), $offer);
+                if (Transfer::now() < $deadline) {
+                    return $deadline;
+                }
+            } catch (TimedOut) {
+                // The peer may have started listening after the request arrived.
+            }
+        }
+        throw new NotReady('No ready signal from ' . $this->partner . ' within ' . (int) $window . ' s. No file offer was sent and nothing was '
+            . 'uploaded. ' . $this->partner . ' must be receiving with --ready, with aamio-files 0.6 or later.');
+    }
+
+    /**
+     * A fresh, valid offer this receive was never asked to be ready for: the partner sends without --ready, or with an
+     * aamio-files from before 0.6. It is answered, so that sender stops at once instead of waiting out its time, and the
+     * owner here is told why nothing came (the review of 1 January 2027).
+     */
+    private function declineUnasked(array $frame, string $reply): void
+    {
+        if ($this->unasked >= self::READY_DECLINES) {
+            return;
+        }
+        ++$this->unasked;
+        Transfer::say('Declined an offer from ' . $this->partner . ' that came without a ready request: transfer ' . $frame['id'] . '. '
+            . 'This receive uses --ready, so ' . $this->partner . ' must send with --ready too, with aamio-files 0.6 or later.');
+        $address = $this->address;
+        $this->address = $reply;
+        try {
+            $this->send(Transfer::response('decline', $frame));
+        } catch (\Exception $error) {
+            Transfer::warn($this->partner . ' was not told of it. ' . $error->getMessage());
+        } finally {
+            $this->address = $address;
+        }
+    }
+
+    /** One transfer among those a receive has been asked about. */
+    private static function nameOf(array $frame): string
+    {
+        return $frame['v'] . ':' . $frame['id'] . ':' . $frame['sha256'];
+    }
+
+    /**
+     * The offer of the request answered last. A sender that starts again asks with a new id, and is answered in place of
+     * the one that went away: until the review of 1 January 2027 the first request held the receive for the rest of its
+     * wait. No request is answered after the wait that was asked for.
+     */
+    public function readyOffer(int $timeout): array
+    {
+        $closes = Transfer::now() + $timeout;
+        $this->startFresh($closes);
+        Transfer::say('Waiting for a file offer from ' . $this->partner . ' ...');
+        $asked = null;
+        $answers = [];
+        $this->unasked = 0;
+        $fresh = static function (array $frame) use (&$asked, &$answers, $closes): bool|string {
+            if ($frame['kind'] === 'ready_request') {
+                return Transfer::now() < $closes && ($answers[self::nameOf($frame)] ?? 0) < self::READY_ANSWERS
+                    && array_sum($answers) < self::READY_TOTAL;
+            }
+            try {
+                $frame['v'] === 3 ? BigFile::inspect($frame) : Files::inspect($frame);
+            } catch (Invalid) {
+                return false;
+            }
+
+            return $asked !== null && self::nameOf($frame) === self::nameOf($asked) ? true : 'decline';
+        };
+        $limit = $closes;
+        while (Transfer::now() < $limit) {
+            $frame = $this->wait(['ready_request', 'offer'], $limit - Transfer::now(), null, $fresh);
+            if ($frame['kind'] === 'offer') {
+                return $frame;
+            }
+            $asked = $frame;
+            $answers[self::nameOf($frame)] = ($answers[self::nameOf($frame)] ?? 0) + 1;
+            $this->send(Transfer::response('ready', $frame));
+            // The partner offers as soon as it hears this. An answer in the last second of the wait was followed by an
+            // offer nobody took, and both sides ended without knowing (the review of 1 January 2027).
+            $limit = max($limit, Transfer::now() + self::READY_GRACE);
+        }
+        throw new TimedOut('Timed out waiting for a matching file offer.');
+    }
+
+    /**
+     * With $fresh, which a ready receive gives, only frames from after the start are looked at, and it says of each
+     * whether it is taken (true), passed over (false) or an offer to decline ('decline').
+     */
+    public function wait(array $kinds, float $seconds, ?array $agreement = null, ?callable $fresh = null): array
     {
         $end = Transfer::now() + $seconds;
         $backoff = 0.5;
         while (Transfer::now() < $end) {
             if ($this->pending === []) {
                 $this->keepInbox();
-                if (in_array('offer', $kinds, true) && $this->followsInbox) {
+                if ((in_array('offer', $kinds, true) || in_array('ready_request', $kinds, true)) && $this->followsInbox) {
                     // The runtime handles the refresh interval and backs off on refusal.
                     $this->runtime->publishPresence();
                 }
@@ -232,6 +372,20 @@ final class Link
             if (!is_string($reply) || preg_match('/\A[a-z2-7]{20}\z/', $reply) !== 1) {
                 continue;
             }
+            // Stale or unrelated frames go before their reply address is recorded or the offer checkpoint advanced.
+            $verdict = true;
+            if ($fresh !== null || in_array($frame['kind'], ['ready_request', 'ready'], true)) {
+                if ($reader->floor === null || !is_int($entry['seq'] ?? null) || $entry['seq'] <= $reader->floor
+                    || ($frame['kind'] === 'ready' && $reply !== $this->address)) {
+                    continue;
+                }
+                if ($fresh !== null) {
+                    $verdict = $fresh($frame);
+                    if ($verdict === false) {
+                        continue;
+                    }
+                }
+            }
             if (($this->runtime->peers[$reply] ?? $this->key) !== $this->key) {
                 // The signature proves who names the address, not who holds it: an address another key is bound to is not
                 // answered and not rebound, as in a read. Said once for the address.
@@ -240,6 +394,10 @@ final class Link
                     Transfer::warn('Skipped a message from ' . $this->partner . ': it names the reply address ' . $reply . ', which this home has bound to another key. '
                         . 'Nothing was sent there. The partner can send from another channel.');
                 }
+                continue;
+            }
+            if ($verdict === 'decline') {
+                $this->declineUnasked($frame, $reply);
                 continue;
             }
             $this->address = $reply;
@@ -268,9 +426,9 @@ final class Link
      * up on may be. The service's count of the thread marks it, so no clock is asked. Without that count an old offer
      * would be taken for a new one, so it is asked for until it comes.
      */
-    public function startFresh(): void
+    public function startFresh(?float $deadline = null): void
     {
-        $end = Transfer::now() + $this->timeout;
+        $end = $deadline ?? Transfer::now() + $this->timeout;
         $backoff = 0.5;
         foreach ($this->readers as $reader) {
             while (($answer = $this->ask($reader, 0, 1)) === null) {
@@ -287,6 +445,9 @@ final class Link
             }
             if ($status === 200 && is_array($page) && is_int($page['count'] ?? null)) {
                 $reader->floor = $page['count'];
+            }
+            if ($deadline !== null && ($status !== 200 || !is_int($page['count'] ?? null) || $page['count'] < 0)) {
+                throw new TransferError('Cannot establish a fresh listening window for --ready.');
             }
         }
     }

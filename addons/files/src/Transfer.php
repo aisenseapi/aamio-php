@@ -39,11 +39,13 @@ final class Transfer
     // The refusals of an offer that are about the file chosen: the send stops before anything is sent, with code 2.
     public const NOT_OFFERED = ['file_limit', 'invalid_name'];
 
-    public const USAGE = 'usage: aamio-files [-h] [--home HOME] [--channel CHANNEL] [--timeout TIMEOUT] [--log FILE] {send,receive} ...';
-    private const STORAGE_USAGE = ' [--big-files-storage PROVIDER] [--allow-storage]';
+    public const USAGE = 'usage: aamio-files [-h] [--home HOME] [--channel CHANNEL] [--timeout TIMEOUT] [--log FILE] [--ready] {send,receive} ...';
+    private const STORAGE_USAGE = ' [--ready] [--big-files-storage PROVIDER] [--allow-storage]';
     private const CONSENT_HELP = "At [y/N], type y, yes or ja and press Enter to accept. Case does not matter. Enter alone, any other answer\n"
         . "and end of input decline. External storage cannot be approved with piped input.\n";
-    private const STORAGE_HELP = "  --big-files-storage PROVIDER\n"
+    private const STORAGE_HELP = "  --ready               use on both ends over HTTP(S). Wait for a signed readiness exchange before one offer.\n"
+        . "                        The sender waits up to 30 seconds. File and storage consent are still required.\n"
+        . "  --big-files-storage PROVIDER\n"
         . "                        storage for files over 16 KiB, up to 16 MiB: aisense (default), custom, webdav, folder or off\n"
         . "  --allow-storage       approve the chosen storage for this partner once. The service can see your IP address.\n";
     public const USAGE_SEND = 'usage: aamio-files send [-h] [--reply-to REPLY_TO] [--max-seconds MAX_SECONDS]' . self::STORAGE_USAGE . ' partner file';
@@ -61,6 +63,7 @@ final class Transfer
         . "  --home HOME\n"
         . "  --channel CHANNEL     a receiving channel of its own, for example the one from a poke\n"
         . "  --timeout TIMEOUT     seconds for each wait (default 180)\n"
+        . "  --ready               exchange signed readiness signals on both HTTP(S) endpoints before one offer\n"
         . "  --log FILE            write one JSON line for each event of the transfer to this file; without it no log is written\n";
     public const HELP_SEND = self::USAGE_SEND . "\n\n"
         . self::CONSENT_HELP . "\n"
@@ -161,6 +164,13 @@ final class Transfer
         if ($frame['kind'] !== 'offer' && $frame['kind'] !== 'data' && !Files::sameKeys($frame, ['v', 'kind', 'id', 'sha256'])) {
             return null;
         }
+        if (in_array($frame['kind'], ['ready_request', 'ready'], true)
+            && (!is_string($frame['id']) || preg_match('/\A[0-9a-f]{32}\z/', $frame['id']) !== 1
+                || !is_string($frame['sha256']) || preg_match('/\A[0-9a-f]{64}\z/', $frame['sha256']) !== 1
+                || ($frame['kind'] === 'ready') !== ($agreement !== null))) {
+            // A ready answers one request, and a request stands alone: as the Python and Node editions read them.
+            return null;
+        }
 
         return $frame;
     }
@@ -208,7 +218,7 @@ final class Transfer
     }
 
     public static function sendFile(Link|CarriedLink $link, Addon $addon, string $path, int $timeout, ?TransferLog $log = null,
-        string $provider = 'aisense', bool $allowed = false): bool
+        string $provider = 'aisense', bool $allowed = false, bool $ready = false): bool
     {
         $log ??= new TransferLog(null);
         $file = realpath($path);
@@ -237,7 +247,15 @@ final class Transfer
         }
         $link->beforeOffer($offer);
         try {
-            $link->send($offer);
+            if ($ready) {
+                if (!$link instanceof Link) {
+                    throw new Refused('--ready requires an HTTP(S) inbox.');
+                }
+                $deadline = $link->awaitReady($offer, $timeout);
+                $link->send($offer, $deadline);
+            } else {
+                $link->send($offer);
+            }
         } catch (RouteMissing $error) {
             throw new TransferError('No confirmed route to ' . $link->partner . ' was found. The offer was not sent. ' . $error->getMessage(), 0, $error);
         }
@@ -352,7 +370,7 @@ final class Transfer
 
     /** @param list<array> $rules */
     public static function receiveFile(Link|CarriedLink $link, Addon $addon, string $directory, int $timeout, ?callable $confirm = null,
-        array $rules = [], ?TransferLog $log = null, string $provider = 'aisense', bool $allowed = false): bool
+        array $rules = [], ?TransferLog $log = null, string $provider = 'aisense', bool $allowed = false, bool $ready = false): bool
     {
         $log ??= new TransferLog(null);
         $confirm ??= [self::class, 'askLine'];
@@ -363,9 +381,16 @@ final class Transfer
         if (!is_dir($folder)) {
             throw new TransferError('Choose an existing receiving folder.');
         }
-        $link->startFresh();
-        self::say('Waiting for a file offer from ' . $link->partner . ' ...');
-        $frame = $link->wait(['offer'], $timeout);
+        if ($ready) {
+            if (!$link instanceof Link) {
+                throw new Refused('--ready requires an HTTP(S) inbox.');
+            }
+            $frame = $link->readyOffer($timeout);
+        } else {
+            $link->startFresh();
+            self::say('Waiting for a file offer from ' . $link->partner . ' ...');
+            $frame = $link->wait(['offer'], $timeout);
+        }
         $offer = $frame['v'] === 3 ? BigFile::inspect($frame) : $addon->call('inspect', PyJson::compact($frame));
         $log->event('offer_received', $offer);
         $storage = $stored = null;
@@ -543,7 +568,7 @@ final class Transfer
     {
         $args = ['home' => null, 'channel' => 'inbox', 'timeout' => 180, 'log' => null, 'mode' => null, 'partner' => null, 'file' => null, 'directory' => null,
             'replyTo' => null, 'maxSeconds' => self::MAX_SECONDS, 'acceptIf' => [], 'openChannel' => false, 'ttl' => null, 'handoverTo' => null,
-            'bigFilesStorage' => null, 'allowStorage' => false];
+            'bigFilesStorage' => null, 'allowStorage' => false, 'ready' => false];
         $words = array_values(array_map('strval', $argv));
         $value = static function (string $name, string $usage, string $prog) use (&$words): string {
             $next = array_shift($words);
@@ -570,6 +595,7 @@ final class Transfer
                 '--channel' => $args['channel'] = $take(),
                 '--timeout' => $args['timeout'] = self::integer($take(), '--timeout', self::USAGE, 'aamio-files'),
                 '--log' => $args['log'] = $take(),
+                '--ready' => $inline === null ? $args['ready'] = true : throw new Usage('--ready takes no value'),
                 default => throw new Usage('unrecognized arguments: ' . $word),
             };
         }
@@ -600,6 +626,8 @@ final class Transfer
                 $args['bigFilesStorage'] = $take();
             } elseif ($name === '--allow-storage' && $inline === null) {
                 $args['allowStorage'] = true;
+            } elseif ($name === '--ready' && $inline === null) {
+                $args['ready'] = true;
             } elseif ($mode === 'send' && $name === '--reply-to') {
                 $args['replyTo'] = $take();
             } elseif ($mode === 'send' && $name === '--max-seconds') {
@@ -708,6 +736,9 @@ final class Transfer
             $allowed = Storage::allowed($provider, $peer['key'], $args['allowStorage']);
             if (self::boundPartner($runtime, $peer['key'])) {
                 // A partner bound to a transport is reached over it, as aamio send reaches it, and never over HTTPS.
+                if ($args['ready']) {
+                    throw new Refused('--ready requires an HTTP(S) inbox. Nothing was sent.');
+                }
                 if ($args['channel'] !== 'inbox' || $args['openChannel'] || ($args['replyTo'] ?? '') !== '') {
                     throw new Refused($peer['name'] . ' is bound to a local transport, and --channel, --open-channel and --reply-to are only for inboxes over HTTPS. Nothing was sent.');
                 }
@@ -732,8 +763,8 @@ final class Transfer
             $log->event('start', null, ['channel' => $where]);
             try {
                 $ok = $args['mode'] === 'send'
-                    ? self::sendFile($link, $addon, (string) $args['file'], $args['timeout'], $log, $provider, $allowed)
-                    : self::receiveFile($link, $addon, (string) $args['directory'], $args['timeout'], null, $rules, $log, $provider, $allowed);
+                    ? self::sendFile($link, $addon, (string) $args['file'], $args['timeout'], $log, $provider, $allowed, $args['ready'])
+                    : self::receiveFile($link, $addon, (string) $args['directory'], $args['timeout'], null, $rules, $log, $provider, $allowed, $args['ready']);
             } catch (\Throwable $error) {
                 preg_match('/\A.{0,300}/su', $error->getMessage(), $cut);
                 $log->event('error', null, ['error' => (new \ReflectionClass($error))->getShortName(), 'detail' => $cut[0] ?? '']);

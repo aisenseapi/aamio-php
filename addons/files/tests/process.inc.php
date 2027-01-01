@@ -24,6 +24,8 @@ use Aamio\Files\BigFile;
 use Aamio\Files\ChannelGone;
 use Aamio\Files\Files;
 use Aamio\Files\Link;
+use Aamio\Files\NotReady;
+use Aamio\Files\Refused;
 use Aamio\Files\Storage;
 use Aamio\Files\Transfer;
 use Aamio\Files\TransferError;
@@ -55,7 +57,7 @@ echo "files: through the core\n";
     }
     $commands = $row['commands'] ?? [];
     sort($commands);
-    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.5.2' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
+    $check($code === 0 && ($row['contract'] ?? null) === 2 && ($row['version'] ?? null) === '0.6.0' && ($row['named_in'] ?? null) === 'AAMIO_ADDONS'
         && $commands === ['inspect', 'offer', 'pack', 'save'] && ($row['mcp_tools'] ?? null) === ['aamio_addon_files_inspect'],
         'the core reads the manifest and lists files without running it', substr($out, 0, 200));
 
@@ -153,6 +155,121 @@ echo "files: through the core\n";
         $answer([$nothing, [502, '<html>', []], [429, ['error' => 'Too many'], []], [200, ['count' => 7] + $page, []]]);
         $link->startFresh();
         $check($link->readers[0]->floor === 7 && $reads === 4, 'a receive asks until it knows what was there before it started', $reads . ' ' . json_encode($link->readers[0]->floor));
+        $answer([[200, $page, []]]);
+        [, $why] = $ends(static fn () => $link->startFresh(Transfer::now() + 1));
+        $check(str_contains($why, 'fresh listening window'), 'ready fails closed when the thread count is missing');
+        $from = str_repeat('c', 20);
+        $other = str_repeat('d', 20);
+        $frame = ['v' => 1, 'kind' => 'ready_request', 'id' => str_repeat('a', 32), 'sha256' => str_repeat('b', 64)];
+        $entry = static fn (array $change, int $seq, string $reply): array => ['seq' => $seq,
+            'verified' => true, 'encrypted' => true, 'signed' => true, 'from_key' => $partner,
+            'body' => ['reply_to' => $reply, 'data' => ['files' => $change + $frame]]];
+        $link->pending = [$entry([], 7, $other), $entry([], 8, $from)];
+        $request = $link->wait(['ready_request'], 1);
+        $check($request === $frame && $link->address === $from && !isset($runtime->peers[$other]), 'stale ready request ignored before address binding');
+        $ready = ['kind' => 'ready'];
+        $link->pending = [$entry($ready, 9, $other), $entry($ready, 10, $from)];
+        $link->wait(['ready'], 1, $request);
+        $check(!$link->pending && $link->address === $from && !isset($runtime->peers[$other]), 'ready must come back from the selected address');
+        $offer = ['kind' => 'offer', 'size' => 0, 'name' => 'example.bin'];
+
+        // The ready receive as the program runs it, in the cases the review of 1 January 2027 found. The stand-in counts
+        // what is sent to each address, and hands messages to the link at the read the test names.
+        $posted = [];
+        $listen = static function (array $arrive) use (&$posted, $service, $channel, $page, &$link): void {
+            $posted = [];
+            $read = 0;
+            Http::$override = static function (string $method, string $url, ...$more) use (&$posted, &$read, $arrive, $service, $channel, $page, &$link): array {
+                if ($method === 'POST' && preg_match('#/([a-z2-7]{20})\z#', $url, $found) === 1) {
+                    $posted[] = $found[1];
+                }
+                if ($method !== 'GET' || !str_contains($url, '/' . $channel->w)) {
+                    return $service($method, $url, ...$more);
+                }
+                // The first read is the one that asks how much was there before the receive started: seven messages.
+                foreach ($arrive[++$read] ?? [] as $one) {
+                    $link->pending[] = $one;
+                }
+
+                return [200, ['count' => 7] + $page, []];
+            };
+        };
+        $again = ['id' => str_repeat('c', 32)];
+        $third = str_repeat('e', 20);
+        $fourth = str_repeat('f', 20);
+        // The addresses the partner names are inboxes open at the stand-in, as a runtime asks before it writes to one.
+        foreach ([$from, $other, $third, $fourth] as $open) {
+            $service('PUT', 'https://fake.test/' . $open, null, ['X-Read' => str_repeat('r', 40), 'X-TTL' => '600']);
+        }
+        $link = new Link($runtime, 'kari', $channel, 10);
+        $listen([2 => [
+            $entry([], 7, $from),                               // from before the receive started
+            $entry([], 8, $from),                               // answered
+            $entry(['name' => '../invalid'] + $offer, 9, $from), // no offer at all: passed over without a word
+            $entry($again, 10, $from),                          // the sender started again, and takes over
+            $entry($offer, 11, $from),                          // the offer of the one that went away: declined
+            $entry([], 12, $other),                             // the first again, now from another address
+            $entry($offer, 13, $third),                         // and its offer, from a third, is the one taken
+        ]]);
+        ob_start();
+        $got = $link->readyOffer(5);
+        $said = (string) ob_get_clean();
+        $check($got === $offer + $frame && $posted === [$from, $from, $from, $other] && $link->address === $third
+            && ($runtime->peers[$third] ?? null) === $partner,
+            'a ready receive takes the offer of the request it answered last, whatever address the offer names', json_encode([$got, $posted, $link->address]));
+
+        $link = new Link($runtime, 'kari', $channel, 10);
+        $unasked = [];
+        for ($n = 0; $n < 5; ++$n) {
+            $unasked[] = $entry(['id' => str_pad(dechex($n), 32, '0', STR_PAD_LEFT)] + $offer, 8 + $n, $fourth);
+        }
+        $listen([2 => $unasked]);
+        [$class, $why] = $ends(static fn () => $link->readyOffer(1));
+        $check($class === \Aamio\Files\TimedOut::class && $posted === [$fourth, $fourth, $fourth] && $link->address === null
+            && !isset($runtime->peers[$fourth]),
+            'an offer nobody asked for is declined at the address it named, three times at most, and the wait goes on', json_encode([$class, $why, $posted, $link->address]));
+
+        // Asked half a second into a wait of one second, and the offer comes a second and a half after the answer.
+        $link = new Link($runtime, 'kari', $channel, 10);
+        $listen([3 => [$entry([], 8, $from)], 9 => [$entry($offer, 9, $from)]]);
+        $began = Transfer::now();
+        [$class, $why] = $ends(static function () use ($link, &$got): void {
+            $got = $link->readyOffer(1);
+        });
+        $took = Transfer::now() - $began;
+        $check($class === '' && $got === $offer + $frame && $took > 1.2 && $took < 8 && $posted === [$from],
+            'an answer holds the receive for the offer after the wait that was asked for', json_encode([$class, $why, round($took, 2), $posted]));
+
+        // One request is answered as often as one sender asks, and no more.
+        $link = new Link($runtime, 'kari', $channel, 10);
+        $many = [];
+        for ($n = 0; $n < 12; ++$n) {
+            $many[] = $entry([], 8 + $n, $from);
+        }
+        $listen([2 => [...$many, $entry($offer, 30, $from)]]);
+        $got = $link->readyOffer(5);
+        $check($got === $offer + $frame && count($posted) === Link::READY_ANSWERS && Link::READY_ANSWERS === count(Link::READY_GAPS) + 1,
+            'one request is answered as often as one sender asks', json_encode($posted));
+
+        // The sender: nothing is offered when no ready signal comes, and the error says so with a kind of its own.
+        $link = new Link($runtime, 'kari', $channel, 10, $from);
+        $listen([]);
+        $began = Transfer::now();
+        try {
+            $link->awaitReady($offer + $frame, 2);
+            $stopped = null;
+        } catch (TransferError $error) {
+            $stopped = $error;
+        }
+        $took = Transfer::now() - $began;
+        $check($stopped instanceof NotReady && $stopped instanceof Refused && $posted === [$from, $from] && $took >= 1.9 && $took < 4
+            && str_contains($stopped->getMessage(), 'No ready signal from kari within 2 s. No file offer was sent'),
+            'a sender that gets no ready signal asks again after one second, offers nothing and says so', json_encode([$stopped?->getMessage(), $posted, round($took, 2)]));
+        // A service that gives no answer when the handshake begins is no ready signal either, and nothing is sent.
+        $answer([$nothing]);
+        [$class, $why] = $ends(static fn () => (new Link($runtime, 'kari', $channel, 1, $from))->awaitReady($offer + $frame, 1));
+        $check($class === NotReady::class && $why === 'Timed out waiting for aamio to answer. No file offer was sent and nothing was uploaded.',
+            'a service that does not answer ends the send before anything is sent, as no ready signal', $class . ' ' . $why);
         $answer([$nothing]);
         [, $why] = $ends(static fn () => (new Link($runtime, 'kari', $channel, 1))->startFresh());
         $check($why === 'Timed out waiting for aamio to answer.', 'and says so when no answer comes', $why);
